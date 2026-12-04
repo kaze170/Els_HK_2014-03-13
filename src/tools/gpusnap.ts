@@ -7,6 +7,8 @@
  *                                                  a world (CX2WorldManager::CreateWorld) from a field camera on start position N
  *   bun src/tools/gpusnap.ts --dungeon ID [--stage S] [--sub N|all] [--t s] [--size WxH]
  *                                                  a dungeon stage (CX2Dungeon) with its sub-stage NPCs placed on the line map
+ *                            [--npcsim S] [--target x,y,z]   run the NPCs' CX2GUNPC state machines (npcsim.ts) for S seconds first,
+ *                                                  the AI's stand-in target at the player start (or the line point nearest x,y,z)
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
@@ -195,10 +197,35 @@ async function snapWorld(which: string): Promise<void> {
   const { addStageUnits, stageCameraOrbit } = await import("../shared/render/dungeon.ts");
   const { XetFile } = await import("../shared/formats/xet.ts");
   if (units.length) {
+    const placed: import("../shared/render/npcsim.ts").PlacedStageUnit[] = [];
     const miss = await addStageUnits(r, scene, units, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
       (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } },
-      (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } });
-    if (t) scene.update(t);
+      (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } }, placed);
+    if (opt("--npcsim") && world.lineMap) {
+      const { StageNPCSim } = await import("../shared/render/npcsim.ts");
+      const { readNPCScript } = await import("../shared/engine/npcstates.ts");
+      const { UnitManager } = await import("../shared/engine/unitmanager.ts");
+      const um = new UnitManager(host);
+      um.load();
+      const sim = new StageNPCSim(world.lineMap, Number(opt("--seed") ?? 1));
+      const tgt = v3(opt("--target"));
+      if (tgt) {
+        const n = sim.lq.nearestLine(tgt, false);
+        sim.target.pos = n.pos ?? tgt;
+        sim.target.lineIndex = n.line;
+      }
+      placed.sort((a, b) => units.indexOf(a.unit) - units.indexOf(b.unit));
+      for (const p of placed) {
+        const file = um.npcs.get(p.unit.npcID)?.templet.luaFileName;
+        const env = file ? host.loadManager(file) : undefined;
+        const sc = env && file ? readNPCScript(host.vm, env, file) : undefined;
+        if (sc) sim.add(p, sc);
+      }
+      const secs = Number(opt("--npcsim"));
+      for (let k = 0; k < Math.round(secs * 60); k++) sim.step(1 / 60);
+      for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);
+    }
+    if (t || opt("--npcsim")) scene.update(t);
     if (miss.length) console.log(`  missing NPC models: ${miss.join(", ")}`);
   }
   const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;

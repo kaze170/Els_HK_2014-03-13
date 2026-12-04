@@ -9,6 +9,8 @@
  *   GET /api/item/<id>         one item templet, all fields
  *   GET /api/npcs?q=           NPC search over NPCTemplet.lua (name, NUI_ enum, model or ID)
  *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
+ *   GET /api/npcscript/<id>    the NPC script's state machine data (npcstates.ts readNPCScript: INIT_STATE,
+ *                              state tables, INIT_PHYSIC, INIT_AI), for the client-side CX2GUNPC sim (npcsim.ts)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
  *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
@@ -45,6 +47,7 @@ import { damageEffectClosure, loadDamageEffects, type DamageEffects } from "../s
 import { classFamily, effectSetFamily, pickEffectSetMotion } from "../shared/engine/effectsetunit.ts";
 import { effectTarget } from "../shared/engine/effectsetsim.ts";
 import { loadModel } from "../shared/render/model.ts";
+import { readNPCScript, type NPCScript } from "../shared/engine/npcstates.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -70,8 +73,22 @@ const units = (() => {
   const motions = new Map<number, NPCMotion | undefined>();
   for (const id of um.npcs.keys()) motions.set(id, um.npcMotion(id));
   console.log(`[server] units: ${um.unitTemplets.size} unit templets, ${um.npcs.size} NPCs (${[...motions.values()].filter(Boolean).length} with INIT_MOTION) in ${(performance.now() - t0).toFixed(0)} ms`);
-  return { um, motions };
+  return { um, motions, host, scripts: new Map<string, NPCScript | null>() };
 })();
+/** CX2GUNPC::InitState etc. on the units' Lua state (one parse per script file) */
+function npcScript(id: number): NPCScript | undefined {
+  const n = units.um.npcs.get(id);
+  const file = n?.templet.luaFileName;
+  if (!file) return undefined;
+  const key = file.toLowerCase();
+  let s = units.scripts.get(key);
+  if (s === undefined) {
+    const env = units.host.loadManager(file);
+    s = (env && readNPCScript(units.host.vm, env, file)) ?? null;
+    units.scripts.set(key, s);
+  }
+  return s ?? undefined;
+}
 function npcSummary(id: number) {
   const { um, motions } = units;
   const n = um.npcs.get(id)!, m = motions.get(id);
@@ -397,6 +414,10 @@ const server = Bun.serve({
         const n = units.um.npcs.get(id);
         if (!n) return new Response("not found", { status: 404 });
         return Response.json({ ...npcSummary(id), templet: n.templet, stat: n.stat, motion: units.motions.get(id) });
+      }
+      if (path.startsWith("/api/npcscript/")) {
+        const s = npcScript(Number(path.slice(15)));
+        return s ? Response.json(s) : new Response("not found", { status: 404 });
       }
       if (path === "/api/dungeons") {
         return Response.json(searchDungeons(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));

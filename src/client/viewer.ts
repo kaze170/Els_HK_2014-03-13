@@ -24,6 +24,8 @@ import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
+import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
+import type { NPCScript } from "../shared/engine/npcstates.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -272,7 +274,9 @@ function frame(now: number) {
   if (pview && playing) pview.pv.step(Math.min(dt * speed, 0.1));
   if (xview && playing) xview.step(Math.min(dt * speed, 0.1));
   if (esview && playing) esview.pv.step(Math.min(dt * speed, 0.1));
+  if (world?.npcs && heldKeys.size) world.npcs.walkTarget((heldKeys.has("ArrowRight") ? 1 : 0) - (heldKeys.has("ArrowLeft") ? 1 : 0), dt);
   if (world && playing) {
+    world.npcs?.step(dt * speed);
     worldTime += dt * speed;
     // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
     world.scene.particles?.step(Math.min(dt * speed, 0.1));
@@ -347,7 +351,8 @@ function frame(now: number) {
     hud.textContent = `${world.data.worldName} · ${world.data.dataFileName} (#${world.data.worldID})\n物件 ${world.scene.items.length} · 繪製 ${drawn} · 線段 ${world.scene.world.lineMap?.lines.length ?? 0} · ${fps.toFixed(0)} fps`
       + (world.scene.particles ? `\n粒子 ${world.scene.particles.engine.instances().length} 序列 · ${particleCount} 顆` : "")
       + (sk ? `\n未繪製：${sk}` : "") + (world.scene.missing.length ? `\n缺少：${world.scene.missing.join(", ")}` : "")
-      + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`;
+      + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`
+      + (world.npcs?.units.length ? `\nNPC 狀態機 ${world.npcs.units.length} 隻 · ${world.npcs.time.toFixed(1)}s\n` + world.npcs.statusLines().join("\n") : "");
     requestAnimationFrame(frame);
     return;
   }
@@ -361,7 +366,22 @@ function frame(now: number) {
 // ---------------------------------------------------------------------------
 // world mode
 
-let world: { data: WorldData; scene: WorldScene; dungeon?: { info: DungeonInfo; stage: number; sub: number | "all"; units: StageUnit[] } } | undefined;
+let world: { data: WorldData; scene: WorldScene; dungeon?: { info: DungeonInfo; stage: number; sub: number | "all"; units: StageUnit[] }; npcs?: StageNPCSim } | undefined;
+/** NPC scripts for the stage sim (GET /api/npcscript/<id>), by NPC id */
+const npcScripts = new Map<number, Promise<NPCScript | undefined>>();
+function npcScript(id: number): Promise<NPCScript | undefined> {
+  let p = npcScripts.get(id);
+  if (!p) {
+    p = fetch(`/api/npcscript/${id}`).then((r) => (r.ok ? (r.json() as Promise<NPCScript>) : undefined)).catch(() => undefined);
+    npcScripts.set(id, p);
+  }
+  return p;
+}
+/** held arrow keys walk the stage sim's stand-in target */
+const heldKeys = new Set<string>();
+window.addEventListener("keydown", (e: KeyboardEvent) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { heldKeys.add(e.key); if (world?.npcs) e.preventDefault(); } });
+window.addEventListener("keyup", (e: KeyboardEvent) => heldKeys.delete(e.key));
+window.addEventListener("blur", () => heldKeys.clear());
 interface DungeonInfo { id: number; d: Dungeon & { worldNames: Record<string, string | null> } }
 let dungeonInfo: DungeonInfo | undefined;
 let worldTime = 0;
@@ -408,15 +428,25 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       } : undefined,
     });
   let missing: string[] = [];
+  let npcs: StageNPCSim | undefined;
   if (dungeon) {
+    const placed: PlacedStageUnit[] = [];
     missing = await addStageUnits(renderer, scene, dungeon.units,
       async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
       (n) => loadTexture(n),
-      async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } });
+      async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+      placed);
     scene.missing.push(...missing);
+    // CX2GUNPC state machines on the stage's line map (engine/npcsim.ts)
+    if (w.lineMap && placed.length) {
+      npcs = new StageNPCSim(w.lineMap);
+      placed.sort((a, b) => dungeon.units.indexOf(a.unit) - dungeon.units.indexOf(b.unit));
+      const scripts = await Promise.all(placed.map((p) => npcScript(p.unit.npcID)));
+      placed.forEach((p, i) => { const sc = scripts[i]; if (sc) npcs!.add(p, sc); });
+    }
   }
   leaveWorld();
-  world = { data: w.data, scene, dungeon: dungeon && { info: dungeon.info, stage: dungeon.stage, sub: dungeon.sub, units: dungeon.units } };
+  world = { data: w.data, scene, dungeon: dungeon && { info: dungeon.info, stage: dungeon.stage, sub: dungeon.sub, units: dungeon.units }, npcs };
   worldTime = 0;
   resetWorldCamera();
   $<HTMLSpanElement>("mainName").textContent = dungeon

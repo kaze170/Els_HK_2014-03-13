@@ -620,6 +620,10 @@ export interface StageUnit {
   pos: Vec3;
   /** the start line's dirDegree (before facing) */
   lineDegree: Vec3;
+  /** the start line, the facing (IS_RIGHT) and the resulting dirDegree (placeNPC) */
+  lineIndex: number;
+  right: boolean;
+  dirDegree: Vec3;
   /** dirDegree + ADD_ROTATE (degrees), objectMatrix order */
   rotateDegree: Vec3;
   scale: number;
@@ -662,6 +666,7 @@ export function stageUnits(stage: StageData, lineMap: Parameters<typeof placeNPC
         renderType: m.renderType,
         pos: p.pos,
         lineDegree: lineDirDegree(lineMap.lines[p.lineIndex]!.dirVector),
+        lineIndex: p.lineIndex, right: n.isRight, dirDegree: p.dirDegree,
         rotateDegree: [p.dirDegree[0] + m.addRotateDegree[0], p.dirDegree[1] + m.addRotateDegree[1], p.dirDegree[2] + m.addRotateDegree[2]],
         scale: n.unitScale === -1 ? m.unitScale : n.unitScale,
       });

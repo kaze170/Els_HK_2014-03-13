@@ -336,6 +336,11 @@ export interface SceneUnit {
   renderType: number;
   outlineWidth: number;
   alpha?: boolean;
+  /**
+   * A driven unit (npcsim.ts): the clip and its time come from here instead of looping `clip` on
+   * the world clock; `matrix` may be rewritten in place between updates.
+   */
+  drive?: () => { clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number };
 }
 
 /**
@@ -358,8 +363,13 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
     kind: "skin", name: u.name, layer: XL_UNIT_0, forceLayer: false, hint: [2, u.renderType, 0],
     parts: [{ g: u.g, model: u.model, world, order }], center: centroid(u.model, inv, order), matrix: u.matrix, state,
     update(t) {
-      const ticks = u.clip ? clipTicks(u.clip, t) : 0;
-      combine(u.model, sampleLocal(u.model, u.clip, ticks), u.matrix, world);
+      const d = u.drive?.();
+      const clip = d ? d.clip : u.clip;
+      const ticks = clip ? (d ? Math.min(d.seconds * clip.ticksPerSecond, clip.period) : clipTicks(clip, t)) : 0;
+      const local = sampleLocal(u.model, clip, ticks);
+      // CKTDGXSkinAnim::UpdateAnimationFrame with m_bApplyMotionOffset: the move bone's x/z go to the unit
+      if (d?.zeroMoveBone !== undefined) { local[d.zeroMoveBone * 16 + 12] = 0; local[d.zeroMoveBone * 16 + 14] = 0; }
+      combine(u.model, local, u.matrix, world);
       r.pose(u.g, world);
     },
   };

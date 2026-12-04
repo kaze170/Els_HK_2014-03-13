@@ -31,7 +31,7 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI) and `massfile` (KGCMassFileManager name mapping). |
 | `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
@@ -358,6 +358,61 @@ column-vector form.
   - AFTER_IMAGE, reserved (delayed) and parabolic instances, the reflected-plane x flip, and the
     line-map direction for rotated die offsets without a mesh.
 
+### NPC state machine (`engine/npcstates.ts`, `engine/linequery.ts`, `engine/npcsim.ts`, `render/npcsim.ts`)
+- **Data** (`readNPCScript`): what CX2GUNPC::InitState / LoadStateData / InitPhysic and
+  CX2GUNPCAI::LoadAIDataFromLUA read, parsed once per script as in the HK build
+  (X2OPTIMIZE_NPC_ADAPTIVE_FRAME_MOVE + NPC_NONHOST_SIMULATION). State ids are GUSI_END + i in
+  INIT_STATE order. EVENT_PROCESS entries are `{ SCT, next state, condition table / function }`.
+  The server serves it at `/api/npcscript/<npc id>`.
+- **Line map queries** (`LineQuery`): ReBuildLineGroup, GetLandPosition, CanDown, CanPassUp,
+  CrossedWall, IsOnLine (GetNearestWithBound), IsOnLineConnect, GetNearestLine and
+  KTDXCollision::LineToLine, with LINEMAP_OPTIMIZE_AND_BUG_FIX / BUFFER_OVERRUN_BUG_FIX. The
+  client's quirks are kept (they are listed in the file header).
+- **Sim** (`NPCSim.step(dt)` = DoFrameMove, host side, one frame per step):
+  1. A queued StateChange runs CommonStateEnd (COOL_TIME → m_fCoolTime, the TRANSITION flag,
+     DELETE_EFFECT_SET_ON_STATE_END), StateStartHost (one rand(), VIEW_TARGET, RIGHT) and
+     CommonStateStart (ChangeAnim / Play, ANIM_SPEED, ADD_POS, SPEED_X/Y, G / DOWN_ACCEL, PASSIVE_SPEED,
+     EVENT_INTERVAL, one rand() for the ARA sound roll). STATE_COOL_TIME rejects a change until the
+     state's own timer has run out.
+  2. CommonFrameMoveHost: the AI. Targeting runs every TARGET_INTERVAL (TP_RANDOM:
+     `fRate = fRate·0.5 + 0.5` per candidate, then Oneshot(fRate·100) and `rand() % n`). A kept
+     target must be *dead*, as in the client. TargetUpdate handles the lost range, the pivot and
+     the patrol roll. Moving covers patrol, random jump / down every JUMP_INTERVAL,
+     FollowTargetPath and the walk / dash / direction-change timers. It ends in PushAIMessage
+     when the message changes.
+  3. CommonFrameMove: TIME_SPEED, effect sets (by animation time), the skin anim (ANIM_WAIT_TIME,
+     ANIM_SPEED_SET start / end timers, sounds on EventTimerOneshot with a rand() % 100 roll),
+     m_fCoolTime, PhysicProcess, PASSIVE_SPEED, then the event intervals.
+  4. CommonEventProcess: AI_DIR_CHANGE (ALLOW_DIR_CHANGE). Nothing runs while a change is queued or
+     while WAIT is cooling down. Then the events in order; the first state change wins. AI
+     messages persist until an event consumes them. Condition tables check the interval,
+     distances, above / below, play count, Y speed, state time, ANIM_TIMER, target, height, view
+     direction, foot, same line and RATE (Oneshot).
+  5. BackupPosition (position and line).
+- **PhysicProcess:**
+  - X speed decays by RELOAD_ACCEL. Without LAND_CONNECT, gravity applies (G, MAX_G_SPEED,
+    DOWN_ACCEL).
+  - Movement follows the line direction (flattened in the air), plus the line speed and the move
+    bone's motion offset (APPLY_ANIM_MOVE). CanPassUp blocks rising. CrossedWall restores x/z.
+  - Landing tries IsOnLine (r 30), then IsOnLineConnect, then a −2-linked line end, then CanDown,
+    then the backup position. The rotation is the line's dirDegree, turned 180° when facing left.
+- **Skin anim additions** (`XSkinAnim`): EventTimerOneshot / ResetOneshot, and the move bone
+  ("Bip01"; CKTDXDeviceXSkinMesh's default). Its local x/z feed `m_MotionOffset`, and the renderer
+  zeroes them (m_bApplyMotionOffset).
+- **Preview:** in the 副本 tab every placed NPC whose script parses is driven by a sim at 60 Hz
+  (`StageNPCSim`), and the HUD shows each NPC's state, AI message, MoveState and target. The AI's
+  target is a stand-in "player" at the first red-team start position, walked along the lines
+  with ←/→. `gpusnap --dungeon ID --npcsim S [--target x,y,z]` renders the stage after S seconds.
+- **Not done:**
+  - Other units: push / pass, damage and HP (no dying), and other NPCs as targets.
+  - The Lua hooks: LUA_STATE_START / FRAME_MOVE / STATE_END, SCT_CONDITION_FUNCTION (false) and
+    a condition table's CONDITION_FUNCTION (true).
+  - Group AI, AI_FLY, escape / flee, target priorities other than TP_RANDOM, and the remaining
+    condition-table fields (HP / MP, flags, commands, user counts, timers).
+  - Line-map rects, bungee lines, extra damage (frozen / shock / slow) and triggers.
+  - Effect sets and sounds are reported as hooks / HUD log but not drawn in the stage view.
+  - FollowTargetPath's jump / down probes are an approximation of the client's.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -377,6 +432,7 @@ column-vector form.
 | XMeshPlayer scripts | `CKTDGXMeshPlayer` / `CXMeshPlayerTokenizer` / `CXMeshInstance` source | All 6 files compile with no error (3,477 templets). With their real meshes, 3,431 instances are created (42 meshes are not shipped), and none throws or produces non-finite matrices during 10 s at 60 Hz. 2,858 end by themselves. The 694 that never draw are explained by the data: 393 have DRAWCOUNT 0, the others have no ANINAME or name an animation the mesh lacks (`test/formats/xmeshplayer.test.ts`) |
 | Effect sets | `CX2EffectSet` / `KTDGCamera` source | UI 56 + game 2,969 sets load with no script error. Every set plays for 10 s on a stand-in unit: no exception and no non-finite camera values. 2,381 sets end by themselves. 15,376 effects are created; 219 fail on 153 templet names that are not in the shipped scripts (`test/engine/effectset.test.ts`) |
 | Damage effects | `CX2DamageEffect` source | 3,240 templets load with no script error; every one names a main mesh. With damage effects on, all 3,025 sets play for 20 s at 60 Hz: no exception and no non-finite values. 1,279 sets contain damage effects, and 1,186 of them end by themselves. The sets create 2,138 damage effects; the engine creates 2,853 in total (715 children), plus 5,410 particles and 225 camera shakes. 60 creates fail, on 46 distinct resources (templets or meshes that are not shipped) (`test/engine/damageeffect.test.ts`) |
+| NPC state machine | `CX2GUNPC` / `CX2GUNPCAI` / `CKTDGLineMap` source | Bee.lua parses (23 states, no missing table or unknown next state). In El_Forest_West_Stage3 it runs deterministically (MSVC rand() seed 1): START → WAIT → WALK → WAIT → ATTACK, then the 10 s random jump (JUMP_UP → JUMP_DOWN → LANDING), never below its line. Every (NPC, world) pair placed by the 229 dungeons (2,653 pairs, 666 scripts) runs 5 s at 60 Hz: no exception and no non-finite position or rotation. 27 states name a clip their model lacks (`test/engine/npc.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):

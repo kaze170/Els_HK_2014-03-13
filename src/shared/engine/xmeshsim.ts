@@ -72,38 +72,128 @@ export class XSkinAnim {
   transition = 0.1;
   playSpeed = 1;
   nowPlayCount = 0;
+  /** m_fOneshotTime: the furthest m_fAnimBeforeTime reached since Play / ResetOneshot (EventTimerOneshot) */
+  oneshotTime = 0;
   clip?: Clip;
   clipIndex = 0;
   /** animation-controller time since ChangeAnim, and the speed ramp keyed at ChangeAnim */
   private acTime = 0;
   private ramp = 0;
+  private base = 0;
+  private s0 = 0;
+  /** SetPlaySpeed keyed a speed change since ChangeAnim */
+  private keyed = false;
   /** at least one OnFrameMove ran (GetProcessFrameMove) */
   processed = false;
+  /**
+   * The move bone ("Bip01", m_bMoveBone): its frame index and its rest local translation x/z (used
+   * when a clip has no track for it). UpdateAnimationFrame takes the bone's local _41/_43 each
+   * frame: m_MotionOffset = now - back. With m_bApplyMotionOffset the renderer zeroes the bone's
+   * local x/z (the unit's position carries the motion instead); without it the offset is 0.
+   */
+  moveBone?: { frame: number; rest: [number, number] };
+  /** m_bApplyMoveBone (CX2GUNPC: the state's APPLY_MOVEBONE) */
+  applyMoveBone = true;
+  /** m_bApplyMotionOffset */
+  applyMotionOffset = true;
+  /** m_MotionOffset (x, z; y is always 0) and m_MotionMoveNow / m_MotionMoveBack */
+  readonly motionOffset: [number, number] = [0, 0];
+  private moveNow: [number, number] = [0, 0];
 
   constructor(readonly clips: Clip[]) {}
 
-  /** D3DX track position (unclamped) */
+  /** the move bone's local translation x/z in the current clip at the current time */
+  moveBoneLocal(): [number, number] {
+    const mb = this.moveBone, c = this.clip;
+    if (!mb || !c) return [0, 0];
+    const tr = c.tracks.find((t) => t.frame === mb.frame);
+    if (!tr || !tr.translations.times.length) return mb.rest;
+    const ticks = Math.min(this.currTime * c.ticksPerSecond, c.period);
+    const ts = tr.translations.times, v = tr.translations.values, n = ts.length;
+    if (ticks <= ts[0]!) return [v[0]!, v[2]!];
+    if (ticks >= ts[n - 1]!) return [v[(n - 1) * 3]!, v[(n - 1) * 3 + 2]!];
+    let i = 0;
+    while (i + 1 < n && ts[i + 1]! < ticks) i++;
+    const a = ts[i]!, b = ts[i + 1]!, f = b > a ? (ticks - a) / (b - a) : 0;
+    return [v[i * 3]! + (v[(i + 1) * 3]! - v[i * 3]!) * f, v[i * 3 + 2]! + (v[(i + 1) * 3 + 2]! - v[i * 3 + 2]!) * f];
+  }
+  /** UpdateAnimationFrame's move-bone step */
+  private updateMoveBone(): void {
+    if (!this.applyMoveBone || !this.moveBone) return;
+    const back = this.moveNow;
+    const now = this.moveBoneLocal();
+    this.motionOffset[0] = now[0] - back[0];
+    this.motionOffset[1] = now[1] - back[1];
+    if (this.applyMotionOffset) this.moveNow = [now[0], now[1]];
+    else { this.motionOffset[0] = this.motionOffset[1] = 0; this.moveNow = [0, 0]; }
+  }
+
+  /**
+   * D3DX track position (unclamped): `base` plus the integral of the track speed since the last
+   * speed key, the speed going linearly from `s0` to playSpeed over `ramp` seconds.
+   */
   get trackPosition(): number {
     const s = this.playSpeed, g = this.acTime, d = this.ramp;
-    if (d <= 0) return s * g;
-    return g <= d ? (s * g * g) / (2 * d) : s * (g - d / 2);
+    if (!this.keyed) {
+      if (d <= 0) return s * g;
+      return g <= d ? (s * g * g) / (2 * d) : s * (g - d / 2);
+    }
+    if (d <= 0) return this.base + s * g;
+    const s0 = this.s0;
+    return g <= d ? this.base + s0 * g + ((s - s0) * g * g) / (2 * d) : this.base + ((s0 + s) * d) / 2 + s * (g - d);
+  }
+  /** the track's current speed (m_fAnimCurrSpeed) */
+  get currSpeed(): number {
+    const d = this.ramp, g = this.acTime;
+    return d > 0 && g < d ? this.s0 + ((this.playSpeed - this.s0) * g) / d : this.playSpeed;
   }
   /** GetMaxAnimationTime */
   get maxAnimationTime(): number { return this.maxTime - this.transition; }
 
-  changeAnimByName(name: string): boolean {
+  changeAnimByName(name: string, transition = true): boolean {
     const i = this.clips.findIndex((c) => c.name === name);
-    return i >= 0 && this.changeAnim(i);
+    return i >= 0 && this.changeAnim(i, transition);
   }
-  changeAnim(index: number): boolean {
+  /**
+   * SetPlaySpeed: KeyTrackSpeed(now track, speed, ..., m_fTransitionTime / speed) — the speed ramps
+   * from the current track speed to the new one (the key is taken to start now).
+   */
+  setPlaySpeed(speed: number): void {
+    if (speed === this.playSpeed && this.currSpeed === speed) return;
+    const pos = this.trackPosition, cur = this.currSpeed;
+    this.base = pos;
+    this.s0 = cur;
+    this.acTime = 0;
+    this.playSpeed = speed;
+    this.ramp = speed > 0 ? this.transition / speed : 0;
+    this.keyed = true;
+  }
+  /** UpdateBeforeAnimationTime: m_fAnimBeforeTime = m_fAnimCurrTime */
+  updateBeforeAnimationTime(): void { this.beforeTime = this.currTime; }
+  /**
+   * ChangeAnim(index, transition): with transition the new track's speed is keyed from 0 to
+   * m_fPlaySpeed over m_fTransitionTime / m_fPlaySpeed, without it over 0.00001 s.
+   */
+  changeAnim(index: number, transition = true): boolean {
     const clip = this.clips[index];
     if (!clip) return false;
     this.clip = clip;
     this.clipIndex = index;
     this.acTime = 0;
+    this.base = 0;
+    this.s0 = 0;
+    this.keyed = false;
+    this.moveNow = [0, 0];
     this.currTime = 0;
     this.beforeTime = 0;
-    this.ramp = this.transition / this.playSpeed;
+    if (transition) this.ramp = this.transition / this.playSpeed;
+    else {
+      // the same D3DX track is reused: its speed (the previous m_fPlaySpeed) is keyed to
+      // m_fPlaySpeed over 0.00001 s
+      this.ramp = 0.00001;
+      this.keyed = true;
+      this.s0 = this.playSpeed;
+    }
     this.maxTime = clip.ticksPerSecond > 0 ? clip.period / clip.ticksPerSecond : 0;
     this.transition = Math.max(this.maxTime / 10, 0.03);
     return true;
@@ -112,15 +202,27 @@ export class XSkinAnim {
     this.state = XAnimState.XAS_PLAYING;
     this.playType = type;
     this.nowPlayCount = 0;
+    this.oneshotTime = 0;
   }
+  /** ResetOneshot */
+  resetOneshot(): void { this.oneshotTime = 0; }
   private update(dt: number): void {
     this.acTime += dt;
     this.beforeTime = this.currTime;
     this.currTime = Math.min(Math.max(this.trackPosition, 0), this.maxTime);
+    this.oneshotTime = Math.max(this.oneshotTime, this.beforeTime);
+    this.updateMoveBone();
   }
   /** CKTDGXSkinAnim::EventTimer: m_fAnimBeforeTime < t <= m_fAnimCurrTime */
   eventTimer(t: number): boolean {
     return this.beforeTime < t && this.currTime >= t;
+  }
+  /**
+   * EventTimerOneshot: EventTimer that fires once per Play / ResetOneshot even when a looping clip
+   * passes t again (m_fOneshotTime only grows).
+   */
+  eventTimerOneshot(t: number): boolean {
+    return this.beforeTime < t && this.currTime >= t && this.oneshotTime < t;
   }
   frameMove(dt: number): void {
     if (this.state === XAnimState.XAS_PLAYING) {
@@ -135,6 +237,7 @@ export class XSkinAnim {
       this.update(0);
     } else {
       this.beforeTime = this.currTime;
+      this.oneshotTime = Math.max(this.oneshotTime, this.beforeTime);
     }
     this.processed = true;
   }

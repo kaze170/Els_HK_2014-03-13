@@ -7,7 +7,8 @@ import type { StageUnit } from "../engine/dungeon.ts";
 import { resolveStage0Texture, xetTextureNames, type XetFile } from "../formats/xet.ts";
 import { type GpuModel, type XRenderer } from "./gpu.ts";
 import type { Model } from "./model.ts";
-import { addSceneUnit, objectMatrix, type ModelLoader, type TextureLoader, type WorldScene } from "./world.ts";
+import type { PlacedStageUnit } from "./npcsim.ts";
+import { addSceneUnit, objectMatrix, type ModelLoader, type SceneUnit, type TextureLoader, type WorldScene } from "./world.ts";
 
 const DEG = Math.PI / 180;
 
@@ -16,10 +17,11 @@ export function idleClip(model: Model): Model["clips"][number] | undefined {
   return model.clips.find((c) => /^wait/i.test(c.name)) ?? model.clips.find((c) => /wait/i.test(c.name)) ?? model.clips[0];
 }
 
-/** Upload and place every unit; returns the names of models that did not load. */
+/** Upload and place every unit (collected in `placed` when given); returns the names of models that did not load. */
 export async function addStageUnits(
   r: XRenderer, scene: WorldScene, units: StageUnit[],
   loadModel: ModelLoader, textures: TextureLoader, readXet: (name: string) => Promise<XetFile | undefined> | XetFile | undefined,
+  placed?: PlacedStageUnit[],
 ): Promise<string[]> {
   const missing = new Set<string>();
   const texCache = new Map<string, Promise<GPUTexture | undefined>>();
@@ -61,11 +63,13 @@ export async function addStageUnits(
       g.stage0 = (org) => resolveStage0Texture(org, xet, clip?.name ?? "", 0, (n) => g.textureFor(n) !== undefined);
     }
     const rot = u.rotateDegree.map((d) => d * DEG) as [number, number, number];
-    addSceneUnit(r, scene, {
+    const su: SceneUnit = {
       name: u.motionFileName, model: m, g, clip,
       matrix: objectMatrix(u.pos, rot, [u.scale, u.scale, u.scale]),
       renderType: u.renderType, outlineWidth: 1.2,
-    });
+    };
+    addSceneUnit(r, scene, su);
+    placed?.push({ unit: u, model: m, scene: su });
   }));
   return [...missing];
 }
