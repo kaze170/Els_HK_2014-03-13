@@ -15,7 +15,7 @@ import type { KmeFile, KsmFile, KsmMaterial, FvfLayout } from "../formats/ksm.ts
 import { optimizeKeys, type OptimizeOptions } from "../formats/kacopt.ts";
 import type { XFrame, XMesh, XScene } from "../formats/xmesh.ts";
 import { frames as xFrames } from "../formats/xmesh.ts";
-import { compose, decompose, identity, mul, slerp, type Mat4 } from "./math.ts";
+import { compose, decompose, identity, mul, rotationYawPitchRoll, slerp, type Mat4 } from "./math.ts";
 
 export interface ModelMaterial {
   texture?: string;
@@ -304,6 +304,23 @@ export function attachWorld(part: Model, skeleton: Model, skeletonWorld: Float32
   const n = Math.min(po.length, so.length);
   for (let j = 0; j < n; j++) world.set(skeletonWorld.subarray(so[j]! * 16, so[j]! * 16 + 16), po[j]! * 16);
   return world;
+}
+
+/**
+ * CX2Eqip::OnFrameMove for UT_ATTACH_ANIM / UT_ATTACH_NORMAL items: the item model is its own
+ * skin anim (looping m_AniName) whose root matrix (UseDXMatrix) is
+ *   Scaling(renderScale) * RotationYawPitchRoll(rot.y, rot.x, rot.z) * Translation(frameOffset) * attachFrame.combineMatrix
+ * with the per-UNIT_TYPE scale / rotate / offset from the item templet. Returns that root, or
+ * undefined when the owner has no frame of that name (GetCloneFrame: exact, case-sensitive).
+ */
+export function attachRoot(owner: Model, ownerWorld: Float32Array, frameName: string, scale: ArrayLike<number> = [1, 1, 1], rotate: ArrayLike<number> = [0, 0, 0], offset: ArrayLike<number> = [0, 0, 0]): Mat4 | undefined {
+  const f = owner.frames.findIndex((fr) => fr.name === frameName);
+  if (f < 0) return undefined;
+  const sc = identity(); sc[0] = scale[0]!; sc[5] = scale[1]!; sc[10] = scale[2]!;
+  const rot = rotationYawPitchRoll(new Float32Array(16), rotate[1]!, rotate[0]!, rotate[2]!);
+  const local = mul(new Float32Array(16), sc, rot);
+  local[12] += offset[0]!; local[13] += offset[1]!; local[14] += offset[2]!; // * Translation
+  return mul(new Float32Array(16), local, ownerWorld.subarray(f * 16, f * 16 + 16));
 }
 
 function emptyTrack(): KeyTrack { return { times: new Float32Array(0), values: new Float32Array(0) }; }

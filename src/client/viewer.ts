@@ -7,7 +7,7 @@
 import { decodeImage } from "../shared/formats/image.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
-import { attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
+import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>("c");
@@ -73,7 +73,9 @@ function loadTexture(name: string): Promise<GPUTexture | undefined> {
 // ---------------------------------------------------------------------------
 // scene
 
-interface Loaded { name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array }
+/** UT_ATTACH_ANIM / UT_ATTACH_NORMAL items hang off a named owner frame instead of copying frames by index. */
+interface Attach { item: number; frame: string; scale: number[]; rotate: number[]; offset: number[]; clip: number }
+interface Loaded { name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array; attach?: Attach }
 let main: Loaded | undefined;
 let parts: Loaded[] = [];
 let clipIndex = 0;
@@ -124,10 +126,15 @@ async function setMain(name: string) {
   status("");
 }
 
-async function addPart(name: string) {
+async function addPart(name: string, attach?: Omit<Attach, "clip"> & { aniName?: string }) {
   if (!main) return setMain(name);
   status(`載入部件 ${name} …`);
-  parts.push(await build(name));
+  const l = await build(name);
+  if (attach) {
+    const clip = attach.aniName ? l.model.clips.findIndex((c) => c.name === attach.aniName) : -1;
+    l.attach = { item: attach.item, frame: attach.frame, scale: attach.scale, rotate: attach.rotate, offset: attach.offset, clip };
+  }
+  parts.push(l);
   refreshScene();
   status("");
 }
@@ -147,7 +154,11 @@ function pose() {
   combine(main.model, local, undefined, main.world);
   renderer.pose(main.gpu, main.world);
   for (const p of parts) {
-    attachWorld(p.model, main.model, main.world, p.world);
+    const root = p.attach && attachRoot(main.model, main.world, p.attach.frame, p.attach.scale, p.attach.rotate, p.attach.offset);
+    if (p.attach && root) {
+      const c = p.model.clips[p.attach.clip];
+      combine(p.model, sampleLocal(p.model, c, c ? clipTicks({ ...c, playback: 0 }, seconds) : 0), root, p.world); // XAP_LOOP
+    } else attachWorld(p.model, main.model, main.world, p.world);
     renderer.pose(p.gpu, p.world);
   }
 }
@@ -231,7 +242,49 @@ const results = $<HTMLUListElement>("results");
 let kind = "all";
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
+interface ItemHit { id: number; name: string; type: string; grade: string; use: string; unit: string; models: string[]; xet: string; level: number }
+const gradeColor: Record<string, string> = { UNIQUE: "#ffcc99", ELITE: "#ff66ff", RARE: "#ffff66", LOW: "#888888" };
+
+interface ItemDetail extends ItemHit {
+  attachFrames: string[]; ani: string;
+  renderScale: Record<string, number[]>; renderRotate: Record<string, number[]>; frameOffset: Record<string, number[]>;
+}
+async function equipItem(id: number) {
+  const r = await fetch(`/api/item/${id}`);
+  if (!r.ok) return;
+  const it = (await r.json()) as ItemDetail;
+  const attached = it.use === "ATTACH_ANIM" || it.use === "ATTACH_NORMAL";
+  for (const [i, m] of it.models.entries()) {
+    if (main && (main.name === m || parts.some((p) => p.name === m && p.attach?.item === (attached ? id : undefined)))) continue;
+    // per-UNIT_TYPE values; the item's own unit type is the owner it was made for
+    const frame = it.attachFrames[i] ?? it.attachFrames[0];
+    await addPart(m, attached && frame ? {
+      item: id, frame, aniName: it.ani,
+      scale: it.renderScale[it.unit] ?? [1, 1, 1], rotate: it.renderRotate[it.unit] ?? [0, 0, 0], offset: it.frameOffset[it.unit] ?? [0, 0, 0],
+    } : undefined);
+  }
+  equipped.add(id);
+  saveHash();
+}
+const equipped = new Set<number>();
+
+async function runItemSearch() {
+  const r = await fetch(`/api/items?q=${encodeURIComponent(q.value)}&limit=400`);
+  const list = (await r.json()) as ItemHit[];
+  results.replaceChildren(...list.map((it) => {
+    const li = document.createElement("li");
+    li.title = `#${it.id} · ${it.type} · ${it.use} · ${it.unit} · Lv${it.level}\n${it.models.join("\n")}${it.xet ? `\nXET ${it.xet}` : ""}\n點擊：裝備到目前骨架`;
+    const n = document.createElement("span"); n.className = "n"; n.textContent = it.name;
+    if (gradeColor[it.grade]) n.style.color = gradeColor[it.grade]!;
+    const s = document.createElement("span"); s.className = "s"; s.textContent = `${it.unit.slice(0, 3)} ${it.id}`;
+    li.append(n, s);
+    li.onclick = () => void equipItem(it.id);
+    return li;
+  }));
+}
+
 async function runSearch() {
+  if (kind === "item") return runItemSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -323,7 +376,11 @@ function status(t: string) {
 function saveHash() {
   const h = new URLSearchParams();
   if (main) h.set("m", main.name);
-  if (parts.length) h.set("p", parts.map((p) => p.name).join(","));
+  const fromItems = parts.filter((p) => p.attach);
+  const plain = parts.filter((p) => !p.attach);
+  if (plain.length) h.set("p", plain.map((p) => p.name).join(","));
+  const ids = [...new Set(fromItems.map((p) => p.attach!.item))];
+  if (ids.length) h.set("i", ids.join(","));
   const c = currentClip();
   if (c) h.set("c", c.name);
   history.replaceState(null, "", `#${h.toString()}`);
@@ -339,6 +396,7 @@ void runSearch();
 if (h.get("m")) {
   await setMain(h.get("m")!);
   for (const p of (h.get("p") ?? "").split(",").filter(Boolean)) await addPart(p);
+  for (const id of (h.get("i") ?? "").split(",").filter(Boolean)) await equipItem(Number(id));
 } else {
   await setMain("Motion_Elsword_SwordMan.x");
   saveHash();

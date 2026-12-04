@@ -42,6 +42,19 @@ export function compose(out: Mat4, s: ArrayLike<number>, q: ArrayLike<number>, t
   return out;
 }
 
+/**
+ * D3DXMatrixRotationYawPitchRoll: roll about Z, then pitch about X, then yaw about Y
+ * (row vectors: R = Rz(roll) * Rx(pitch) * Ry(yaw)).
+ */
+export function rotationYawPitchRoll(out: Mat4, yaw: number, pitch: number, roll: number): Mat4 {
+  const sy = Math.sin(yaw), cy = Math.cos(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch), sr = Math.sin(roll), cr = Math.cos(roll);
+  out[0] = cr * cy + sr * sp * sy; out[1] = sr * cp; out[2] = sr * sp * cy - cr * sy; out[3] = 0;
+  out[4] = cr * sp * sy - sr * cy; out[5] = cr * cp; out[6] = sr * sy + cr * sp * cy; out[7] = 0;
+  out[8] = cp * sy; out[9] = -sp; out[10] = cp * cy; out[11] = 0;
+  out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 1;
+  return out;
+}
+
 /** D3DXMatrixDecompose (scale, rotation, translation); rows are the scaled basis vectors. */
 export function decompose(m: ArrayLike<number>): { s: Vec3; q: Quat; t: Vec3 } {
   const t: Vec3 = [m[12]!, m[13]!, m[14]!];

@@ -127,3 +127,25 @@ describe.skipIf(!HAVE_DATA)("real data (data/*.kom)", () => {
     expect(Number.isFinite(mul(new Float32Array(16), w.subarray(0, 16), w.subarray(0, 16))[0]!)).toBe(true);
   });
 });
+
+describe("item attachment (CX2Eqip UT_ATTACH_*)", () => {
+  test("RotationYawPitchRoll = Rz(roll) * Rx(pitch) * Ry(yaw)", async () => {
+    const { rotationYawPitchRoll, mul, identity } = await import("../../src/shared/render/math.ts");
+    const rz = (a: number) => { const m = identity(); m[0] = Math.cos(a); m[1] = Math.sin(a); m[4] = -Math.sin(a); m[5] = Math.cos(a); return m; };
+    const rx = (a: number) => { const m = identity(); m[5] = Math.cos(a); m[6] = Math.sin(a); m[9] = -Math.sin(a); m[10] = Math.cos(a); return m; };
+    const ry = (a: number) => { const m = identity(); m[0] = Math.cos(a); m[2] = -Math.sin(a); m[8] = Math.sin(a); m[10] = Math.cos(a); return m; };
+    const want = mul(new Float32Array(16), mul(new Float32Array(16), rz(0.7), rx(-0.4)), ry(1.9));
+    const got = rotationYawPitchRoll(new Float32Array(16), 1.9, -0.4, 0.7);
+    for (let i = 0; i < 16; i++) expect(got[i]!).toBeCloseTo(want[i]!, 6);
+  });
+  test("attachRoot: S * R * T * frame.combine; unknown frame -> undefined", async () => {
+    const { attachRoot } = await import("../../src/shared/render/model.ts");
+    const owner = { frames: [{ name: "Bip01", parent: -1, matrix: new Float32Array(16) }, { name: "Dummy1_Rhand", parent: 0, matrix: new Float32Array(16) }] } as never;
+    const world = new Float32Array(32); world.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]); world.set([0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1], 16);
+    expect(attachRoot(owner, world, "dummy1_rhand")).toBeUndefined();
+    const r = attachRoot(owner, world, "Dummy1_Rhand", [2, 2, 2], [0, 0, 0], [1, 0, 0])!;
+    // point (1,0,0): scale -> (2,0,0), offset -> (3,0,0), frame rotates x->y -> (0,3,0), then +(10,20,30)
+    const x = 1 * r[0]! + r[12]!, y = 1 * r[1]! + r[13]!, z = 1 * r[2]! + r[14]!;
+    expect([x, y, z]).toEqual([10, 23, 30]);
+  });
+});

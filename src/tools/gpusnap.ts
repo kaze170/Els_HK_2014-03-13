@@ -1,6 +1,7 @@
 /**
  * Render a mesh with the WebGPU XRenderer port (headless Dawn) to PNG.
  *   bun src/tools/gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]
+ *                            [--items ID,ID,...]   equip Item.kim items (SKIN: frame copy; ATTACH_*: hung on the attach frame)
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -8,7 +9,8 @@ import { KomAssets } from "../node/komassets.ts";
 import { encodePng } from "../node/png.ts";
 import { decodeImage } from "../shared/formats/image.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type RenderType } from "../shared/render/gpu.ts";
-import { clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder } from "../shared/render/model.ts";
+import { KimFile, UseType } from "../shared/formats/kim.ts";
+import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const args = process.argv.slice(2);
 const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
@@ -31,9 +33,34 @@ const world = combine(model, sampleLocal(model, clip, clip ? clipTicks(clip, Num
 const order = skinMeshDrawOrder(model);
 r.pose(g, world);
 const b = poseBounds(model, world, deform, order);
+const extra: { g: ReturnType<typeof r.upload>; order: number[] }[] = [];
+if (opt("--items")) {
+  const kim = new KimFile(assets.read("Item.kim")!);
+  const tex = (n: string) => { const bb = assets.read(n); try { return bb ? decodeImage(bb) : undefined; } catch { return undefined; } };
+  for (const id of opt("--items")!.split(",").map(Number)) {
+    const t = kim.getItemTemplet(id);
+    if (!t) { console.error(`no item ${id}`); continue; }
+    for (const [i, m] of t.modelNames.entries()) {
+      if (!m) continue;
+      const part: Model = await loadModel(assets.read(m) ?? (console.error(`missing ${m}`), new Uint8Array()));
+      let pw: Float32Array;
+      const frame = t.attachFrameName(i) || t.attachFrameName(0);
+      const root = (t.useType === UseType.ATTACH_ANIM || t.useType === UseType.ATTACH_NORMAL) && frame
+        ? attachRoot(model, world, frame, t.renderScale(t.unitType), t.renderRotate(t.unitType), t.frameOffset(t.unitType)) : undefined;
+      if (root) {
+        const c = t.aniName ? part.clips.find((cc) => cc.name === t.aniName) : undefined;
+        pw = combine(part, sampleLocal(part, c, 0), root);
+      } else pw = attachWorld(part, model, world);
+      const pg = r.upload(part, tex, param);
+      r.pose(pg, pw);
+      extra.push({ g: pg, order: skinMeshDrawOrder(part) });
+      console.log(`item ${id} ${t.name}: ${m} ${root ? `on ${frame}` : "by frame index"}`);
+    }
+  }
+}
 const fov = Math.PI / 4;
 const vp = orbitViewProj(b.center, (b.radius / Math.sin(fov / 2)) * 1.05, (Number(opt("--yaw") ?? 0) * Math.PI) / 180, 0.15, w / h, fov);
-const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => r.draw(pass, g, vp, order));
+const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { r.draw(pass, g, vp, order); for (const e of extra) r.draw(pass, e.g, vp, e.order); });
 const out = opt("--out") ?? `${name.replace(/\.[^.]+$/, "")}.gpu.png`;
 writeFileSync(out, encodePng(w, h, px));
 console.log(`${out}: ${param.renderType}, meshes ${order.length}/${model.meshes.length}`);

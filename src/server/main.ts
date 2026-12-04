@@ -5,11 +5,14 @@
  *   GET /                      viewer page
  *   GET /app.js                client bundle (built on demand from src/client/viewer.ts)
  *   GET /api/search?q=&kind=   mesh / motion name search  -> [{ name, size, kom }]
+ *   GET /api/items?q=&unit=    item templet search over Item.kim (name or ID; unit = UNIT_TYPE)
+ *   GET /api/item/<id>         one item templet, all fields
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup)
  */
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { KomAssets } from "../node/komassets.ts";
+import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shared/formats/kim.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -17,6 +20,52 @@ const assets = new KomAssets(join(ROOT, "data"));
 const entries = assets.entries().sort((a, b) => a.name.localeCompare(b.name));
 const meshes = entries.filter((e) => /\.(x|y)$/i.test(e.name));
 console.log(`[server] ${entries.length} KOM members, ${meshes.length} meshes`);
+
+// CX2ItemManager: the client only ever reads the preprocessed table (Item.lua is not shipped).
+const kimBytes = assets.read("Item.kim");
+const kim = kimBytes ? new KimFile(kimBytes) : undefined;
+if (kim) console.log(`[server] Item.kim: ${kim.numItems} items, ${kim.numSets} sets`);
+const UNIT_TYPES = ["NONE", "ELSWORD", "ARME", "LIRE", "RAVEN", "EVE", "CHUNG", "ARA", "ELESIS", "ADD"];
+
+function itemSummary(t: ItemTemplet) {
+  return {
+    id: t.itemID, name: t.name, type: ItemType[t.itemType], grade: ItemGrade[t.itemGrade], use: UseType[t.useType],
+    unit: UNIT_TYPES[t.unitType] ?? t.unitType, unitClass: t.unitClass, eqip: t.eqipPosition, level: t.useLevel, fashion: t.fashion,
+    models: t.modelNames.filter(Boolean), xet: t.textureChangeXETName, aniXet: t.aniXETName, ani: t.aniName, shop: t.shopImage,
+  };
+}
+function itemDetail(t: ItemTemplet) {
+  const units = Array.from({ length: UNIT_TYPES.length }, (_, u) => u);
+  const perUnit = <R>(f: (u: number) => R, skip: (r: R) => boolean) =>
+    Object.fromEntries(units.map((u) => [UNIT_TYPES[u]!, f(u)] as const).filter(([, r]) => !skip(r)));
+  const isZero = (v: number[]) => v.every((x) => x === 0), isOne = (v: number[]) => v.every((x) => x === 1);
+  return {
+    ...itemSummary(t), description: t.description, descriptionInShop: t.descriptionInShop, attachFrames: t.attachFrameNames.filter(Boolean),
+    dropViewer: t.dropViewer, flags: t.flags >>> 0, flags2: t.flags2, itemLevel: t.itemLevel, price: t.price, pricePvP: t.pricePvPPoint,
+    priceType: t.shopPriceType, period: t.periodType, quantity: t.quantity, endurance: t.endurance, setID: t.setID,
+    setName: t.setID ? kim!.getSetItem(t.setID)?.setName : undefined, stat: t.stat, statRelLV: t.statRelLV, addMaxMP: t.addMaxMP,
+    sockets: t.socketOptions, randomSockets: t.randomSocketOptions, buffFactors: t.buffFactorIndices, specialAbilities: t.specialAbilities,
+    attachedMeshes: t.attachedMeshes, attachedParticles: t.attachedParticles,
+    frameOffset: perUnit((u) => t.frameOffset(u), isZero), renderScale: perUnit((u) => t.renderScale(u), isOne),
+    renderRotate: perUnit((u) => t.renderRotate(u), isZero), commonModel: perUnit((u) => t.commonItemModelName(u), (r) => !r),
+    commonXet: perUnit((u) => t.commonItemXETName(u), (r) => !r), slashTrace: t.slashTraceColors(0, { ARA: 7, ELESIS: 8 }),
+  };
+}
+function searchItems(q: string, unit: number | undefined, limit: number) {
+  if (!kim) return [];
+  const id = /^\d+$/.test(q.trim()) ? Number(q.trim()) : undefined;
+  if (id !== undefined) { const t = kim.getItemTemplet(id); if (t) return [itemSummary(t)]; }
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const t of kim.templets()) {
+    if (unit !== undefined && t.unitType !== unit) continue;
+    if (!t.modelName(0)) continue; // only things the viewer can show
+    const hay = `${t.name} ${t.modelName(0)}`.toLowerCase();
+    if (terms.every((w) => hay.includes(w))) out.push(itemSummary(t));
+    if (out.length >= limit) break;
+  }
+  return out;
+}
 
 let bundle: { js: string; stamp: number } | undefined;
 function newestSource(): number {
@@ -65,6 +114,14 @@ const server = Bun.serve({
       if (path === "/api/search") {
         const r = search(url.searchParams.get("q") ?? "", url.searchParams.get("kind") ?? "all", Math.min(1000, Number(url.searchParams.get("limit") ?? 300)));
         return Response.json(r);
+      }
+      if (path === "/api/items") {
+        const u = url.searchParams.get("unit");
+        return Response.json(searchItems(url.searchParams.get("q") ?? "", u ? Number(u) : undefined, Math.min(1000, Number(url.searchParams.get("limit") ?? 300))));
+      }
+      if (path.startsWith("/api/item/")) {
+        const t = kim?.getItemTemplet(Number(path.slice(10)));
+        return t ? Response.json(itemDetail(t)) : new Response("not found", { status: 404 });
       }
       if (path.startsWith("/asset/")) {
         const bytes = assets.read(path.slice(7));
