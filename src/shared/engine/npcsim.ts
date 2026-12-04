@@ -9,17 +9,21 @@
  *     RIGHT), CommonStateStart (anim, speeds, ADD_POS, event intervals, ...);
  *  2. CommonFrameMoveHost: the AI (CX2GUNPCAI::OnFrameMove: Targeting -> TargetUpdate -> Moving
  *     -> FollowTargetPath -> PushAIMessage);
- *  3. CommonFrameMove: TIME_SPEED, the state's effect sets, the skin anim (ANIM_WAIT_TIME,
- *     ANIM_SPEED_SET timed speeds, sounds), m_fCoolTime, PhysicProcess, PASSIVE_SPEED, event
+ *  3. CommonFrameMove: TIME_SPEED, the state's effect sets, the Lua timers (m_aTimerList), the
+ *     state time, the skin anim (ANIM_WAIT_TIME, ANIM_SPEED_SET timed speeds, sounds),
+ *     m_fCoolTime, PhysicProcess, PASSIVE_SPEED, COMMON_FRAME_FUNC + LUA_FRAME_MOVE_FUNC, event
  *     intervals;
- *  4. CommonEventProcess: EVENT_PROCESS in order, the first state change wins;
+ *  4. CommonEventProcess: EVENT_PROCESS in order, the first state change wins (CONDITION_FUNCTION
+ *     events and a condition table's CONDITION_FUNCTION call the script's Lua predicate);
  *  5. OnFrameMove_PostProcess: BackupPosition (position + line index).
+ * LUA_STATE_START_FUNC runs at the end of CommonStateStart, LUA_STATE_END_FUNC at the end of
+ * CommonStateEnd. The Lua functions run through `opt.lua` (engine/npclua.ts binds CX2GUNPC,
+ * CX2Game, ... to this sim); without it they are skipped (CONDITION_FUNCTION events are false, a
+ * condition table's CONDITION_FUNCTION passes).
  *
- * Not simulated: other units (pushing / passing / damage / HP: the NPC never dies here), the
- * Lua hooks (LUA_STATE_START_FUNC / LUA_FRAME_MOVE_FUNC / ...; SCT_CONDITION_FUNCTION events are
- * false, a condition table's CONDITION_FUNCTION is true), group AI, AI_FLY, line-map rects,
- * bungee lines, extra damage (frozen / shock / slow), world triggers. Speed rates
- * (GetWalkSpeed / GetJumpSpeed / move-speed power) are 1, GetEnableDash() is true.
+ * Not simulated: other units (pushing / passing / damage: the NPC never dies here), group AI,
+ * AI_FLY, line-map rects, bungee lines, extra damage (frozen / shock / slow), world triggers.
+ * Speed rates (GetWalkSpeed / GetJumpSpeed / move-speed power) are 1, GetEnableDash() is true.
  *
  * All randomness goes through one MSVC rand() stream (msvcRand), consumed in the client's order
  * for the parts that are simulated.
@@ -30,6 +34,7 @@ import { GUSI_DIE, GUSI_PLAY, SCT, XAnimPlayType, type NPCConditionTable, type N
 import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, RAND_MAX, type Rand } from "./particlesim.ts";
 import { XSkinAnim } from "./xmeshsim.ts";
+import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
 import type { Clip } from "../render/model.ts";
 
@@ -55,6 +60,26 @@ export interface NPCSimHooks {
   playSound?(sound: NPCSoundPlay): void;
 }
 
+/**
+ * The NPC script's Lua functions, run by the host (engine/npclua.ts) on the client's Lua state
+ * with (g_pKTDXApp, g_pX2Game, this) — lua_tinker::call: an error is reported and the call
+ * yields the default value (false for a condition).
+ */
+export interface NPCLuaHooks {
+  call(func: string, npc: NPCSim): void;
+  condition(func: string, npc: NPCSim): boolean;
+}
+
+/** CX2GUNPC::TIME_ELAPSED (m_aTimerList, X2OPTIMIZE_NPC_ADAPTIVE_FRAME_MOVE) */
+export class NPCTimer {
+  time = 0;
+  backup = 0;
+  resumed = true;
+  restart(): void { this.time = this.backup = 0; }
+  frameMove(dt: number): void { this.backup = this.time; if (this.resumed) this.time += dt; }
+  eventTimer(t: number): boolean { return this.backup < t && t <= this.time; }
+}
+
 export interface NPCSimOptions {
   pos: Vec3;
   lineIndex: number;
@@ -68,9 +93,18 @@ export interface NPCSimOptions {
   moveBone?: { frame: number; rest: [number, number] };
   /** run the AI (default: when the script has INIT_AI without NO_BRAIN) */
   ai?: boolean;
+  /** the script's Lua hooks (LUA_STATE_START_FUNC ..., CONDITION_FUNCTION); none = not run */
+  lua?: NPCLuaHooks;
+  /** NPC_UNIT_ID, unit UID, key code, hard level, HP / MP */
+  npcId?: number;
+  uid?: number;
+  keyCode?: number;
+  hardLevel?: number;
+  hp?: number;
+  mp?: number;
 }
 
-export interface NPCSimLogEntry { time: number; kind: "state" | "ai" | "effect" | "sound"; text: string }
+export interface NPCSimLogEntry { time: number; kind: "state" | "ai" | "effect" | "sound" | "lua"; text: string }
 
 const PLAY_TYPE: Record<XAnimPlayType, AniPlayType> = { [XAnimPlayType.XAP_LOOP]: "XAP_LOOP", [XAnimPlayType.XAP_ONE]: "XAP_ONE", [XAnimPlayType.XAP_ONE_WAIT]: "XAP_ONE_WAIT" };
 
@@ -85,6 +119,7 @@ export class NPCSim {
   readonly hooks: NPCSimHooks;
   readonly targets: NPCTargetUnit[];
   readonly ai?: NPCAI;
+  lua?: NPCLuaHooks;
   /** GAME_UNIT_STATE_ID */
   gameState = GUSI_PLAY;
   time = 0;
@@ -96,6 +131,7 @@ export class NPCSim {
   /** the state StateChange queued (applied at the next DoFrameMove); 0 = none */
   pendingState = 0;
   stateTime = 0;
+  stateTimeBack = 0;
   pos: Vec3;
   right = true;
   dirDegree: Vec3 = [0, 0, 0];
@@ -134,6 +170,34 @@ export class NPCSim {
   private stateEffects: unknown[] = [];
   readonly log: NPCSimLogEntry[] = [];
 
+  // --- what the Lua bindings read and write (CX2GUNPC members) ---
+  readonly npcId: number;
+  readonly uid: number;
+  keyCode: number;
+  hardLevel: number;
+  maxHP: number;
+  nowHP: number;
+  maxMP = 300;
+  nowMP: number;
+  /** m_usRandomTableIndex (rand() % RANDOM_NUMBER_COUNT at each state start); GetRandVal reads it */
+  randomTableIndex = 0;
+  /** m_FlagList / m_IntList / m_VecList / m_NumberList (10 each) */
+  readonly flags: boolean[] = new Array(10).fill(false);
+  readonly ints: number[] = new Array(10).fill(0);
+  readonly vecs: Vec3[] = Array.from({ length: 10 }, () => [0, 0, 0] as Vec3);
+  readonly numbers: number[] = new Array(10).fill(0);
+  readonly timers: NPCTimer[] = Array.from({ length: 10 }, () => new NPCTimer());
+  /** SetEffectSet_LUA / SetDamageEffect_LUA / Set{Major,Minor}Particle_LUA slots */
+  readonly luaSlots = new Map<string, unknown>();
+  /** m_bDamagedThisFrameMove (never set: nothing damages the NPC yet) */
+  damagedThisFrame = false;
+  show = true;
+  showGage = true;
+  /** SetAIEnable */
+  aiEnabled = true;
+  /** SetAddRotateDegree_LUA (m_AddRotateDegree, added to the render rotation) */
+  addRotateDegree: Vec3 = [0, 0, 0];
+
   constructor(readonly script: NPCScript, lineMap: LineMap | LineQuery, clips: Clip[], opt: NPCSimOptions) {
     this.lq = lineMap instanceof LineQuery ? lineMap : new LineQuery(lineMap);
     this.anim = new XSkinAnim(clips);
@@ -157,6 +221,13 @@ export class NPCSim {
       this.setIsRightNow(opt.right ?? true);
     }
     this.aiRight = this.right;
+    this.lua = opt.lua;
+    this.npcId = opt.npcId ?? 0;
+    this.uid = opt.uid ?? 0;
+    this.keyCode = opt.keyCode ?? 0;
+    this.hardLevel = opt.hardLevel ?? 0;
+    this.maxHP = this.nowHP = opt.hp ?? 1000;
+    this.nowMP = opt.mp ?? 0;
     for (const st of Object.values(script.states)) this.stateElapsed.set(st.id, st.initElapsedTime);
     if ((opt.ai ?? true) && script.ai && !script.ai.noBrain) this.ai = new NPCAI(this);
     const start = script.stateTypes.START_STATE || script.stateTypes.WAIT_STATE || 0;
@@ -236,7 +307,7 @@ export class NPCSim {
     if (this.gameState === GUSI_DIE) return;
     for (const st of Object.values(this.script.states)) if (st.coolTime > 0) this.stateElapsed.set(st.id, (this.stateElapsed.get(st.id) ?? 0) + dt);
     // CommonFrameMoveHost
-    this.ai?.frameMove(dt);
+    if (this.aiEnabled) this.ai?.frameMove(dt);
     this.commonFrameMove();
     this.commonEventProcess();
     // OnFrameMove_PostProcess
@@ -250,18 +321,19 @@ export class NPCSim {
     this.bTransitionChange = st.transition;
     if (st.deleteEffectSetOnStateEnd && this.hooks.stopEffectSet) for (const h of this.stateEffects) this.hooks.stopEffectSet(h);
     this.stateEffects = [];
+    if (st.luaStateEnd) this.lua?.call(st.luaStateEnd, this);
   }
 
   private stateStartHost(): void {
     const st = this.state!;
-    this.rand(); // the state's random seed
+    this.randomTableIndex = this.rand() % RANDOM_NUMBER_COUNT; // the state's random table index
     if (st.viewTarget && !this.isTargetFront()) this.setIsRightNow(!this.right);
     if (st.right !== undefined) this.setIsRightNow(st.right);
   }
 
   private commonStateStart(): void {
     const st = this.state!;
-    this.stateTime = 0;
+    this.stateTime = this.stateTimeBack = 0;
     this.landConnect = st.landConnect;
     this.anim.applyMoveBone = st.applyMoveBone;
     this.anim.changeAnimByName(st.animName, this.bTransitionChange && st.transition);
@@ -285,6 +357,7 @@ export class NPCSim {
     this.intervals = st.eventIntervals.map((iv) => ({ x: iv, y: iv, z: 0 }));
     this.rand(); // ARA_CHARACTER_BASE: the state's sound-set roll (rand() % 100 + 1)
     if (st.dyingEndImmediate) this.gameState = GUSI_DIE;
+    if (st.luaStateStart) this.lua?.call(st.luaStateStart, this);
   }
 
   /** ResetAnimSpeed: the timed ANIM_SPEED_SET speed while one runs, else ANIM_SPEED */
@@ -304,6 +377,8 @@ export class NPCSim {
     }
     // effect sets (CommonFrameMove_EffectSet)
     this.effectSetFrame(st.effectSets, st);
+    for (const t of this.timers) t.frameMove(dt);
+    this.stateTimeBack = this.stateTime;
     this.stateTime += dt;
     // skin anim
     if (this.animWait > dt) { this.animWait -= dt; this.anim.frameMove(0); }
@@ -322,6 +397,12 @@ export class NPCSim {
     this.physicProcess();
     if (this.passive.x !== -1) this.speed.x = this.passive.x;
     if (this.passive.y !== -1) this.speed.y = this.passive.y;
+    // NPCFunc->CommonFrameMoveFunc, COMMON_FRAME_FUNC, NPCFunc->FrameMoveFunc, LUA_FRAME_MOVE_FUNC
+    if (this.lua) {
+      if (this.script.commonFrameFunc) this.lua.call(this.script.commonFrameFunc, this);
+      const now = this.state;
+      if (now?.luaFrameMove) this.lua.call(now.luaFrameMove, this);
+    }
     for (const iv of this.intervals) {
       iv.y += dt;
       if (iv.x < iv.y) { iv.z = 1; iv.y = Math.min(iv.y - iv.x, iv.x); } else iv.z = 0;
@@ -517,7 +598,8 @@ export class NPCSim {
         case SCT.AI_FLY_BACK_UP: case SCT.AI_FLY_BACK_DOWN: case SCT.AI_FLY_UP: case SCT.AI_FLY_DOWN:
           break; // AI_FLY is not simulated (the messages are never sent)
         case SCT.CONDITION_FUNCTION:
-          break; // Lua predicate: not run (false)
+          if (ev.func && this.lua?.condition(ev.func, this)) this.stateChange(ev.next);
+          break;
         case SCT.CONDITION_TABLE:
           if (ev.cond && this.conditionTable(ev.cond)) this.stateChange(ev.next);
           break;
@@ -546,6 +628,8 @@ export class NPCSim {
     if (c.viewTargetDirection && this.isTargetFront()) return false;
     if (c.footOnLine && !this.footOnLine) return false;
     if (c.sameLineWithTarget && (!t || t.lineIndex !== this.lastTouchLine)) return false;
+    // CONDITION_FUNCTION (true when no Lua host runs the script)
+    if (c.conditionFunction && this.lua && !this.lua.condition(c.conditionFunction, this)) return false;
     if (c.rate !== -1) {
       if (c.rate <= 0) return false;
       if (c.rate < 100 && !this.oneshot(c.rate)) return false;
@@ -820,5 +904,7 @@ export function npcSimStatus(s: NPCSim) {
     target: s.ai?.target?.name ?? (s.ai?.target ? "target" : ""),
     lost: s.ai?.lost ?? true,
     patrol: s.ai?.patrol ?? false,
+    /** the last Lua cue (effect set / particle / sound / error) when the hooks run, else "" */
+    lua: s.lua ? ([...s.log].reverse().find((l) => l.kind === "lua")?.text ?? "on") : "",
   };
 }

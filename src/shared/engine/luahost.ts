@@ -205,7 +205,10 @@ export class LuaHost {
    */
   private stubResult(ret: string): unknown {
     const m = CLASS_PTR.exec(ret);
-    const cls = (m ? m[1]! : ret).trim();
+    // a class returned by reference (CKTDGCamera&) is pushed by value like any non-pointer
+    const cls = (m ? m[1]! : ret).replace(/ ?&$/, "").replace(/^const /, "").trim();
+    // value types (D3DXVECTOR3 ...) come back zeroed like a default-constructed D3DX struct
+    if (!m && CTOR_FIELDS[cls]) return new EngineObject(cls, Object.fromEntries(CTOR_FIELDS[cls]!.map((f) => [f, 0])));
     if (this.metas.has(cls)) return new EngineObject(cls, {});
     return defaultFor(ret);
   }
@@ -220,6 +223,11 @@ export class LuaHost {
 
   private pushResult(r: unknown, ret: string): LuaValue[] {
     if (ret === "void") return [];
+    // push(L, expr) deduces T without reference/const, so a value type (even one returned as
+    // `const D3DXVECTOR3&`) is pushed by val2user: Lua gets its own copy.
+    const vt = valueType(ret);
+    if (vt && r instanceof EngineObject) r = new EngineObject(r.cls, { ...(r.impl as object) });
+    else if (vt && Array.isArray(r)) r = valueObject(vt, r as number[]);
     return [this.toLua(r, ret)];
   }
 
@@ -399,6 +407,32 @@ const CTOR_FIELDS: Record<string, string[]> = {
   D3DXVECTOR3: ["x", "y", "z"],
   D3DXCOLOR: ["r", "g", "b", "a"],
 };
+
+/** the value type (class_con'ed D3DX struct) a C++ type names when not a pointer */
+function valueType(type: string): string | undefined {
+  const t = type.replace(/ const &$| &$/, "").replace(/^const /, "").trim();
+  return CTOR_FIELDS[t] ? t : undefined;
+}
+
+/** a D3DX value-type object from its components ([x, y, z] / [r, g, b, a]) */
+export function valueObject(cls: string, v: ArrayLike<number>): EngineObject {
+  const fields = CTOR_FIELDS[cls];
+  if (!fields) throw new Error(`${cls} is not a value type`);
+  const impl: Record<string, number> = {};
+  fields.forEach((f, i) => (impl[f] = Math.fround(v[i] ?? 0)));
+  return new EngineObject(cls, impl);
+}
+export const vec3Object = (v: ArrayLike<number>) => valueObject("D3DXVECTOR3", v);
+
+/** read<D3DXVECTOR3>: the components of a value-type argument (missing -> 0) */
+export function objectVec(o: unknown, n = 3): number[] {
+  const impl = o instanceof EngineObject ? (o.impl as Record<string, unknown>) : undefined;
+  const keys = impl && "r" in impl ? CTOR_FIELDS.D3DXCOLOR! : ["x", "y", "z", "w"];
+  return Array.from({ length: n }, (_, i) => {
+    const v = impl?.[keys[i]!];
+    return typeof v === "number" ? v : 0;
+  });
+}
 
 interface MemberVar { member: string; cls: string; type: string }
 function isMemberVar(d: unknown): d is MemberVar {

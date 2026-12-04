@@ -215,15 +215,25 @@ async function snapWorld(which: string): Promise<void> {
         sim.target.lineIndex = n.line;
       }
       placed.sort((a, b) => units.indexOf(a.unit) - units.indexOf(b.unit));
+      // the scripts' Lua hooks (engine/npclua.ts) unless --nolua
+      const envs = new Map<string, import("../shared/lua/types.ts").LuaTable>();
+      const { NPCLua } = await import("../shared/engine/npclua.ts");
+      const nl = !args.includes("--nolua") ? new NPCLua(host, sim.luaWorld) : undefined;
+      if (nl) sim.lua = (sc) => { const env = envs.get(sc.file.toLowerCase()); return env && nl.hooks(env); };
       for (const p of placed) {
         const file = um.npcs.get(p.unit.npcID)?.templet.luaFileName;
         const env = file ? host.loadManager(file) : undefined;
+        if (env && file) envs.set(file.toLowerCase(), env);
         const sc = env && file ? readNPCScript(host.vm, env, file) : undefined;
         if (sc) sim.add(p, sc);
       }
       const secs = Number(opt("--npcsim"));
       for (let k = 0; k < Math.round(secs * 60); k++) sim.step(1 / 60);
       for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);
+      if (nl) {
+        console.log(`  npcsim Lua: ${[...nl.calls.values()].reduce((x, y) => x + y, 0)} hook calls (${[...nl.calls.keys()].join(", ") || "-"}), ${[...nl.errors.values()].reduce((x, y) => x + y, 0)} errors`);
+        for (const [m, n] of nl.errors) console.log(`  npcsim Lua error x${n}: ${m}`);
+      }
     }
     if (t || opt("--npcsim")) scene.update(t);
     if (miss.length) console.log(`  missing NPC models: ${miss.join(", ")}`);

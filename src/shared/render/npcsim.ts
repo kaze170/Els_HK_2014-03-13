@@ -8,11 +8,15 @@
  * The AI's target is a stand-in user unit ("player"): a point on the line map at the first
  * red-team start position (or the first start position), which the viewer can walk along the
  * lines (walkTarget).
+ *
+ * With `lua` set (a factory giving each script's NPCLuaHooks, see engine/npclua.ts and
+ * luaWorld) the scripts' Lua hooks run against these units.
  */
 import type { StageUnit } from "../engine/dungeon.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
 import { LineQuery } from "../engine/linequery.ts";
-import { findMoveBone, NPCSim, npcSimStatus, type NPCTargetUnit } from "../engine/npcsim.ts";
+import { findMoveBone, NPCSim, npcSimStatus, type NPCLuaHooks, type NPCTargetUnit } from "../engine/npcsim.ts";
+import type { NPCLuaWorld } from "../engine/npclua.ts";
 import type { NPCScript } from "../engine/npcstates.ts";
 import { msvcRand } from "../engine/particlesim.ts";
 import type { Model } from "./model.ts";
@@ -37,12 +41,22 @@ export class StageNPCSim {
   readonly target: NPCTargetUnit;
   time = 0;
   private acc = 0;
+  /** the Lua hooks for a script (undefined: the script's Lua functions are not run) */
+  lua?: (script: NPCScript) => NPCLuaHooks | undefined;
+  /** the world the Lua bindings see: these units, the stand-in player, the line map */
+  readonly luaWorld: NPCLuaWorld;
 
   constructor(readonly lineMap: LineMap, seed = 1) {
     this.lq = new LineQuery(lineMap);
     const s = lineMap.redTeamStart[0] ?? [...lineMap.startPos.entries()].sort((a, b) => a[0] - b[0])[0]?.[1];
     this.target = { name: "player", pos: s ? [...s.pos] : [0, 0, 0], lineIndex: s?.lineIndex ?? 0 };
     this.seed = seed;
+    this.luaWorld = {
+      lineMap, lq: this.lq,
+      npcs: () => this.units.map((u) => u.sim),
+      users: () => [this.target],
+      time: () => this.time,
+    };
   }
   private seed: number;
 
@@ -54,6 +68,7 @@ export class StageNPCSim {
     const sim = new NPCSim(script, this.lq, placed.model.clips, {
       pos: u.pos, lineIndex: u.lineIndex, right: u.right, dirDegree: u.dirDegree,
       rand: msvcRand(this.seed + this.units.length), targets: [this.target], moveBone: mb,
+      lua: this.lua?.(script), npcId: u.npcID, uid: this.units.length + 1, keyCode: u.keyCode,
     });
     const su: StageSimUnit = { placed, sim, addRotate: [u.rotateDegree[0] - u.dirDegree[0], u.rotateDegree[1] - u.dirDegree[1], u.rotateDegree[2] - u.dirDegree[2]] };
     placed.scene.drive = () => ({
@@ -67,7 +82,8 @@ export class StageNPCSim {
 
   private place(su: StageSimUnit): void {
     const s = su.sim, sc = su.placed.unit.scale;
-    const rot: Vec3 = [(s.dirDegree[0] + su.addRotate[0]) * DEG, (s.dirDegree[1] + su.addRotate[1]) * DEG, (s.dirDegree[2] + su.addRotate[2]) * DEG];
+    const a = s.addRotateDegree;
+    const rot: Vec3 = [(s.dirDegree[0] + su.addRotate[0] + a[0]) * DEG, (s.dirDegree[1] + su.addRotate[1] + a[1]) * DEG, (s.dirDegree[2] + su.addRotate[2] + a[2]) * DEG];
     su.placed.scene.matrix.set(objectMatrix(s.pos, rot, [sc, sc, sc]));
   }
 
@@ -122,7 +138,8 @@ export class StageNPCSim {
       const s = npcSimStatus(su.sim);
       out.push(`${su.placed.unit.name || su.placed.unit.enumName} · ${s.state} ${s.stateTime.toFixed(1)}s · ${s.anim}`
         + ` · AI ${s.aiMessage.replace(/^AI_/, "")} / ${s.moveState}${s.target ? " · 鎖定" : s.patrol ? " · 巡邏" : ""}`
-        + ` · ${s.right ? "→" : "←"} 線 ${s.line}${s.foot ? "" : " 空中"}${su.error ? ` · 錯誤 ${su.error}` : ""}`);
+        + ` · ${s.right ? "→" : "←"} 線 ${s.line}${s.foot ? "" : " 空中"}${su.error ? ` · 錯誤 ${su.error}` : ""}`
+        + (s.lua ? ` · Lua ${s.lua}` : ""));
     }
     if (this.units.length > max) out.push(`…共 ${this.units.length} 隻`);
     return out;

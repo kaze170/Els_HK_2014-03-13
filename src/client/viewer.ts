@@ -25,6 +25,9 @@ import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
+import { NPCLua } from "../shared/engine/npclua.ts";
+import type { LuaTable } from "../shared/lua/types.ts";
+import { browserLua } from "./npclua.ts";
 import type { NPCScript } from "../shared/engine/npcstates.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
@@ -442,6 +445,16 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       npcs = new StageNPCSim(w.lineMap);
       placed.sort((a, b) => dungeon.units.indexOf(a.unit) - dungeon.units.indexOf(b.unit));
       const scripts = await Promise.all(placed.map((p) => npcScript(p.unit.npcID)));
+      // the scripts' Lua hooks on the browser's Lua state (engine/npclua.ts)
+      try {
+        const bl = await browserLua();
+        const nl = new NPCLua(bl.host, npcs.luaWorld, bl.objects);
+        const envs = new Map<string, LuaTable | undefined>();
+        for (const sc of scripts) if (sc && !envs.has(sc.file.toLowerCase())) envs.set(sc.file.toLowerCase(), await bl.scriptEnv(sc.file));
+        npcs.lua = (sc) => { const env = envs.get(sc.file.toLowerCase()); return env && nl.hooks(env); };
+      } catch (e) {
+        console.warn("NPC Lua hooks unavailable", e);
+      }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) npcs!.add(p, sc); });
     }
   }

@@ -165,7 +165,7 @@ for (let li = 0; li < lines.length; li++) {
 
   let m: RegExpExecArray | null;
   // class name assignment (inline class_add)
-  if ((m = /_strcpy_s\(`lua_tinker::class_name<(.+?)>::name'::`2'::temp, 0x100u, "([^"]*)"\)/.exec(s))) {
+  if ((m = /_strcpy_s\(\s*`lua_tinker::class_name<(.+?)>::name'::`2'::temp, 0x100u, "([^"]*)"\)/.exec(s))) {
     cls(m[1]).name = m[2];
     touch(m[1], fn);
     continue;

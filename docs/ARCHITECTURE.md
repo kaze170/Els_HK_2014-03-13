@@ -31,7 +31,7 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI), `npclua` (the NPC scripts' Lua hooks against engine bindings backed by the sim), `randomtable` (CKTDXRandomNumbers' table) and `massfile` (KGCMassFileManager name mapping). |
 | `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
@@ -405,13 +405,48 @@ column-vector form.
   with ←/→. `gpusnap --dungeon ID --npcsim S [--target x,y,z]` renders the stage after S seconds.
 - **Not done:**
   - Other units: push / pass, damage and HP (no dying), and other NPCs as targets.
-  - The Lua hooks: LUA_STATE_START / FRAME_MOVE / STATE_END, SCT_CONDITION_FUNCTION (false) and
-    a condition table's CONDITION_FUNCTION (true).
   - Group AI, AI_FLY, escape / flee, target priorities other than TP_RANDOM, and the remaining
     condition-table fields (HP / MP, flags, commands, user counts, timers).
   - Line-map rects, bungee lines, extra damage (frozen / shock / slow) and triggers.
   - Effect sets and sounds are reported as hooks / HUD log but not drawn in the stage view.
   - FollowTargetPath's jump / down probes are an approximation of the client's.
+
+### NPC script Lua hooks (`engine/npclua.ts`, `engine/randomtable.ts`)
+- **Call points** (X2GUNPC.cpp): CommonStateStart ends with the state's LUA_STATE_START_FUNC;
+  CommonFrameMove calls COMMON_FRAME_FUNC then the state's LUA_FRAME_MOVE_FUNC (after
+  PASSIVE_SPEED); CommonStateEnd calls LUA_STATE_END_FUNC; SCT_CONDITION_FUNCTION and a condition
+  table's CONDITION_FUNCTION run through `lua_tinker::call<bool>` before the RATE roll. Every call
+  is `f(g_pKTDXApp, g_pX2Game, this)` with the function looked up in the script's KLuaManager
+  environment, then the globals. Errors are caught as under lua_tinker's pcall: the call returns
+  false / nothing and the NPC carries on (`NPCLua.errors` keeps `"<fn>: <file>:<line>: msg"`).
+- **Bindings:** 184 method bodies on 15 classes are implemented (`LuaHost.implement`) against the
+  NPCSim: CX2GUNPC / CX2GameUnit (state change, position / speed / direction, flags, ints, vectors,
+  numbers, the ten TIME_ELAPSED timers, AnimTimer / AnimEventTimer, GetRandVal on the
+  CKTDXRandomNumbers table, HP / MP, AI enable, line groups, targets), CX2Game (units, nearest /
+  farthest user and NPC, key-code NPCs, IsHost), CKTDGLineMap, CKTDXApp time, effect sets,
+  particles, mesh players and damage effects (renderer callbacks in `NPCLuaWorld`, otherwise
+  opaque handles), and the handle classes' IsEqual. Value returns (D3DXVECTOR3, ...) are copies;
+  `X&` returns alias the engine object; pointer returns the C++ can leave NULL push nil. All other
+  methods stay recorded LuaHost stubs with the C++ default result.
+- **Random table:** `s_RandomTable` (32,000 entries, from `x2.exe`'s .rdata). GetRandomInt(i) =
+  `table[i mod 32000] / 320`; GetRandVal(off) reads it at the NPC's random-table index + off.
+- **Fixes this needed elsewhere:** `bindings.ts` now finds `class_name<T>` strings split over lines
+  (8 more named classes: CParticleEventSequence, CKTDGXMeshPlayer::CXMeshInstance, the handle
+  classes, ...); LuaHost strips `&` / `const` from return types so by-reference class returns
+  (CX2Camera::GetCamera → CKTDGCamera&) get their metatable.
+- **Preview:** `StageNPCSim.lua` gives each script its hooks. The viewer builds a browser Lua state
+  (`client/npclua.ts`: the startup scripts and each NPC script prefetched from `/asset/`, since
+  LuaHost reads files synchronously) and runs the hooks client-side; the HUD shows the last Lua
+  cue. `gpusnap --npcsim S` runs them too (`--nolua` turns them off) and prints the hook-call and
+  error counts.
+- **Effect:** scripts whose transitions are condition functions now move. WilliamPporu_Hard
+  stayed in WAIT_IDLE without them; with CF_WILLIAM_PPORU_HAS_TARGET it walks to the player and
+  runs its attacks. 65 of the 2,653 placed (NPC, world) pairs reach states in 15 s that they never
+  reach without Lua.
+- **Not done:** coroutines (none in the VM), sounds, world colour, camera effects and the visual
+  side of the effect-set / particle / mesh calls in the stage view; other units' damage / HP, so
+  hooks that check them see full health; the stubs listed by call count in the sweep (particle
+  SetPosition, XMeshInstance SetPos / SetRotateDegree, GetDirVecToDegree, ...).
 
 ## Verification
 
@@ -433,6 +468,7 @@ column-vector form.
 | Effect sets | `CX2EffectSet` / `KTDGCamera` source | UI 56 + game 2,969 sets load with no script error. Every set plays for 10 s on a stand-in unit: no exception and no non-finite camera values. 2,381 sets end by themselves. 15,376 effects are created; 219 fail on 153 templet names that are not in the shipped scripts (`test/engine/effectset.test.ts`) |
 | Damage effects | `CX2DamageEffect` source | 3,240 templets load with no script error; every one names a main mesh. With damage effects on, all 3,025 sets play for 20 s at 60 Hz: no exception and no non-finite values. 1,279 sets contain damage effects, and 1,186 of them end by themselves. The sets create 2,138 damage effects; the engine creates 2,853 in total (715 children), plus 5,410 particles and 225 camera shakes. 60 creates fail, on 46 distinct resources (templets or meshes that are not shipped) (`test/engine/damageeffect.test.ts`) |
 | NPC state machine | `CX2GUNPC` / `CX2GUNPCAI` / `CKTDGLineMap` source | Bee.lua parses (23 states, no missing table or unknown next state). In El_Forest_West_Stage3 it runs deterministically (MSVC rand() seed 1): START → WAIT → WALK → WAIT → ATTACK, then the 10 s random jump (JUMP_UP → JUMP_DOWN → LANDING), never below its line. Every (NPC, world) pair placed by the 229 dungeons (2,653 pairs, 666 scripts) runs 5 s at 60 Hz: no exception and no non-finite position or rotation. 27 states name a clip their model lacks (`test/engine/npc.test.ts`) |
+| NPC Lua hooks | `CX2GUNPC` / `CX2Game` / lua_tinker source | The 2,653 pairs run 20 s at 60 Hz with their Lua hooks (about 1.37 M hook calls): 0 Lua errors, no exception, no non-finite value. 4 pairs leave the line map, the same ones as with the hooks off. In stage 10 of dungeon 32200, WilliamPporu_Hard attacks only with its condition functions (`test/engine/npclua.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -458,7 +494,7 @@ Oracle notes (Unicorn, 32-bit):
   is not located yet.
 - **Render:** 2D particles, slash traces, XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
-  their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, light flows, and lens
+  their state machine in the world view (the 副本 tab runs it). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
 - **Damage effects:** visual side only (no damage manager, hit checks, lock-on, black holes or
   follow-line). The impact point is (0, 0, 0) and the land is flat.

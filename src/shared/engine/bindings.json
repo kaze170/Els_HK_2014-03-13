@@ -620,6 +620,7 @@
    "registeredIn": [
     "CKTDXApp::RegisterLuabind"
    ],
+   "name": "CParticleEventSequence",
    "parent": "CKTDGObject"
   },
   "CKTDGSkyDome": {
@@ -3808,7 +3809,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXApp::RegisterLuabind"
-   ]
+   ],
+   "name": "CKTDGXMeshPlayer::CXMeshInstance"
   },
   "CKTDGXRenderer::RenderParam": {
    "methods": {},
@@ -4063,7 +4065,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXDeviceTET_Preprocessing::RegisterLuabind"
-   ]
+   ],
+   "name": "TETProxy"
   },
   "CKTDXDeviceXET_Preprocessing::XETProxy": {
    "methods": {
@@ -4138,7 +4141,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXDeviceXET_Preprocessing::RegisterLuabind"
-   ]
+   ],
+   "name": "AniData"
   },
   "CKTDXStage": {
    "methods": {},
@@ -9599,7 +9603,8 @@
    "registeredIn": [
     "CX2PVPResultTable::CX2PVPResultTable",
     "CX2PVPResultTable::RegisterLuaBind"
-   ]
+   ],
+   "name": "CX2PVPResultTable"
   },
   "CX2PVPRoom": {
    "methods": {
@@ -12284,7 +12289,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXApp::RegisterLuabind"
-   ]
+   ],
+   "name": "CParticleEventSequenceHandle"
   },
   "KHandleType<int,CKTDGParticleSystem_CParticle_TAG>": {
    "methods": {
@@ -12300,7 +12306,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXApp::RegisterLuabind"
-   ]
+   ],
+   "name": "CParticleHandle"
   },
   "KHandleType<int,CKTDGXMeshPlayer_CXMeshInstance_TAG>": {
    "methods": {
@@ -12316,7 +12323,8 @@
    "members": {},
    "registeredIn": [
     "CKTDXApp::RegisterLuabind"
-   ]
+   ],
+   "name": "CXMeshInstanceHandle"
   },
   "KHandleType<int,CX2DamageEffect_CEffect_TAG>": {
    "methods": {

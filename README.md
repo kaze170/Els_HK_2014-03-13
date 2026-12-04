@@ -18,7 +18,7 @@ bun src/tools/gpusnap.ts Motion_Elsword_SwordMan.x --clip Wait --items 1,2,3,4,5
 bun src/tools/gpusnap.ts --npc 2 --clip Damage --out beebomb.png   # NPC: model + XETs from its INIT_MOTION
 bun src/tools/gpusnap.ts --world 258 --out ruben.png                # a whole world (WorldData ID or script name)
 bun src/tools/gpusnap.ts --dungeon 30000 --stage 0 --sub 0 --out eltree.png   # a dungeon stage with its NPCs placed
-bun src/tools/gpusnap.ts --dungeon 32200 --npcsim 6 --target 4300,960,0       # ... after 6 s of their CX2GUNPC state machines
+bun src/tools/gpusnap.ts --dungeon 32200 --npcsim 6 --target 4300,960,0       # ... after 6 s of their CX2GUNPC state machines + Lua hooks (--nolua: without)
                                                  # (AI target: a stand-in player at --target or the player start)
 bun src/tools/gpusnap.ts --world 294 --seed 1 --warmup 3 --out chapel.png      # world particles: CRT rand() seed, seconds simulated
                                                  # (--no-particles turns them off)
@@ -36,7 +36,7 @@ bun test/kac/compare.ts                          # _OptimizeKeys vs x2.exe (need
 Viewer URLs keep their state in the hash: `#m=<main model>&p=<part>,…&i=<item id>,…&c=<clip>`,
 `#n=<npc id>`, `#w=<world id>` (地圖 tab: drag to orbit, right-drag or Shift-drag to pan, wheel to zoom), or
 `#d=<dungeon id>&s=<stage>&ss=<sub-stage|all>` (副本 tab: the loaded dungeon expands into its stages and sub-stages; the NPCs run
-their CX2GUNPC state machines and AI, chasing a stand-in player walked with ←/→, with each NPC's state in the HUD), or
+their CX2GUNPC state machines, AI and script Lua hooks, chasing a stand-in player walked with ←/→, with each NPC's state in the HUD), or
 `#pt=<system>:<templet>` (粒子 tab: one particle templet looping at the origin), or
 `#xm=<player>:<templet>` (網格特效 tab: one XMeshPlayer templet looping at the origin), or
 `#es=<ui|game>:<set>[&hyper=1]` (特效組 tab: one effect set played in a loop by the skill animation it belongs to, including its damage effects:
