@@ -7,7 +7,8 @@
  * keys required, no duplicate check: CreateWorld takes the first entry with the id).
  *
  * CX2WorldManager::CreateWorld(id) -> new CX2World -> OpenScriptFile(dataFileName): decl g_pWorld
- * (and g_pMajorParticle / g_pMinorParticle = the UI particle systems outside a game), then
+ * (and g_pMajorParticle / g_pMinorParticle = the game particle systems inside a game, the UI ones
+ * otherwise; openWorld({ inGame })), then
  * LoadAndDoMemory on the shared state. The script builds the world through
  *   g_pWorld:SetLightPos / SetOriginColor_LUA / SetLineMap / SetBGM / SetFogWorld / SetProjection
  *   g_pWorld:CreateObjectMesh() -> SetXMesh, SetLayer, SetPos, SetColorFactor, GetRenderParam() ...
@@ -173,7 +174,8 @@ export interface WorldLayer extends ObjectBase {
 export interface WorldParticle {
   kind: "particle";
   index: number;
-  system: "major" | "minor" | "uiMajor" | "uiMinor" | "unknown";
+  /** the particle system object passed in (see engine/particles.ts): game systems only inside a game */
+  system: "gameMajor" | "gameMinor" | "uiMajor" | "uiMinor" | "unknown";
   sequence: string;
   delay: number;
   /** Setter calls on the particle object, in order (not rendered yet). */
@@ -284,13 +286,13 @@ export class WorldManager {
   }
 
   /** CreateWorld(worldID): undefined when the id has no WorldData. */
-  createWorld(id: number): World | undefined {
+  createWorld(id: number, opts: { inGame?: boolean } = {}): World | undefined {
     const d = this.worldData(id);
-    return d ? this.openWorld(d) : undefined;
+    return d ? this.openWorld(d, opts) : undefined;
   }
 
   /** new CX2World(data) + OpenScriptFile(data.dataFileName) */
-  openWorld(data: WorldData): World {
+  openWorld(data: WorldData, opts: { inGame?: boolean } = {}): World {
     const w: World = {
       data, ok: false, lightPos: [0, 0, 0], lightColor: [1, 1, 1, 1], originColor: [1, 1, 1, 1], effectBGM: [],
       // MODIFY_FRUSTUM: OpenScriptFile first sets near 10, far 50000, perspective 4
@@ -301,9 +303,9 @@ export class WorldManager {
     const prev = this.current;
     this.current = w;
     h.decl("g_pWorld", new EngineObject("CX2World", { world: w }));
-    // outside a game: the UI particle systems
-    h.decl("g_pMajorParticle", new EngineObject("CKTDGParticleSystem", { which: "uiMajor" }));
-    h.decl("g_pMinorParticle", new EngineObject("CKTDGParticleSystem", { which: "uiMinor" }));
+    // CX2World::OpenScriptFile: the game particle systems when g_pX2Game exists, else the UI ones
+    h.decl("g_pMajorParticle", new EngineObject("CKTDGParticleSystem", { which: opts.inGame ? "gameMajor" : "uiMajor" }));
+    h.decl("g_pMinorParticle", new EngineObject("CKTDGParticleSystem", { which: opts.inGame ? "gameMinor" : "uiMinor" }));
     h.decl("g_pUIMajorParticle", new EngineObject("CKTDGParticleSystem", { which: "uiMajor" }));
     h.decl("g_pUIMinorParticle", new EngineObject("CKTDGParticleSystem", { which: "uiMinor" }));
     try {

@@ -11,6 +11,7 @@ import { decodeImage } from "../shared/formats/image.ts";
 import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from "../shared/formats/xet.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
+import { particleSystemsFromSubset } from "../shared/engine/particles.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
@@ -260,17 +261,21 @@ function frame(now: number) {
   }
   if (!world) pose();
   const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
-  if (world && playing) worldTime += dt * speed;
+  if (world && playing) {
+    worldTime += dt * speed;
+    // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
+    world.scene.particles?.step(Math.min(dt * speed, 0.1));
+  }
   const enc = device.createCommandEncoder();
   const pass = enc.beginRenderPass({
     colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 40 / 255, g: 44 / 255, b: 52 / 255, a: 1 } }],
     depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
   });
-  let drawn = 0;
+  let drawn = 0, particleCount = 0;
   if (world) {
     world.scene.update(worldTime);
     const wc = orbitWorldCamera(world.scene.world, w / h, cam.center, cam.distance, cam.yaw, cam.pitch);
-    drawn = drawWorld(pass, renderer, world.scene, wc).drawn;
+    ({ drawn, particles: particleCount } = drawWorld(pass, renderer, world.scene, wc));
   } else {
     const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
     renderer.drawScene(pass, items, vp);
@@ -281,6 +286,7 @@ function frame(now: number) {
     tlabel.textContent = `${worldTime.toFixed(1)}s`;
     const sk = Object.entries(world.scene.skipped).map(([k, v]) => `${k} ${v}`).join(" · ");
     hud.textContent = `${world.data.worldName} · ${world.data.dataFileName} (#${world.data.worldID})\n物件 ${world.scene.items.length} · 繪製 ${drawn} · 線段 ${world.scene.world.lineMap?.lines.length ?? 0} · ${fps.toFixed(0)} fps`
+      + (world.scene.particles ? `\n粒子 ${world.scene.particles.engine.instances().length} 序列 · ${particleCount} 顆` : "")
       + (sk ? `\n未繪製：${sk}` : "") + (world.scene.missing.length ? `\n缺少：${world.scene.missing.join(", ")}` : "")
       + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`;
     requestAnimationFrame(frame);
@@ -318,7 +324,9 @@ function leaveWorld() {
 /** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
 async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeon"] & { worldColor: number[] | null; unitColor: number[] | null }) {
   status(`載入地圖 #${id} …`);
-  const r = await fetch(`/api/world/${id}`);
+  // a dungeon stage runs inside a game (g_pX2Game): its world script gets the game particle systems
+  const game = dungeon ? "?game=1" : "";
+  const [r, rp] = await Promise.all([fetch(`/api/world/${id}${game}`), fetch(`/api/world/${id}/particles${game}`)]);
   if (!r.ok) return status(`地圖 #${id} 載入失敗 (${r.status})`);
   const w = JSON.parse(await r.text(), (_k, v) => (v && typeof v === "object" && "$map" in v ? new Map(v.$map) : v)) as World;
   if (!w.ok) return status(`地圖腳本 ${w.data.dataFileName} 執行失敗`);
@@ -327,7 +335,8 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
   if (dungeon?.unitColor) for (let i = 0; i < 3; i++) w.lightColor[i] = dungeon.unitColor[i]!;
   const scene = await buildWorldScene(renderer, w,
     async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
-    (n) => loadTexture(n));
+    (n) => loadTexture(n),
+    { particles: rp.ok ? { systems: particleSystemsFromSubset(await rp.json()), warmup: 2 } : undefined });
   let missing: string[] = [];
   if (dungeon) {
     missing = await addStageUnits(renderer, scene, dungeon.units,

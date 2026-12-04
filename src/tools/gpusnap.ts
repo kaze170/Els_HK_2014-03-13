@@ -139,7 +139,8 @@ async function snapWorld(which: string): Promise<void> {
   }
   const data = /^\d+$/.test(which) ? wm.worldData(+which) : wm.worlds.find((w) => w.dataFileName.toLowerCase() === which.toLowerCase()) ?? { worldID: -1, worldName: "", dataFileName: which };
   if (!data) { console.error(`no world ${which}`); process.exit(1); }
-  const world = wm.openWorld(data);
+  // dungeon stages run inside a game (g_pX2Game): world scripts get the game particle systems
+  const world = wm.openWorld(data, { inGame: !!dungeonInfo });
   if (!world.ok) { console.error(`world script failed: ${host.errors.slice(-3).join("; ")}`); process.exit(1); }
   const { applyStageColors, stageUnits } = await import("../shared/engine/dungeon.ts");
   let units: import("../shared/engine/dungeon.ts").StageUnit[] = [];
@@ -157,8 +158,17 @@ async function snapWorld(which: string): Promise<void> {
   const r = new XRenderer(device, "rgba8unorm");
   r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
   const t = Number(opt("--t") ?? 0);
+  let particles: import("../shared/render/world.ts").WorldParticleOptions | undefined;
+  if (!args.includes("--no-particles")) {
+    const { loadParticleSystems } = await import("../shared/engine/particles.ts");
+    const { msvcRand } = await import("../shared/engine/particlesim.ts");
+    const systems = loadParticleSystems((n) => assets.read(n));
+    for (const e of systems.errors) console.log(`  particle script ${e.file}: ${e.error}`);
+    // deterministic: CRT rand() seeded with --seed, --warmup seconds simulated at 60 Hz
+    particles = { systems, rand: msvcRand(Number(opt("--seed") ?? 1)), warmup: Number(opt("--warmup") ?? 3) };
+  }
   const scene = await buildWorldScene(r, world, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
-    (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, { time: t });
+    (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, { time: t, particles });
   const v3 = (s?: string) => (s ? (s.split(",").map(Number) as [number, number, number]) : undefined);
   const { addStageUnits, stageCameraOrbit } = await import("../shared/render/dungeon.ts");
   const { XetFile } = await import("../shared/formats/xet.ts");
@@ -171,8 +181,8 @@ async function snapWorld(which: string): Promise<void> {
   }
   const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;
   const cam = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
-  let drawn = 0;
-  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { drawn = drawWorld(pass, r, scene, cam).drawn; });
+  let drawn = 0, nParticles = 0;
+  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { ({ drawn, particles: nParticles } = drawWorld(pass, r, scene, cam)); });
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;
   writeFileSync(out, encodePng(w, h, px));
   if (dungeonInfo) {
@@ -181,6 +191,7 @@ async function snapWorld(which: string): Promise<void> {
     for (const u of units) console.log(`  [${u.subStage}.${u.group}] ${u.npcID} ${u.enumName ?? ""} ${u.name} Lv${u.level} start ${u.startKey} pos ${u.pos.map((x) => x.toFixed(0)).join(",")} rotY ${u.rotateDegree[1].toFixed(0)} scale ${u.scale.toFixed(2)}${u.boss ? " BOSS" : ""}`);
   }
   console.log(`${out}: world ${data.worldID} ${data.worldName} (${data.dataFileName}), ${scene.items.length} objects, ${drawn} draws`);
+  if (scene.particles) console.log(`  particles: ${scene.particles.objects.length} world particle objects, ${scene.particles.engine.instances().length} sequences, ${nParticles} particles drawn`);
   console.log(`  eye ${cam.eye.map((x) => x.toFixed(0)).join(",")} lookAt ${cam.lookAt.map((x) => x.toFixed(0)).join(",")} fov ${(cam.fovy * 180 / Math.PI).toFixed(1)} near ${cam.near} far ${cam.far}`);
   if (scene.missing.length) console.log(`  missing meshes: ${scene.missing.join(", ")}`);
   if (Object.keys(scene.skipped).length) console.log(`  not drawn: ${JSON.stringify(scene.skipped)}`);

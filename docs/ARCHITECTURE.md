@@ -180,6 +180,33 @@ column-vector form.
   no fog. The NPC plays its wait clip; the state machine (`START_STATE`) is not run.
   The stage camera looks across the median line direction at the units' bounding box.
 
+### Particles (`formats/particle.ts`, `engine/particles.ts`, `engine/particlesim.ts`, `render/particles.ts`)
+- **Scripts:** `CParticleEmitterTokenizer` + `CKTDGParticleSystem::OpenScriptFile` ported:
+  tokenizer, keyword table, sequence properties, the "no properties after events" rule, time
+  specifiers (`initial`, `at`, `from … to`, `final`, `fade so`) and the `FadeAllowed` check.
+- **Systems** (X2StateStartUp / CX2Game): UI major (`UIMajorParticle` + `_INT`), UI minor,
+  game major (`GameMajorParticle`, `2`…`23`, `_INT`) and game minor (`+ _INT`). World scripts get
+  the game systems inside a game (dungeon stages: `openWorld(data, { inGame: true })`, server
+  `?game=1`) and the UI systems otherwise (villages).
+- **Simulation** (`ParticleEngine`): `CKTDGParticleSystem::OnFrameMove` (live list, flagged
+  sequences deleted on the next pass, TRACE / FINAL sequences created the next frame),
+  `CParticleEventSequence::OnFrameMove` (latency, trigger time / count, gravity, black hole,
+  land bounce, emit-rate excess accumulation), `CreateNewParticle` (spherical and box emit
+  radius, `EMITRADIUSMIN`), `RunEvent` (fade and instant firing rules) and every event type.
+  Templet rolls (`TRIGGERCOUNT`, `DRAWCOUNT`, `LANDPOS`, …) happen once per templet as in
+  `ProcessEventSequenceBlock`. Random numbers come from an MSVC `rand()` LCG (`msvcRand(seed)`)
+  with `RandomNumber` / `RandomFloat` reproduced.
+- **World objects** (`WorldParticleObject` = `CX2WorldObjectParticle`): created with draw count 1
+  and no cull check, the recorded Lua setters applied after the clone (`SetParticleType` does
+  not reopen textures), `delayTime` defers creation.
+- **Drawing** (PT_3D_PLANE only): one vertex batch per texture in `m_TextureMap` order,
+  billboard matrices `BT_NONE/ALL/X/Y/Z`, XYZ + diffuse + UV triangle lists, each batch drawn
+  `DRAWCOUNT` times. State: sequence SRC/DEST blend, z test per `ZENABLE`, no z write, no culling,
+  texture × diffuse. The back buffer is X8R8G8B8, so `DESTALPHA` = 1 and the default
+  SRCALPHA / DESTALPHA pair is additive. Sequences join the alpha set of the world sort
+  (layer, then far → near by sequence position), `RENDER_HINT_DEFAULT`.
+- Not drawn yet: PT_2D_PLANE, PT_MESH and PT_SKINMESH sequences (counted in `skipped`).
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -195,6 +222,7 @@ column-vector form.
 | Unit / NPC scripts | `CX2UnitManager` source | 55 unit templets, 1,847 NPCs (3 duplicate IDs rejected), 1,743 stats, 8 extra abilities, no script errors. 1,751 NPC scripts give an `INIT_MOTION`; 20 scripts are not shipped and 6 PvP bots have none. |
 | World scripts | `CX2World` / `CKTDGLineMap` source | 539 / 550 WorldData entries open (11 scripts not shipped); 17,507 objects, 18,457 lines, no unbound engine calls; tool `LINE_NUM` = line index on every map (`test/engine/world.test.ts`) |
 | Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
+| Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists (`test/formats/particle.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -218,9 +246,9 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** The particle and effect systems (TET is parsed, not played), XET multi-texture
+- **Render:** Mesh / skin-mesh / 2D particles, effect sets (TET is parsed, not played), XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
-  their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, particles, light flows, and lens
+  their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
 - **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load
   only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`

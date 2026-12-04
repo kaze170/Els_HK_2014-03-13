@@ -14,7 +14,10 @@
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
  *   GET /api/dungeon/<id>/stage/<s>?sub=N|all   the stage's NPCs placed on its world's line map (stageUnits)
  *   GET /api/world/<id>        CX2World built by running the world script (objects, sky domes, fog, line map);
- *                              Map values are sent as { "$map": [[k, v], ...] }
+ *                              Map values are sent as { "$map": [[k, v], ...] }; ?game=1 runs it as inside a
+ *                              game (g_pX2Game: game particle systems, as dungeon stages do)
+ *   GET /api/world/<id>/particles?game=1   the particle templets its CX2WorldObjectParticle objects use
+ *                              (with TRACE / FINAL sequences), { gameMajor: { name: ParticleSequence }, ... }
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
  *                              KGCMassFileManager mapping (MassFileMappingList_HK.lua at the build date)
  */
@@ -28,6 +31,7 @@ import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
 import { mappedAssets } from "../shared/engine/massfile.ts";
+import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -87,13 +91,13 @@ const worlds = (() => {
   const dm = new DungeonManager(host, strings);
   dm.load();
   console.log(`[server] dungeons: ${dm.dungeons.size} DungeonData entries`);
-  return { wm, dm, cache: new Map<number, string>(), opened: new Map<number, World | null>(), dungeons: new Map<number, Dungeon | null>() };
+  return { wm, dm, cache: new Map<string, string>(), opened: new Map<number, World | null>(), dungeons: new Map<number, Dungeon | null>() };
 })();
 function openWorld(id: number): World | undefined {
   let w = worlds.opened.get(id);
   if (w === undefined) {
     const data = worlds.wm.worldData(id);
-    w = data ? worlds.wm.openWorld(data) : null;
+    w = data ? worlds.wm.openWorld(data, { inGame: true }) : null; // only dungeon stages use this
     worlds.opened.set(id, w);
   }
   return w ?? undefined;
@@ -128,16 +132,29 @@ function searchWorlds(q: string, limit: number) {
   }
   return out;
 }
-function worldJson(id: number): string | undefined {
-  let s = worlds.cache.get(id);
+function worldJson(id: number, inGame: boolean): string | undefined {
+  const key = `${id}:${inGame}`;
+  let s = worlds.cache.get(key);
   if (s === undefined) {
     const data = worlds.wm.worldData(id); // first entry with the id wins (CX2WorldManager::AddWorldData_LUA)
     if (!data) return undefined;
-    const w = worlds.wm.openWorld(data);
+    const w = worlds.wm.openWorld(data, { inGame });
     s = JSON.stringify(w, mapJson);
-    worlds.cache.set(id, s);
+    worlds.cache.set(key, s);
   }
   return s;
+}
+let particleSystems: ParticleSystems | undefined;
+function worldParticlesJson(id: number, inGame: boolean): string | undefined {
+  const w = worldJson(id, inGame);
+  if (!w) return undefined;
+  if (!particleSystems) {
+    const t = performance.now();
+    particleSystems = loadParticleSystems((n) => assets.read(n));
+    console.log(`[server] particle systems compiled in ${Math.round(performance.now() - t)} ms${particleSystems.errors.length ? `, errors: ${JSON.stringify(particleSystems.errors)}` : ""}`);
+  }
+  const world = JSON.parse(w) as { particles: { system: string; sequence: string }[] };
+  return JSON.stringify(subsetParticleSystems(particleSystems, world.particles));
 }
 
 const UNIT_TYPES = ["NONE", "ELSWORD", "ARME", "LIRE", "RAVEN", "EVE", "CHUNG", "ARA", "ELESIS", "ADD"];
@@ -270,8 +287,13 @@ const server = Bun.serve({
       if (path === "/api/worlds") {
         return Response.json(searchWorlds(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));
       }
+      const wp = /^\/api\/world\/(\d+)\/particles$/.exec(path);
+      if (wp) {
+        const s = worldParticlesJson(Number(wp[1]), url.searchParams.get("game") === "1");
+        return s ? new Response(s, { headers: { "content-type": "application/json" } }) : new Response("not found", { status: 404 });
+      }
       if (path.startsWith("/api/world/")) {
-        const s = worldJson(Number(path.slice(11)));
+        const s = worldJson(Number(path.slice(11)), url.searchParams.get("game") === "1");
         return s ? new Response(s, { headers: { "content-type": "application/json" } }) : new Response("not found", { status: 404 });
       }
       if (path.startsWith("/asset/")) {

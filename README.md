@@ -18,6 +18,8 @@ bun src/tools/gpusnap.ts Motion_Elsword_SwordMan.x --clip Wait --items 1,2,3,4,5
 bun src/tools/gpusnap.ts --npc 2 --clip Damage --out beebomb.png   # NPC: model + XETs from its INIT_MOTION
 bun src/tools/gpusnap.ts --world 258 --out ruben.png                # a whole world (WorldData ID or script name)
 bun src/tools/gpusnap.ts --dungeon 30000 --stage 0 --sub 0 --out eltree.png   # a dungeon stage with its NPCs placed
+bun src/tools/gpusnap.ts --world 294 --seed 1 --warmup 3 --out chapel.png      # world particles: CRT rand() seed, seconds simulated
+                                                 # (--no-particles turns them off)
 bun src/tools/imagesweep.ts                      # decode every texture straight from the archives
 bun src/tools/extract.ts --ext lua,tet,xet --out assets/raw
 bun src/tools/runscripts.ts                      # run every client script on the Lua VM
