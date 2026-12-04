@@ -4,7 +4,10 @@ Ground truth for the .x parser: run the client's own d3dx9_43.dll (with msvcr100
 for msvcrt.dll) under Unicorn and enumerate files through ID3DXFile, exactly the API that
 D3DXLoadMeshHierarchyFromXInMemory uses internally.
 
-  python3 tools/d3dx/xoracle.py FILE... > out.jsonl
+  python3 tools/d3dx/xoracle.py [--hash] [--list PATHS.txt] [FILE...] > out.jsonl
+
+--hash replaces "data" with "sha1" (hex SHA-1 of the Lock() image) — full sweeps otherwise produce
+~80 KB of JSON per mesh. --list reads newline-separated paths (safe for names containing spaces).
 
 For each input file one JSON line:
   {"file": name, "hr": HRESULT of CreateEnumObject, "objects": [node...]}
@@ -16,6 +19,7 @@ NUL-terminated).
 The three template sets D3DX registers itself (D3DRM_XTEMPLATES, XSKINEXP_TEMPLATES,
 XEXTENSIONS_TEMPLATES) are taken from the DLL image and registered first.
 """
+import hashlib
 import json
 import os
 import struct
@@ -267,7 +271,10 @@ class D3DXEmu(emulate.Emu):
                 size, ptr = self.rd(ps), self.rd(pp)
                 data = bytes(mu.mem_read(ptr, size)) if size else b""
                 rec["size"] = size
-                rec["data"] = data.hex()
+                if HASH:
+                    rec["sha1"] = hashlib.sha1(data).hexdigest()
+                else:
+                    rec["data"] = data.hex()
                 self.vcall(d, 7)  # Unlock
             else:
                 rec["lockHr"] = hr
@@ -315,11 +322,29 @@ class D3DXEmu(emulate.Emu):
         return res
 
 
+HASH = False
+
+
 def main():
+    global HASH
+    args, paths = sys.argv[1:], []
+    while args:
+        a = args.pop(0)
+        if a == "--hash":
+            HASH = True
+        elif a == "--list":
+            with open(args.pop(0), encoding="utf-8") as f:
+                paths += [ln.rstrip("\r\n") for ln in f if ln.strip()]
+        else:
+            paths.append(a)
     emu = D3DXEmu()
     emu.init_d3dx()
-    for path in sys.argv[1:]:
-        blob = open(path, "rb").read()
+    for path in paths:
+        try:
+            blob = open(path, "rb").read()
+        except OSError as e:
+            sys.stdout.write(json.dumps({"file": os.path.basename(path), "fault": f"open: {e}"}) + "\n")
+            continue
         try:
             res = emu.enumerate(blob)
         except Exception as e:  # emulation fault: report and continue with a fresh instance

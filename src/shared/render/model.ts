@@ -12,6 +12,7 @@
  * .x matrix keys are decomposed into S/R/T keys as D3DX does when loading them.
  */
 import type { KmeFile, KsmFile, KsmMaterial, FvfLayout } from "../formats/ksm.ts";
+import { optimizeKeys, type OptimizeOptions } from "../formats/kacopt.ts";
 import type { XFrame, XMesh, XScene } from "../formats/xmesh.ts";
 import { frames as xFrames } from "../formats/xmesh.ts";
 import { compose, decompose, identity, mul, slerp, type Mat4 } from "./math.ts";
@@ -142,7 +143,12 @@ function unpackVertices(layout: FvfLayout, n: number, vb: Uint8Array) {
   return { positions, normals, uvs, colors };
 }
 
-export function modelFromKsm(k: KsmFile): Model {
+/**
+ * `optimize` applies the client's load-time lossy key reduction (`_OptimizeKeys`, kacopt.ts), which
+ * KTDXAnimationController runs on every keyframed KAC animation before registering it with D3DX.
+ * Pass `false` to sample the keys exactly as stored in the file.
+ */
+export function modelFromKsm(k: KsmFile, optimize: boolean | OptimizeOptions = true): Model {
   // Parent links from firstChild/sibling; emit in depth-first order so parents precede children.
   const order: number[] = [];
   const parentOf = new Int32Array(k.frames.length).fill(-1);
@@ -171,7 +177,8 @@ export function modelFromKsm(k: KsmFile): Model {
   }
   const clips: Clip[] = (k.animation?.sets ?? []).map((s) => {
     let period = 0;
-    const tracks = s.animations.map((a): Track => {
+    const tracks = s.animations.map((raw): Track => {
+      const a = optimize === false ? raw : optimizeKeys(raw, optimize === true ? {} : optimize);
       for (const t of [a.scales, a.rotations, a.translations]) if (t.times.length) period = Math.max(period, t.times[t.times.length - 1]!);
       return { frame: remap[a.frame]!, scales: a.scales, rotations: a.rotations, translations: a.translations };
     });
@@ -429,9 +436,9 @@ export function deform(mesh: ModelMesh, world: Float32Array): { positions: Float
 }
 
 /** Load any supported mesh file. */
-export async function loadModel(bytes: Uint8Array): Promise<Model> {
+export async function loadModel(bytes: Uint8Array, opts: { optimizeKeys?: boolean | OptimizeOptions } = {}): Promise<Model> {
   const ksm = await import("../formats/ksm.ts");
-  if (ksm.isKsm(bytes)) return modelFromKsm(ksm.parseKsm(bytes));
+  if (ksm.isKsm(bytes)) return modelFromKsm(ksm.parseKsm(bytes), opts.optimizeKeys ?? true);
   if (ksm.isKme(bytes)) return modelFromKme(ksm.parseKme(bytes));
   const { parseXFile } = await import("../formats/xfile.ts");
   const { buildScene } = await import("../formats/xmesh.ts");
