@@ -2,6 +2,7 @@
  * Render a mesh with the WebGPU XRenderer port (headless Dawn) to PNG.
  *   bun src/tools/gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]
  *                            [--items ID,ID,...]   equip Item.kim items (SKIN: frame copy; ATTACH_*: hung on the attach frame)
+ *   bun src/tools/gpusnap.ts --npc ID [...]        an NPC: model and XETs from its script's INIT_MOTION (CX2GUNPC::InitMotion)
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -15,12 +16,25 @@ import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleL
 
 const args = process.argv.slice(2);
 const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
-const name = args.find((a, i) => !a.startsWith("--") && (i === 0 || !args[i - 1]!.startsWith("--")));
+const assets = new KomAssets();
+let mainXet: { aniXet?: string; texChange?: string } = {};
+let name = args.find((a, i) => !a.startsWith("--") && (i === 0 || !args[i - 1]!.startsWith("--")));
+if (opt("--npc")) {
+  const { createClientLua } = await import("../shared/engine/startup.ts");
+  const { UnitManager } = await import("../shared/engine/unitmanager.ts");
+  const um = new UnitManager(createClientLua(assets, { record: false }).host);
+  um.load();
+  const id = Number(opt("--npc"));
+  const m = um.npcMotion(id);
+  if (!m?.motionFileName) { console.error(`NPC ${id}: no INIT_MOTION`); process.exit(1); }
+  console.log(`NPC ${id} ${um.enumName("NPC_UNIT_ID", id) ?? ""} ${um.npcs.get(id)!.templet.name}: ${m.motionFileName} AniXET=${m.aniTexXET || "-"} ChangeTexXET=${m.changeTexXET || "-"}`);
+  name = m.motionFileName;
+  mainXet = { aniXet: m.aniTexXET, texChange: m.changeTexXET };
+}
 if (!name) { console.error("usage: gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]"); process.exit(1); }
 const device = await headlessDevice();
 if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
 device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
-const assets = new KomAssets();
 const model = await loadModel(assets.read(name) ?? (console.error(`not found: ${name}`), process.exit(1)));
 const clipArg = opt("--clip");
 const clipIdx = clipArg === undefined ? 0 : /^\d+$/.test(clipArg) ? +clipArg : model.clips.findIndex((c) => c.name.toLowerCase() === clipArg.toLowerCase());
@@ -44,6 +58,8 @@ const bindXet = (pg: { stage0?: (o: string) => string; textureFor(n: string): un
 };
 const swaps = new Set<string>();
 const order = skinMeshDrawOrder(model);
+// NPC: SetAnimXSkinMesh(motion) + AddModelXSkinMesh(motion, AniXET, MultiTexXET, ChangeTexXET)
+bindXet(g, { aniXet: xetOf(mainXet.aniXet ?? ""), texChange: xetOf(mainXet.texChange ?? "") }, clip?.name ?? "", clip ? ticks / clip.ticksPerSecond : 0);
 r.pose(g, world);
 const b = poseBounds(model, world, deform, order);
 const extra: { g: ReturnType<typeof r.upload>; order: number[] }[] = [];

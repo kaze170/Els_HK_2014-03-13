@@ -82,6 +82,8 @@ interface Loaded {
   name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array;
   /** Item.kim id this part came from (persisted as #i=). */
   item?: number; attach?: Attach; xetNames?: XetNames; xet?: XetBinding;
+  /** NPCTemplet id when the main model is an NPC (persisted as #n=), with its display name. */
+  npc?: { id: number; name: string };
 }
 let main: Loaded | undefined;
 let parts: Loaded[] = [];
@@ -119,17 +121,18 @@ async function setCartoon(name: string) {
 }
 
 async function rebuildAll() {
-  const names = [main?.name, ...parts.map((p) => p.name)];
   if (main) renderer.destroy(main.gpu);
   parts.forEach((p) => renderer.destroy(p.gpu));
   const old = parts;
-  main = names[0] ? await build(names[0]) : undefined;
+  const oldMain = main;
+  main = oldMain ? { ...(await build(oldMain.name, oldMain.xetNames)), npc: oldMain.npc } : undefined;
   parts = await Promise.all(old.map(async (p) => ({ ...(await build(p.name, p.xetNames)), item: p.item, attach: p.attach })));
 }
 
-async function setMain(name: string) {
+async function setMain(name: string, xet?: XetNames, npc?: Loaded["npc"]) {
   status(`載入 ${name} …`);
-  const l = await build(name);
+  const l = await build(name, xet);
+  l.npc = npc;
   if (main) renderer.destroy(main.gpu);
   main = l;
   clipIndex = Math.min(clipIndex, Math.max(0, l.model.clips.length - 1));
@@ -318,8 +321,35 @@ async function runItemSearch() {
   }));
 }
 
+interface NpcHit { id: number; enum?: string; name: string; classType: string | number; script: string; model?: string; aniXet?: string; xet?: string; hp?: number }
+/** CX2GUNPC::InitMotion: SetAnimXSkinMesh(motion) + AddModelXSkinMesh(motion, AniXET, MultiTexXET, ChangeTexXET). */
+async function loadNpc(id: number) {
+  const r = await fetch(`/api/npc/${id}`);
+  if (!r.ok) return;
+  const n = (await r.json()) as NpcHit;
+  if (!n.model) return status(`${n.name}：沒有 INIT_MOTION`);
+  await setMain(n.model, { aniXet: n.aniXet, texChange: n.xet }, { id, name: n.name });
+  saveHash();
+}
+
+async function runNpcSearch() {
+  const r = await fetch(`/api/npcs?q=${encodeURIComponent(q.value)}&limit=400`);
+  const list = (await r.json()) as NpcHit[];
+  results.replaceChildren(...list.map((n) => {
+    const li = document.createElement("li");
+    li.title = `#${n.id} ${n.enum ?? ""} · ${n.classType}${n.hp ? ` · HP ${n.hp}` : ""}\n${n.script}\n${n.model}${n.aniXet ? `\nAniXET ${n.aniXet}` : ""}${n.xet ? `\nChangeTexXET ${n.xet}` : ""}\n點擊：設為主模型`;
+    if (main?.npc?.id === n.id) li.className = "active";
+    const a = document.createElement("span"); a.className = "n"; a.textContent = n.name || n.enum || String(n.id);
+    const b = document.createElement("span"); b.className = "s"; b.textContent = String(n.id);
+    li.append(a, b);
+    li.onclick = () => void loadNpc(n.id).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
+}
+
 async function runSearch() {
   if (kind === "item") return runItemSearch();
+  if (kind === "npc") return runNpcSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -392,7 +422,7 @@ $<HTMLSelectElement>("ctex").addEventListener("change", async (e) => {
 $<HTMLButtonElement>("reset").onclick = fitCamera;
 
 function refreshScene() {
-  $<HTMLSpanElement>("mainName").textContent = main?.name ?? "—";
+  $<HTMLSpanElement>("mainName").textContent = main ? (main.npc ? `${main.npc.name} · ${main.name}` : main.name) : "—";
   const ul = $<HTMLUListElement>("parts");
   ul.replaceChildren(...parts.map((p, i) => {
     const li = document.createElement("li");
@@ -410,7 +440,8 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
-  if (main) h.set("m", main.name);
+  if (main?.npc) h.set("n", String(main.npc.id));
+  else if (main) h.set("m", main.name);
   const plain = parts.filter((p) => p.item === undefined);
   if (plain.length) h.set("p", plain.map((p) => p.name).join(","));
   const ids = [...new Set(parts.flatMap((p) => (p.item === undefined ? [] : [p.item])))];
@@ -425,10 +456,11 @@ function saveHash() {
 
 await setCartoon(cartoonName);
 const h = new URLSearchParams(location.hash.slice(1));
-q.value = h.get("m") ? "" : "motion elsword";
+q.value = h.get("m") || h.get("n") ? "" : "motion elsword";
 void runSearch();
-if (h.get("m")) {
-  await setMain(h.get("m")!);
+if (h.get("m") || h.get("n")) {
+  if (h.get("n")) await loadNpc(Number(h.get("n")));
+  else await setMain(h.get("m")!);
   for (const p of (h.get("p") ?? "").split(",").filter(Boolean)) await addPart(p);
   for (const id of (h.get("i") ?? "").split(",").filter(Boolean)) await equipItem(Number(id));
 } else {

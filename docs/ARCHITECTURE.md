@@ -31,7 +31,7 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), and `bindings.json` (engine classes and methods recovered from `x2.exe`). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access) and `unitmanager` (CX2UnitManager data loaders). |
 | `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>`, `/api/search`, `/api/items`, and `/api/item/<id>`. |
@@ -62,6 +62,20 @@ client never compiles source. Behaviour that scripts can observe matches the ref
 `engine/luahost.ts` reproduces lua_tinker class and member dispatch and KLuaManager's
 new-environment loading. `startup.ts` brings the state to where data scripts run.
 
+### Data managers
+Loaders run the shipped scripts on that state and implement the bound C++ method, reading the
+table argument with `kluamanager.ts` (KLuaManager with the default table depth 1: the top of
+the stack is the last argument; numeric strings count as numbers, `true` is not a bool).
+- **`unitmanager.ts`**, port of `CX2UnitManager` as compiled into HK (`SEPARATION_MOTION`,
+  `REFORM_ENTRY_POINT`, `CHANGE_NPC_TEMPLET_STRING_ID`, `SUMMONED_NPC_ADDITIONAL_STAT`, decided
+  from the key strings present in `x2.exe`). It loads UnitTemplet, NPCTemplet, NPCStat and
+  NpcExtraAbility, with the C++ duplicate and required-key rules.
+- **NPC models.** The templet's `MOTION` key is only read by X2TOOL builds (it differs from the
+  real model for 181 NPCs). `npcMotion()` runs the NPC's own script and reads `INIT_MOTION`, as
+  `CX2GUNPC::InitMotion` does. The model gets `{AniXET, ChangeTexXET}` and no anim XET.
+- **Strings.** `formats/ess.ts` reads `General.ess` (UTF-16LE, XOR 16 per line,
+  `CKTDXStringTable::LoadStringTable`) for `GET_STRING`.
+
 ### Formats
 | File | What | Client reference |
 |---|---|---|
@@ -70,7 +84,8 @@ new-environment loading. `startup.ts` brings the state to where data scripts run
 | `kacopt.ts` | `_OptimizeKeys`: lossy key reduction applied at load (on by default in `loadModel`) | `x2.exe` 0x32988610 |
 | `image.ts` | DDS (DXT1/3/5, the various RGB formats), TGA, BMP, and embedded JPEG/PNG | D3DX texture loaders (MipLevels = 1) |
 | `kim.ts` | `Item.kim`: 57,106 item templets and 3,811 set items. `Item.lua` is not shipped. | `CX2ItemManager::OpenItemScriptFile`, `KItemFormatTemplet` |
-| `tet.ts`, `xet.ts` | Preprocessed effect and texture-change tables | `KTDXDeviceTET` / `XET` |
+| `tet.ts`, `xet.ts` | Preprocessed effect and texture-change tables; `resolveStage0Texture` is the stage-0 texture choice | `KTDXDeviceTET` / `XET`, `CKTDGXRenderer::_SetNowTexture` |
+| `ess.ts` | `General.ess` string table | `CKTDXStringTable` |
 | `pe.ts` | PE reader used to recover strings and tables from `x2.exe` | none |
 
 ### Models and animation (`render/model.ts`)
@@ -87,6 +102,12 @@ vertex streams, and clips. The behaviour matches the client:
     (`attachWorld`).
   - `UT_ATTACH_*` items hang on a named owner frame with the templet's per-unit
     scale, yaw-pitch-roll and offset (`attachRoot`). They also loop their own `m_AniName` clip.
+- **XET texture swaps** (`_SetNowTexture` stage 0). Each model draws with its AniXET event for
+  the current animation name and time (`start <= t < end`, seconds), then its ChangeTexXET on
+  top. Only when the model has neither does it use the animation's own AniXET. A change texture
+  that failed to load falls back. SKIN parts follow the unit's animation; attached items follow
+  their own clip and also set their AniXET as the anim XET (`SetAnimXSkinMesh`).
+  `GpuModel.stage0` applies the result per draw.
 
 ### Rendering (`render/gpu.ts`)
 WGSL port of `XRenderer.fx`:
@@ -95,6 +116,7 @@ WGSL port of `XRenderer.fx`:
 - Cartoon ramp: u = v = `dot(N, normalize(L))`, sampled with a POINT, U-clamped sampler.
 - Outline: extruded back faces (N·width, CW cull).
 - D3D9 defaults: CCW cull, LESSEQUAL depth, and a NULL texture reads white.
+- Stage 0 can be redirected per draw (XET); bind groups are cached per resolved texture.
 
 D3DX row-major matrices upload unchanged, because the same memory read as column-major is the
 column-vector form. Fog is not ported yet.
@@ -111,6 +133,7 @@ column-vector form. Fog is not ported yet.
 | KSM / KME | — | 1,033 / 1,033 and 109 / 109 parse |
 | Textures | — | 55,385 / 55,387 decode. The two failures are 0-byte files in the shipped data. |
 | Item.kim | Struct layout from `X2Item_Preprocessing.inl` | 57,106 items consistent: sorted IDs, in-range offsets, and set → item references |
+| Unit / NPC scripts | `CX2UnitManager` source | 55 unit templets, 1,847 NPCs (3 duplicate IDs rejected), 1,743 stats, 8 extra abilities, no script errors. 1,751 NPC scripts give an `INIT_MOTION`; 20 scripts are not shipped and 6 PvP bots have none. |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -134,7 +157,9 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** Fog, the particle and effect systems (TET/XET are parsed, not played), and XET
-  texture swaps in the viewer are not done.
-- **Data managers:** Only items (`Item.kim`) are done. NPC, skill, dungeon and quest templets
-  still load through the Lua path.
+- **Render:** Fog, the particle and effect systems (TET is parsed, not played), XET multi-texture
+  stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`), and NPC scale / `ADD_ROTATE_*` are
+  not done.
+- **Data managers:** Items, units and NPCs are done. Skill, dungeon and quest templets still load
+  only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`
+  are not implemented.

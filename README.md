@@ -15,6 +15,7 @@ Useful tools:
 
 ```sh
 bun src/tools/gpusnap.ts Motion_Elsword_SwordMan.x --clip Wait --items 1,2,3,4,5,6,128000 --out elsword.png
+bun src/tools/gpusnap.ts --npc 2 --clip Damage --out beebomb.png   # NPC: model + XETs from its INIT_MOTION
 bun src/tools/imagesweep.ts                      # decode every texture straight from the archives
 bun src/tools/extract.ts --ext lua,tet,xet --out assets/raw
 bun src/tools/runscripts.ts                      # run every client script on the Lua VM

@@ -7,12 +7,17 @@
  *   GET /api/search?q=&kind=   mesh / motion name search  -> [{ name, size, kom }]
  *   GET /api/items?q=&unit=    item templet search over Item.kim (name or ID; unit = UNIT_TYPE)
  *   GET /api/item/<id>         one item templet, all fields
+ *   GET /api/npcs?q=           NPC search over NPCTemplet.lua (name, NUI_ enum, model or ID)
+ *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup)
  */
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { KomAssets } from "../node/komassets.ts";
 import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shared/formats/kim.ts";
+import { StringTable } from "../shared/formats/ess.ts";
+import { createClientLua } from "../shared/engine/startup.ts";
+import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -25,6 +30,42 @@ console.log(`[server] ${entries.length} KOM members, ${meshes.length} meshes`);
 const kimBytes = assets.read("Item.kim");
 const kim = kimBytes ? new KimFile(kimBytes) : undefined;
 if (kim) console.log(`[server] Item.kim: ${kim.numItems} items, ${kim.numSets} sets`);
+// CX2UnitManager on the client Lua state (string table: General.ess next to the client)
+const essPath = join(ROOT, "data/general.ess");
+const strings = existsSync(essPath) ? StringTable.parse(new Uint8Array(readFileSync(essPath))) : undefined;
+const units = (() => {
+  const t0 = performance.now();
+  const { host } = createClientLua(assets, { record: false });
+  const um = new UnitManager(host, strings);
+  um.load();
+  const motions = new Map<number, NPCMotion | undefined>();
+  for (const id of um.npcs.keys()) motions.set(id, um.npcMotion(id));
+  console.log(`[server] units: ${um.unitTemplets.size} unit templets, ${um.npcs.size} NPCs (${[...motions.values()].filter(Boolean).length} with INIT_MOTION) in ${(performance.now() - t0).toFixed(0)} ms`);
+  return { um, motions };
+})();
+function npcSummary(id: number) {
+  const { um, motions } = units;
+  const n = um.npcs.get(id)!, m = motions.get(id);
+  return {
+    id, enum: um.enumName("NPC_UNIT_ID", id), name: n.templet.name, classType: um.enumName("NPC_CLASS_TYPE", n.templet.classType) ?? n.templet.classType,
+    isNPC: n.templet.isNPC, script: n.templet.luaFileName, model: m?.motionFileName || undefined, aniXet: m?.aniTexXET || undefined,
+    xet: m?.changeTexXET || undefined, hp: n.stat?.maxHP,
+  };
+}
+function searchNpcs(q: string, limit: number) {
+  const id = /^\d+$/.test(q.trim()) ? Number(q.trim()) : undefined;
+  if (id !== undefined && units.um.npcs.has(id)) return [npcSummary(id)];
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const nid of [...units.um.npcs.keys()].sort((a, b) => a - b)) {
+    const s = npcSummary(nid);
+    if (!s.model) continue; // only things the viewer can show
+    if (terms.every((w) => `${s.name} ${s.enum} ${s.model} ${s.script}`.toLowerCase().includes(w))) out.push(s);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 const UNIT_TYPES = ["NONE", "ELSWORD", "ARME", "LIRE", "RAVEN", "EVE", "CHUNG", "ARA", "ELESIS", "ADD"];
 
 function itemSummary(t: ItemTemplet) {
@@ -122,6 +163,15 @@ const server = Bun.serve({
       if (path.startsWith("/api/item/")) {
         const t = kim?.getItemTemplet(Number(path.slice(10)));
         return t ? Response.json(itemDetail(t)) : new Response("not found", { status: 404 });
+      }
+      if (path === "/api/npcs") {
+        return Response.json(searchNpcs(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 300))));
+      }
+      if (path.startsWith("/api/npc/")) {
+        const id = Number(path.slice(9));
+        const n = units.um.npcs.get(id);
+        if (!n) return new Response("not found", { status: 404 });
+        return Response.json({ ...npcSummary(id), templet: n.templet, stat: n.stat, motion: units.motions.get(id) });
       }
       if (path.startsWith("/asset/")) {
         const bytes = assets.read(path.slice(7));
