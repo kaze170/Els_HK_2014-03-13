@@ -21,6 +21,7 @@ import type { LuaValue } from "../lua/types.ts";
 import { KLuaManager } from "./kluamanager.ts";
 import { bindLineMap, newLineMap, vec3, type LineMap, type Vec3 } from "./linemap.ts";
 import { EngineObject, plain, type LuaHost } from "./luahost.ts";
+import { XRENDER_TYPES } from "../formats/xmeshplayer.ts";
 
 export type Color4 = [number, number, number, number];
 
@@ -57,11 +58,8 @@ export interface RenderParamState {
   bAlphaTestEnable: boolean;
 }
 
-/** CKTDGXRenderer::RENDER_TYPE */
-export const RENDER_TYPES = [
-  "REAL_COLOR", "CARTOON_BLACK_EDGE", "CARTOON_COLOR_EDGE", "CARTOON", "BLACK_EDGE", "COLOR_EDGE",
-  "ADD_CARTOON_BLACK_EDGE", "ADD_CARTOON_COLOR_EDGE", "ADD_CARTOON", "CARTOON_FADE", "CARTOON_FADE_NONTEX",
-] as const;
+/** CKTDGXRenderer::RENDER_TYPE (enum order; index = value) */
+export const RENDER_TYPES = XRENDER_TYPES;
 export const RT_REAL_COLOR = 0, RT_CARTOON_BLACK_EDGE = 1;
 /** D3DCULL_CCW, D3DBLEND_SRCALPHA, D3DBLEND_INVSRCALPHA */
 const D3DCULL_CCW = 3, D3DBLEND_SRCALPHA = 5, D3DBLEND_INVSRCALPHA = 6;

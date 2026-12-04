@@ -31,10 +31,10 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
-| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), and `raster` (CPU reference rasterizer). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
-| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>` and `/api/dungeon/<id>/stage/<s>?sub=`. |
+| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes` and `/api/xmesh/<player>/<name>`. |
 | `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, whole worlds, and dungeon stages. State lives in the URL hash. |
 | `src/tools/` | CLIs: `extract`, `inventory`, `imagesweep`, `gpusnap`, `snapshot`, `runscripts`, `luascan`, and `bindings`. |
 | `tools/` | Python oracles that run the original DLLs and `x2.exe` code under Unicorn (see *Verification*). |
@@ -223,6 +223,41 @@ column-vector form.
   creating code) emit at 30 / s in the viewer or `--emit` in gpusnap.
 - Not drawn yet: PT_2D_PLANE (screen-space; no world particle uses it); MULTITEXXET stages 1 / 2.
 
+### Mesh players (`formats/xmeshplayer.ts`, `engine/xmeshplayers.ts`, `engine/xmeshsim.ts`, `render/xmesh.ts`)
+- **Compiler:** `CKTDGXMeshPlayer::Compile` / `CXMeshPlayerTokenizer` (shares `scanTokens` with the
+  particle tokenizer). Error messages, the "no properties after events" rule, `fade so` / `initial` /
+  `final` times and FadeAllowed are the C++ ones. `ProcessRenderType` has no `RT_ADD_*` names. A templet
+  that fails stays registered with what it parsed; a later templet of the same name replaces it.
+- **Players:** four separate maps as X2StateStartUp opens them: UI major (+ `_INT`), UI minor, game
+  major (+ `_INT`), game minor. 63 / 1 / 3,373 / 40 templets, no compile error.
+- **Instances** (`CXMeshInstance`, HK defines: X2OPTIMIZE_PARTICLE_AND_ETC_SIMULATION with
+  VELOCITY_ACCUM_BUG_FIX, so die events never run; FIX_XMESH_PLAYER_GRAVITY_ERROR_TEST; LOCAL_ROTATE_EFFECT;
+  RAVEN_WEAPON_TAKER, so a crash-land gives IS_DYING_BY_CRASH):
+  - Rolls at creation: play count, life time, light pos, outline width, draw count, gravity, black hole, land.
+  - Per frame: PlayProcess (LT_PLAY_COUNT counts IsAnimationEnd, LT_TIME counts seconds) → RunEvent
+    (anim-time events against the skin anim's time with `final` = max animation time, global events
+    against m_fGlobalTime with `final` = m_fFinalTime) → position gap, gravity and accumulated velocity in
+    the move-axis frame, land bounce, DIRSPEED along the rotated +X axis, black hole.
+  - Then the skin anim advances by dt × ANISPEED.
+  - CreateInstance runs one 0.0001 s frame. Without a skin anim (X_MESH), PlayProcess and RunEvent return
+    early, as in the client.
+- **Skin anim** (`XSkinAnim`, the CKTDGXSkinAnim play state):
+  - ChangeAnim resets the times. The new track's speed ramps 0 → playSpeed over the previous transition
+    time; the transition becomes max(period / 10, 0.03).
+  - XAP_LOOP restarts and counts; XAP_ONE stops; ONE_WAIT waits, all once past max − transition.
+  - XAS_STOP is not rendered (Render_Prepare NORENDER), so a templet without ANINAME never draws.
+  - Not done: the cross-fade weight from the old track.
+- **Drawing:** world matrix S(size) · YPR(rotate + rotateLocal) · billboard · T(pos + crash). The render
+  param is the instance's: renderType, lightPos, outline = distance / OUTLINEWIDE (or 1), colours, alpha
+  blend on, templet z / cull / blend / alpha test, stage-0 UV offset. Skin textures follow ANIXET /
+  CHANGETEXXET at the current animation. Drawn DRAWCOUNT times. 393 templets set DRAWCOUNT 0 (invisible
+  attack-box dummies).
+- Alpha draw entries go through the world sort (`drawSorted`), with hint XMESH 1 / skin 2.
+- **Preview:** 網格特效 tab and `gpusnap --xmesh`. One templet at the origin, restarted 0.5 s after it
+  dies (LT_MANUAL after 10 s).
+- Not done: slash traces, light-flow render types, multi-texture stages 1 / 2, `RT_CARTOON_FADE*`. The
+  effect-set Lua (`X2EffectSet`) that creates these together with particles is the next step.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -239,6 +274,7 @@ column-vector form.
 | World scripts | `CX2World` / `CKTDGLineMap` source | 539 / 550 WorldData entries open (11 scripts not shipped); 17,507 objects, 18,457 lines, no unbound engine calls; tool `LINE_NUM` = line index on every map (`test/engine/world.test.ts`) |
 | Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
 | Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists. All 10,387 templets simulate 1 s with no exception and finite vertices / matrices (9,573 draw something); 20 meshes, 90 textures and 115 XETs they name are not in the shipped data (`test/formats/particle.test.ts`) |
+| XMeshPlayer scripts | `CKTDGXMeshPlayer` / `CXMeshPlayerTokenizer` / `CXMeshInstance` source | All 6 files compile with no error (3,477 templets). With their real meshes, 3,431 instances are created (42 meshes are not shipped), and none throws or produces non-finite matrices during 10 s at 60 Hz. 2,858 end by themselves. The 694 that never draw are explained by the data: 393 have DRAWCOUNT 0, the others have no ANINAME or name an animation the mesh lacks (`test/formats/xmeshplayer.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -262,7 +298,8 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** Mesh / skin-mesh / 2D particles, effect sets (TET is parsed, not played), XET multi-texture
+- **Render:** 2D particles, effect sets (XMeshPlayer instances are simulated and drawn; the
+  `X2EffectSet` Lua that combines them with particles is not run yet), slash traces, XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.

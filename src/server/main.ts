@@ -18,6 +18,8 @@
  *                              game (g_pX2Game: game particle systems, as dungeon stages do)
  *   GET /api/particles?q=      particle templets of the four systems (name or mesh name)
  *   GET /api/particle/<system>/<name>   one templet with its TRACE / FINAL sequences (subset JSON)
+ *   GET /api/xmeshes?q=        XMeshPlayer templets of the four mesh players (name or mesh name)
+ *   GET /api/xmesh/<player>/<name>   one XMeshPlayer templet (JSON)
  *   GET /api/world/<id>/particles?game=1   the particle templets its CX2WorldObjectParticle objects use
  *                              (with TRACE / FINAL sequences), { gameMajor: { name: ParticleSequence }, ... }
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
@@ -33,6 +35,7 @@ import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
 import { mappedAssets } from "../shared/engine/massfile.ts";
+import { loadXMeshPlayers, type XMeshPlayers, type XMeshPlayerId } from "../shared/engine/xmeshplayers.ts";
 import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
 
 const ROOT = join(import.meta.dir, "../..");
@@ -155,6 +158,28 @@ function particles(): ParticleSystems {
   }
   return particleSystems;
 }
+let xmeshPlayers: XMeshPlayers | undefined;
+function xmeshes(): XMeshPlayers {
+  if (!xmeshPlayers) {
+    const t = performance.now();
+    xmeshPlayers = loadXMeshPlayers((n) => assets.read(n));
+    console.log(`[server] XMeshPlayer scripts compiled in ${Math.round(performance.now() - t)} ms${xmeshPlayers.errors.length ? `, errors: ${JSON.stringify(xmeshPlayers.errors)}` : ""}`);
+  }
+  return xmeshPlayers;
+}
+function searchXMeshes(q: string, limit: number) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out: { player: string; name: string; meshType: number; mesh: string; lifeType: number; layer: number }[] = [];
+  for (const [player, m] of Object.entries(xmeshes().players)) {
+    for (const [name, t] of m) {
+      const hay = `${name} ${t.meshName}`.toLowerCase();
+      if (terms.every((x) => hay.includes(x))) out.push({ player, name, meshType: t.meshType, mesh: t.meshName, lifeType: t.lifeType, layer: t.layer });
+      if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
 function searchParticles(q: string, limit: number) {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   const out = [];
@@ -313,6 +338,14 @@ const server = Bun.serve({
         const name = decodeURIComponent(pm[2]!);
         if (!particles().systems[pm[1] as keyof ParticleSystems["systems"]].has(name)) return new Response("not found", { status: 404 });
         return Response.json(subsetParticleSystems(particles(), [{ system: pm[1]!, sequence: name }]));
+      }
+      if (path === "/api/xmeshes") {
+        return Response.json(searchXMeshes(url.searchParams.get("q") ?? "", Math.min(2000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      const xm = /^\/api\/xmesh\/(uiMajor|uiMinor|gameMajor|gameMinor)\/(.+)$/.exec(path);
+      if (xm) {
+        const t = xmeshes().players[xm[1] as XMeshPlayerId].get(decodeURIComponent(xm[2]!));
+        return t ? Response.json(t) : new Response("not found", { status: 404 });
       }
       const wp = /^\/api\/world\/(\d+)\/particles$/.exec(path);
       if (wp) {

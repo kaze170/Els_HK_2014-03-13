@@ -14,6 +14,9 @@ import type { Vec3 } from "../shared/render/math.ts";
 import { particleSystemsFromSubset } from "../shared/engine/particles.ts";
 import { buildParticlePreview, drawParticlePreview, particleTypeName, previewCamera, type ParticlePreview } from "../shared/render/particleview.ts";
 import type { ParticleSystemId } from "../shared/engine/particles.ts";
+import type { XMeshPlayerId, XMeshPlayers } from "../shared/engine/xmeshplayers.ts";
+import { buildXMeshPreview, drawXMeshPreview, xmeshRenderType, type XMeshPreview } from "../shared/render/xmesh.ts";
+import { LifeType, MeshType, type XMeshTemplet } from "../shared/formats/xmeshplayer.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
@@ -261,9 +264,10 @@ function frame(now: number) {
     depth?.destroy();
     depth = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
-  if (!world && !pview) pose();
+  if (!world && !pview && !xview) pose();
   const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
   if (pview && playing) pview.pv.step(Math.min(dt * speed, 0.1));
+  if (xview && playing) xview.step(Math.min(dt * speed, 0.1));
   if (world && playing) {
     worldTime += dt * speed;
     // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
@@ -275,7 +279,9 @@ function frame(now: number) {
     depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
   });
   let drawn = 0, particleCount = 0;
-  if (pview) {
+  if (xview) {
+    ({ drawn, instances: particleCount } = drawXMeshPreview(pass, xview, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
+  } else if (pview) {
     ({ drawn, particles: particleCount } = drawParticlePreview(pass, pview.pv, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
   } else if (world) {
     world.scene.update(worldTime);
@@ -287,6 +293,19 @@ function frame(now: number) {
   }
   pass.end();
   device.queue.submit([enc.finish()]);
+  if (xview) {
+    const t = xview.templet, inst = xview.root, sk = inst?.skin;
+    tlabel.textContent = `${xview.time.toFixed(2)}s`;
+    hud.textContent = `網格特效 ${xview.name} · ${xview.player} · ${MeshType[t.meshType]} ${t.meshName}`
+      + `\n實例 ${xview.engine.instances.length} · 繪製 ${drawn} · 第 ${xview.starts} 次 · ${fps.toFixed(0)} fps`
+      + `\n${LifeType[t.lifeType]}${t.lifeType === LifeType.LT_PLAY_COUNT ? ` ×${inst?.maxPlayCount ?? t.playCount[0]}` : t.lifeType === LifeType.LT_TIME ? ` ${(inst?.maxLifeTime ?? t.lifeTime[0]).toFixed(2)}s` : ""}`
+      + ` · ${xmeshRenderType(inst?.data.renderType ?? t.renderType)} · LAYER ${t.layer} · 混合 ${t.srcBlend}/${t.destBlend} · BILLBOARD ${t.billboardType}`
+      + (sk ? `\n動畫 ${sk.clip?.name ?? "—"} ${sk.currTime.toFixed(2)}/${sk.maxTime.toFixed(2)}s · ${["STOP", "PLAYING", "WAIT"][sk.state]} · 速度 ${inst!.aniPlaySpeed.toFixed(2)}` : "")
+      + (inst ? `\n顏色 ${inst.color.map((v) => v.toFixed(2)).join(",")} · 大小 ${inst.size.map((v) => v.toFixed(2)).join(",")}` : "")
+      + (xview.missing.length ? `\n缺少：${xview.missing.join(", ")}` : "");
+    requestAnimationFrame(frame);
+    return;
+  }
   if (pview) {
     const t = pview.t;
     tlabel.textContent = `${pview.pv.time.toFixed(2)}s`;
@@ -336,6 +355,8 @@ function leaveWorld() {
   world = undefined;
   pview?.pv.destroy();
   pview = undefined;
+  xview?.destroy();
+  xview = undefined;
 }
 
 /** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
@@ -418,6 +439,51 @@ async function runParticleSearch() {
     const b = document.createElement("span"); b.className = "s"; b.textContent = `${particleTypeName(e.type)} · ${e.system}`;
     li.append(a, b);
     li.onclick = () => void loadParticle(e.system, e.name).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// mesh effect mode (網格特效 tab)
+
+let xview: XMeshPreview | undefined;
+
+/**
+ * One XMeshPlayer templet (GET /api/xmesh/<player>/<name>) created at the origin
+ * (CKTDGXMeshPlayer::CreateInstance) and created again after it dies; LT_MANUAL instances
+ * restart after 10 s.
+ */
+async function loadXMesh(player: XMeshPlayerId, name: string) {
+  status(`載入網格特效 ${name} …`);
+  const r = await fetch(`/api/xmesh/${player}/${encodeURIComponent(name)}`);
+  if (!r.ok) return status(`網格特效 ${name} 載入失敗 (${r.status})`);
+  const t = (await r.json()) as XMeshTemplet;
+  const players: XMeshPlayers = { players: { uiMajor: new Map(), uiMinor: new Map(), gameMajor: new Map(), gameMinor: new Map() }, errors: [] };
+  players.players[player].set(name, t);
+  const xv = await buildXMeshPreview(renderer, players, player, name,
+    async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
+    (n) => loadTexture(n),
+    async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } });
+  if (!xv) return status(`網格特效 ${name} 不存在`);
+  leaveWorld();
+  xview = xv;
+  Object.assign(cam, { center: [0, 100, 0] as Vec3, distance: 1000, yaw: 0, pitch: 0.17 });
+  $<HTMLSpanElement>("mainName").textContent = `網格特效 · ${name}`;
+  saveHash();
+  status(xv.root ? "" : `CreateInstance 失敗：網格 ${t.meshName} 無法開啟`);
+}
+
+async function runXMeshSearch() {
+  const r = await fetch(`/api/xmeshes?q=${encodeURIComponent(q.value)}&limit=600`);
+  const list = (await r.json()) as { player: XMeshPlayerId; name: string; meshType: number; mesh: string; lifeType: number; layer: number }[];
+  results.replaceChildren(...list.map((e) => {
+    const li = document.createElement("li");
+    li.title = `${e.player} · ${MeshType[e.meshType]} · ${e.mesh}\n${LifeType[e.lifeType]} · LAYER ${e.layer}\n點擊：預覽`;
+    if (xview?.name === e.name && xview.player === e.player) li.className = "active";
+    const a = document.createElement("span"); a.className = "n"; a.textContent = e.name;
+    const b = document.createElement("span"); b.className = "s"; b.textContent = `${e.meshType === MeshType.X_SKIN_MESH ? "SKIN" : "MESH"} · ${e.player}`;
+    li.append(a, b);
+    li.onclick = () => void loadXMesh(e.player, e.name).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
     return li;
   }));
 }
@@ -581,6 +647,7 @@ async function runSearch() {
   if (kind === "world") return runWorldSearch();
   if (kind === "dungeon") return runDungeonSearch();
   if (kind === "particle") return runParticleSearch();
+  if (kind === "xmesh") return runXMeshSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -671,6 +738,11 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
+  if (xview) {
+    h.set("xm", `${xview.player}:${xview.name}`);
+    history.replaceState(null, "", `#${h.toString()}`);
+    return;
+  }
   if (pview) {
     h.set("pt", `${pview.pv.system}:${pview.pv.name}`);
     history.replaceState(null, "", `#${h.toString()}`);
@@ -713,6 +785,13 @@ if (h.get("d")) {
   await runSearch();
   const ss = h.get("ss") ?? "0";
   await loadDungeon(Number(h.get("d")), Number(h.get("s") ?? 0), ss === "all" ? "all" : Number(ss));
+} else if (h.get("xm")) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "xmesh");
+  kind = "xmesh";
+  const [pl, ...rest] = h.get("xm")!.split(":");
+  q.value = rest.join(":");
+  void runSearch();
+  await loadXMesh(pl as XMeshPlayerId, rest.join(":"));
 } else if (h.get("pt")) {
   for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "particle");
   kind = "particle";

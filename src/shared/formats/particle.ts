@@ -70,7 +70,7 @@ const PART_VECTOR2 = ["TEX0UV", "TEX1UV", "TEX2UV"];
 const PART_VECTOR = ["VELOCITY", "POSITION", "ROTATE", "SIZE", "CRASH"];
 
 /** CRT isspace for the "C" locale; bytes >= 0x80 are not spaces. */
-const isSpace = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
+export const isSpace = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
 const isDigit = (c: number) => c >= 0x30 && c <= 0x39;
 
 /** CParticleEmitterTokenizer::DetermineTokenType (mutates `t.value` to upper case like the C++). */
@@ -116,14 +116,23 @@ function determineTokenType(t: Token): void {
 
 /** CParticleEmitterTokenizer::Tokenize over CP949/ASCII bytes (stops at NUL). */
 export function tokenize(src: Uint8Array): Token[] {
-  const out: Token[] = [];
+  return scanTokens(src, determineTokenType, TokenType.UnknownToken);
+}
+
+/**
+ * The tokenizer loop shared by CParticleEmitterTokenizer and CKTDGXMeshPlayer::CXMeshPlayerTokenizer
+ * (identical state machines; only DetermineTokenType differs). `determine` sets `t.type` and may
+ * rewrite `t.value` (upper-casing).
+ */
+export function scanTokens<T extends number>(src: Uint8Array, determine: (t: { type: T; value: string }) => void, unknown: T): { type: T; value: string }[] {
+  const out: { type: T; value: string }[] = [];
   // byte -> char without decoding (quoted names are ASCII; comments may hold CP949)
   const ch = (i: number) => String.fromCharCode(src[i]!);
   let token = "";
   const add = (v: string) => {
     if (!v.length) return;
-    const t: Token = { type: TokenType.UnknownToken, value: v };
-    determineTokenType(t);
+    const t = { type: unknown, value: v };
+    determine(t);
     out.push(t);
   };
   const WS = 1, TEXT = 2, QUOTE = 3, COMMENT = 4;
@@ -143,8 +152,8 @@ export function tokenize(src: Uint8Array): Token[] {
         if (c === 0x28 || c === 0x29 || c === 0x2c || c === 0x22 || c === 0x7b || c === 0x7d || c === 0x2f) {
           if (c === 0x2f && src[i + 1] === 0x2f) { cs = COMMENT; break; }
           // DetermineTokenType(token) upper-cases the running token in place, then AddToken
-          const t: Token = { type: TokenType.UnknownToken, value: token };
-          determineTokenType(t);
+          const t = { type: unknown, value: token };
+          determine(t);
           token = t.value;
           add(token);
           if (c === 0x22) cs = QUOTE; // the running token is NOT reset: the quote appends to it
@@ -250,12 +259,12 @@ export function defaultSequence(name: string): ParticleSequence {
 class ParseError extends Error {}
 
 /** (float)atof(s) */
-function atof(s: string): number {
+export function atof(s: string): number {
   const m = /^[ \t\n\v\f\r]*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?/.exec(s);
   return m ? Math.fround(parseFloat(m[0])) : 0;
 }
 
-const removeQuotes = (s: string) => s.replace(/"/g, "");
+export const removeQuotes = (s: string) => s.replace(/"/g, "");
 
 class Reader {
   i = 0;

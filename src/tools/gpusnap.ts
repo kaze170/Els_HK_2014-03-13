@@ -10,6 +10,9 @@
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
+ *   bun src/tools/gpusnap.ts --xmesh NAME [--player gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
+ *                            [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
+ *                                                  one XMeshPlayer templet (CKTDGXMeshPlayer::CreateInstance at the origin)
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -30,6 +33,10 @@ if (opt("--world") || opt("--dungeon")) {
 }
 if (opt("--particle")) {
   await snapParticle(opt("--particle")!);
+  process.exit(0);
+}
+if (opt("--xmesh")) {
+  await snapXMesh(opt("--xmesh")!);
   process.exit(0);
 }
 let mainXet: { aniXet?: string; texChange?: string } = {};
@@ -244,6 +251,47 @@ async function snapParticle(seqName: string): Promise<void> {
   const seqs = pv!.particles.engine.instances();
   console.log(`${out}: ${sys} "${seqName}" ${particleTypeName(t.particleType)}${t.meshName ? ` ${t.meshName}` : ""} at ${secs}s: ${seqs.length} sequences, ${res.particles} particles, ${res.drawn} draws`);
   console.log(`  layer ${t.layer} blend ${t.srcBlend}/${t.destBlend} billboard ${t.billboardType} emit ${t.emitRate.join("-")} max ${t.maxParticles} lifetime ${t.lifetime.join("-")}`);
+  if (pv!.missing.length) console.log(`  missing: ${pv!.missing.join(", ")}`);
+  pv!.destroy();
+  device.destroy();
+}
+
+async function snapXMesh(tName: string): Promise<void> {
+  const { loadXMeshPlayers, XMESH_PLAYER_IDS } = await import("../shared/engine/xmeshplayers.ts");
+  const { msvcRand } = await import("../shared/engine/particlesim.ts");
+  const { previewCamera } = await import("../shared/render/particleview.ts");
+  const { buildXMeshPreview, drawXMeshPreview } = await import("../shared/render/xmesh.ts");
+  const { XRENDER_TYPES, LifeType, MeshType } = await import("../shared/formats/xmeshplayer.ts");
+  const players = loadXMeshPlayers((n) => assets.read(n));
+  const pid = (opt("--player") as (typeof XMESH_PLAYER_IDS)[number] | undefined) ?? XMESH_PLAYER_IDS.find((k) => players.players[k].has(tName));
+  const t = pid ? players.players[pid].get(tName) : undefined;
+  if (!pid || !t) { console.error(`no XMeshPlayer templet ${tName}`); process.exit(1); }
+  const device = await headlessDevice();
+  if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
+  device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
+  const [w, h] = (opt("--size") ?? "640x480").split("x").map(Number) as [number, number];
+  const r = new XRenderer(device, "rgba8unorm");
+  r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+  const pv = await buildXMeshPreview(r, players, pid, tName,
+    async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+    (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } },
+    async (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+    { pause: 1e9, maxLife: 1e9, rand: msvcRand(Number(opt("--seed") ?? 1)) });
+  const eng = pv!.engine, inst = pv!.root;
+  const secs = Number(opt("--t") ?? 0.3);
+  for (let i = 0; i < Math.round(secs * 60); i++) eng.step(1 / 60);
+  const at = (opt("--at") ?? "0,100,0").split(",").map(Number) as [number, number, number];
+  const D = Math.PI / 180;
+  const cam = previewCamera(w / h, at, Number(opt("--distance") ?? 1000), Number(opt("--yaw") ?? 0) * D, Number(opt("--pitch") ?? 10) * D);
+  let res = { drawn: 0, instances: 0 };
+  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { res = drawXMeshPreview(pass, pv!, cam); }, [0.16, 0.17, 0.2, 1]);
+  const out = opt("--out") ?? `${tName}.xmesh.png`;
+  writeFileSync(out, encodePng(w, h, px));
+  const s = inst?.skin;
+  console.log(`${out}: ${pid} "${tName}" ${MeshType[t.meshType]} ${t.meshName} at ${secs}s: ${eng.instances.length} live, ${res.instances} drawn`);
+  console.log(`  ${LifeType[t.lifeType]} render ${XRENDER_TYPES[inst?.data.renderType ?? t.renderType]} layer ${t.layer} blend ${t.srcBlend}/${t.destBlend} billboard ${t.billboardType}`);
+  if (inst) console.log(`  pos ${inst.pos.map((v) => v.toFixed(1)).join(",")} size ${inst.size.map((v) => v.toFixed(2)).join(",")} color ${inst.color.map((v) => v.toFixed(2)).join(",")}${s ? ` anim ${s.clip?.name ?? "-"} ${s.currTime.toFixed(3)}/${s.maxTime.toFixed(3)}s state ${s.state}` : ""}`);
+  else console.log("  CreateInstance returned NULL (mesh did not open)");
   if (pv!.missing.length) console.log(`  missing: ${pv!.missing.join(", ")}`);
   pv!.destroy();
   device.destroy();
