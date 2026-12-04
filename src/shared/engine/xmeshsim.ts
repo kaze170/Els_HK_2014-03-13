@@ -177,7 +177,8 @@ export class XMeshInstance {
   readonly drawCount: number;
   gravity: Vec3;
   readonly blackHolePosition: Vec3;
-  readonly landPosition: number;
+  /** m_fLandPosition (SetLandPosition overrides the templet roll) */
+  landPosition: number;
 
   color: Color = [1, 1, 1, 1];
   colorFinal: Color = [1, 1, 1, 1];
@@ -217,6 +218,12 @@ export class XMeshInstance {
   matRotate: Vec3;
   matPos: Vec3;
   matScale: Vec3 = [1, 1, 1];
+  /** m_vScale (SetScale, e.g. by CX2EffectSet) */
+  scale: Vec3 = [1, 1, 1];
+  /** SetUseDXMatrix: a skin mesh's root matrix replaced by this (CX2EffectSet TRACE_MATRIX) */
+  dxMatrix?: Mat4;
+  /** GetCloneFrame( name )->combineMatrix, provided by whoever holds the mesh's frames (the drawer) */
+  boneMatrix?: (name: string) => Mat4 | undefined;
   /** the skin anim's matrix (= GetMatrix() but moved to pos + crash) */
   skinPos: Vec3;
 
@@ -249,6 +256,12 @@ export class XMeshInstance {
   }
 
   get alive(): boolean { return this.state !== XMeshState.IS_DIE; }
+
+  /** GetBonePos( name, OUT ): undefined when the frame is unknown (or no frames are attached) */
+  bonePosition(name: string): Vec3 | undefined {
+    const m = this.boneMatrix?.(name);
+    return m ? [m[12]!, m[13]!, m[14]!] : undefined;
+  }
 
   /** CXMeshInstance::OnFrameMove (every frame is the final frame of the simulation loop) */
   frameMove(dt: number): void {
@@ -315,7 +328,8 @@ export class XMeshInstance {
     const rot = scale(add(this.rotate, this.rotateLocal), DEG);
     this.matRotate = rot;
     this.matPos = [...this.pos];
-    this.matScale = [...this.size];
+    // Scale( m_vSize * m_vScale ) (GIANT_UNIT_GIANT_EFFECT_TEST's GetScaleByUnit is 1 without an owner)
+    this.matScale = [this.size[0] * this.scale[0], this.size[1] * this.scale[1], this.size[2] * this.scale[2]];
     this.pos = add(this.pos, this.crash);
     if (this.skin) {
       this.skinPos = [...this.pos];
@@ -536,6 +550,8 @@ export interface XMeshCreateOptions {
 /** CKTDGXMeshPlayer instance management (CreateInstance / OnFrameMove). */
 export class XMeshEngine {
   readonly instances: XMeshInstance[] = [];
+  /** called for every created instance (e.g. to attach bone lookups) */
+  onCreate?: (inst: XMeshInstance) => void;
 
   constructor(readonly players: XMeshPlayers, readonly resolve: XMeshResolver, readonly rand: Rand = defaultRand) {}
 
@@ -552,8 +568,16 @@ export class XMeshEngine {
     const inst = new XMeshInstance(player, t, info, pos, opts.angleDegree ?? [0, 0, 0], opts.moveAxisDegree ?? [0, 0, 0], this.rand);
     inst.frameMove(0.0001);
     if (opts.layer !== undefined && opts.layer !== -1) inst.layer = opts.layer;
+    this.onCreate?.(inst);
     this.instances.push(inst);
     return inst;
+  }
+
+  /** DestroyInstanceHandle */
+  destroy(inst: XMeshInstance): void {
+    inst.state = XMeshState.IS_DIE;
+    const i = this.instances.indexOf(inst);
+    if (i >= 0) this.instances.splice(i, 1);
   }
 
   /** CKTDGXMeshPlayer::OnFrameMove: drop dead instances, advance the rest, drop the newly dead. */

@@ -19,7 +19,7 @@ import { billboardMatrix, type Rand } from "../engine/particlesim.ts";
 import { XMeshEngine, type XMeshInstance } from "../engine/xmeshsim.ts";
 import type { XMeshPlayerId, XMeshPlayers } from "../engine/xmeshplayers.ts";
 import { defaultRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource, type XRenderer } from "./gpu.ts";
-import type { Vec3 } from "./math.ts";
+import { identity, type Mat4, type Vec3 } from "./math.ts";
 import { clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
 import { drawSorted, type DrawEntry, type WorldCamera } from "./world.ts";
 
@@ -134,7 +134,8 @@ export class XMeshDrawer {
     if (!g) this.pools.set(inst, (g = this.r.instance(asset.g)));
     g.param = this.renderParam(inst, dist);
     this.r.prepare(g);
-    const matrix = billboardMatrix(inst.data.billboardType as BillboardType, inst.scaleRotate(), inst.drawPosition(), cam.view);
+    // SetUseDXMatrix replaces a skin mesh's root matrix (X_MESH instances ignore it)
+    const matrix = inst.skin && inst.dxMatrix ? inst.dxMatrix : billboardMatrix(inst.data.billboardType as BillboardType, inst.scaleRotate(), inst.drawPosition(), cam.view);
     const skin = inst.skin;
     const clip = skin?.clip;
     const ticks = clip ? clipTicks(clip, skin!.currTime) : 0;
@@ -148,6 +149,21 @@ export class XMeshDrawer {
     this.r.pose(g, combine(asset.model, sampleLocal(asset.model, clip, ticks), matrix));
     for (let k = 0; k < inst.drawCount; k++) this.r.draw(pass, g, cam.viewProj, asset.order);
     return 1;
+  }
+
+  /**
+   * GetCloneFrame( name )->combineMatrix of a skin mesh instance at its current animation time
+   * (root = the DX matrix or the BT_NONE matrix: bones do not follow the camera billboard).
+   */
+  frameMatrix(inst: XMeshInstance, name: string): Mat4 | undefined {
+    const asset = this.assets.get(xmeshKey(inst.templet));
+    if (!asset || !inst.skin) return undefined;
+    const i = asset.model.frames.findIndex((f) => f.name === name);
+    if (i < 0) return undefined;
+    const clip = inst.skin.clip;
+    const root = inst.dxMatrix ?? billboardMatrix(BillboardType.BT_NONE, inst.scaleRotate(), inst.drawPosition(), identity(new Float32Array(16)));
+    const world = combine(asset.model, sampleLocal(asset.model, clip, clip ? clipTicks(clip, inst.skin.currTime) : 0), root);
+    return world.slice(i * 16, i * 16 + 16);
   }
 
   destroy(): void {

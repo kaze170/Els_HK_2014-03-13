@@ -345,6 +345,8 @@ export class SequenceInstance {
   showObject = true;
   triggerWait = false;
   deleted = false;
+  /** m_fLandPosition (the templet roll; SetLandPosition overrides it) */
+  landPosition: number;
   scaleFactor: Vec3 = [1, 1, 1];
   scaleByUnit: Vec3 = [1, 1, 1];
   addRotate: Vec3 = [0, 0, 0];
@@ -361,6 +363,7 @@ export class SequenceInstance {
     this.triggerCount = rolls.triggerCount;
     this.triggerTime = rolls.triggerTime;
     this.drawCount = rolls.drawCount;
+    this.landPosition = rolls.landPosition;
     this.billboardType = templet.billboardType;
     if (this.openedAs !== ParticleType.PT_MESH && this.openedAs !== ParticleType.PT_SKINMESH) {
       templet.events.forEach((e, i) => { if (e.name === "TEXTURE") this.textures.set(i, e.value as string); });
@@ -370,7 +373,12 @@ export class SequenceInstance {
   get layer(): number { return this.templet.layer; }
   get forceLayer(): boolean { return this.templet.forceLayer; }
 
-  setPosition(p: Vec3, updateOld = false): void {
+  /** SetPosition (EQUIP_ATTACHED_PARTICLE_TRACE_TEST): bUpdateParticlePos moves the live particles along. */
+  setPosition(p: Vec3, updateOld = false, updateParticles = false): void {
+    if (updateParticles) {
+      const d = sub(p, this.position);
+      for (const q of this.particles) q.pos = add(q.pos, d);
+    }
     this.position = [...p];
     if (updateOld) this.oldPosition = [...p];
   }
@@ -416,8 +424,8 @@ export class SequenceInstance {
       p.velocityToAccumPos = add(p.velocityToAccumPos, scale(g, 0.5 * dt * dt));
       if (p.blackHoleTime > 0) p.blackHoleSpeed = scale(sub(this.rolls.blackHolePosition, p.pos), 1 / p.blackHoleTime);
       this.runEvents(p);
-      if (t.useLand && p.pos[1] < this.rolls.landPosition) {
-        p.pos[1] = this.rolls.landPosition;
+      if (t.useLand && p.pos[1] < this.landPosition) {
+        p.pos[1] = this.landPosition;
         if (p.velocity[1] < 0) {
           if (p.velocity[1] >= -50 && p.velocity[1] <= 50) {
             p.velocity[1] = 0;

@@ -31,11 +31,11 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
-| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), and `raster` (CPU reference rasterizer). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
-| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes` and `/api/xmesh/<player>/<name>`. |
-| `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, whole worlds, and dungeon stages. State lives in the URL hash. |
+| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
+| `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, whole worlds, dungeon stages, particles, mesh players and effect sets. State lives in the URL hash. |
 | `src/tools/` | CLIs: `extract`, `inventory`, `imagesweep`, `gpusnap`, `snapshot`, `runscripts`, `luascan`, and `bindings`. |
 | `tools/` | Python oracles that run the original DLLs and `x2.exe` code under Unicorn (see *Verification*). |
 | `test/` | `bun test` suites (no network or oracles needed), plus `test/x` and `test/kac` differential drivers that do need the oracles. |
@@ -255,8 +255,54 @@ column-vector form.
 - Alpha draw entries go through the world sort (`drawSorted`), with hint XMESH 1 / skin 2.
 - **Preview:** 網格特效 tab and `gpusnap --xmesh`. One templet at the origin, restarted 0.5 s after it
   dies (LT_MANUAL after 10 s).
-- Not done: slash traces, light-flow render types, multi-texture stages 1 / 2, `RT_CARTOON_FADE*`. The
-  effect-set Lua (`X2EffectSet`) that creates these together with particles is the next step.
+- Not done: slash traces, light-flow render types, multi-texture stages 1 / 2, `RT_CARTOON_FADE*`.
+
+### Effect sets (`engine/effectsets.ts`, `engine/effectsetsim.ts`, `engine/camerashake.ts`, `render/effectset.ts`)
+- **Templets:** `CX2EffectSet::AddEffectSetTemplet_LUA`, run on a client Lua state with `g_pEffectSet`
+  bound to one CX2EffectSet per set. Load order is UIEffectSet.lua → UIEffectSet_INT.lua (UI set),
+  then EffectSet.lua → EffectSet_INT.lua (game set). The first templet of a name wins.
+  - `EFFECTn` / `CAMERA_SHAKEn` come from `KLuaManager::BeginTable("EFFECT", n)`, which formats the key
+    `EFFECT<n>`. Reading starts at 0 and stops at the first missing key. Entries with an invalid type or
+    no NAME are skipped, but the index still advances.
+  - Field defaults, `LIMIT_DISTANCE` squaring (shakes: 0 → 800², −1 → ignore) and float rounding follow
+    the C++. As everywhere in KLuaManager, booleans are read from numbers (`TRUE` / `FALSE`).
+  - HK data: UI 56, game 2,969 sets, no file error, 15 duplicates. One CAMERA_SHAKE is skipped because
+    FISHING_SUCCESS has a bad SHAKE_TYPE. In total 17,792 effects and 1,364 shakes.
+- **Instances** (`EffectSetEngine`, CX2EffectSet::OnFrameMove). Each frame runs in order:
+  - **Create:** elapsed += dt; START_TIME 0 creates at once.
+    - ESTT_ANIM waits on the unit's GetNowAnimationTime. A unit without a skin anim counts as ready,
+      and SetUseAnimationTiming(false) switches to elapsed time. ESTT_CUSTOM uses elapsed time.
+    - LIMIT_DISTANCE is checked against my unit. HYPER_NAME replaces the name when hyper.
+    - Meshes call CreateInstance(pos, rot, rot) and set the scale; SetLandHeightOnStart gets the land
+      height. Particles get axis / add-rotate, scale factor and land.
+    - TRACE_MATRIX divides the scale by the unit's scale (and by the target-mesh scale).
+  - **Delete:** the BONE_TRACE_TARGET_MESH mesh died, DELETE_SHAKE_COUNT was reached, or lifeTime > 0
+    passed. Otherwise the set lives while some effect is uncreated or some live effect is not
+    PASSIVE_EFFECT. Deleting destroys every effect it owns.
+  - **Update:** TRACE / TRACE_MORE follow the position. TRACE_MATRIX meshes take the bone's combine
+    matrix (GetCombineMatrix → SetUseDXMatrix).
+  - **Shake:** each camera shake fires once, within LIMIT_DISTANCE of my unit or always with −1.
+- **Positions:** custom position, else the target mesh's bone, else the unit's bone (`_HEAD_BONE` =
+  Bip01_Head + 70), weapon bone, land or position. The offset is applied along the flat direction
+  vector (mirrored when facing left), +Y, and GetZVector. Scale is SCALE × SCALE_ON_LEFT × instance
+  scale. Rotation is ROTATE + unit rotation + local rotation.
+- **Camera shake** (`CameraShake`, KTDGCamera's crash and shake state machines): up / down / left /
+  right crash, up-down and left-right shakes (with NO_RESET variants), and random eye / look-at shakes.
+  GetRightVec = cross(Y, look direction); RandomFloat uses the CRT rand().
+- **Preview:** the 特效組 tab and `gpusnap --effectset`.
+  - The set is played by a unit at the origin facing right. The unit is a character motion `.x`
+    playing the skill's clip, so ESTT_ANIM timing and bone positions follow the animation.
+  - The game plays sets from hard-coded unit states, so there is no table of which set goes with
+    which skill. `effectsetunit` guesses: the class or job token in the name gives the family
+    (`AV` → Aisha), and the longest run of skill words found in a clip name gives the clip
+    (`MEGA_SLASH` → `SP1a_MegaSlash`). Runs made only of generic words such as DAMAGE / ATTACK never
+    match. 1,367 game sets get a family and 929 get a clip.
+  - Camera shakes offset the preview camera. The set restarts after it and everything it left behind
+    have ended.
+- **Not done:**
+  - ET_DAMAGE_EFFECT (CX2DamageEffect) entries are only counted.
+  - Weapon and riding-pet bones fall back to the unit's frames.
+  - TRACE_MATRIX on particles.
 
 ## Verification
 
@@ -275,6 +321,7 @@ column-vector form.
 | Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
 | Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists. All 10,387 templets simulate 1 s with no exception and finite vertices / matrices (9,573 draw something); 20 meshes, 90 textures and 115 XETs they name are not in the shipped data (`test/formats/particle.test.ts`) |
 | XMeshPlayer scripts | `CKTDGXMeshPlayer` / `CXMeshPlayerTokenizer` / `CXMeshInstance` source | All 6 files compile with no error (3,477 templets). With their real meshes, 3,431 instances are created (42 meshes are not shipped), and none throws or produces non-finite matrices during 10 s at 60 Hz. 2,858 end by themselves. The 694 that never draw are explained by the data: 393 have DRAWCOUNT 0, the others have no ANINAME or name an animation the mesh lacks (`test/formats/xmeshplayer.test.ts`) |
+| Effect sets | `CX2EffectSet` / `KTDGCamera` source | UI 56 + game 2,969 sets load with no script error. Every set plays for 10 s on a stand-in unit: no exception and no non-finite camera values. 2,381 sets end by themselves. 15,376 effects are created; 219 fail on 153 templet names that are not in the shipped scripts; 2,193 damage effects are skipped (`test/engine/effectset.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -298,8 +345,7 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** 2D particles, effect sets (XMeshPlayer instances are simulated and drawn; the
-  `X2EffectSet` Lua that combines them with particles is not run yet), slash traces, XET multi-texture
+- **Render:** 2D particles, damage effects (CX2DamageEffect, which effect sets reference), slash traces, XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.

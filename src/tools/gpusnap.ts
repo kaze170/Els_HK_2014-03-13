@@ -35,6 +35,10 @@ if (opt("--particle")) {
   await snapParticle(opt("--particle")!);
   process.exit(0);
 }
+if (opt("--effectset")) {
+  await snapEffectSet(opt("--effectset")!);
+  process.exit(0);
+}
 if (opt("--xmesh")) {
   await snapXMesh(opt("--xmesh")!);
   process.exit(0);
@@ -293,6 +297,78 @@ async function snapXMesh(tName: string): Promise<void> {
   if (inst) console.log(`  pos ${inst.pos.map((v) => v.toFixed(1)).join(",")} size ${inst.size.map((v) => v.toFixed(2)).join(",")} color ${inst.color.map((v) => v.toFixed(2)).join(",")}${s ? ` anim ${s.clip?.name ?? "-"} ${s.currTime.toFixed(3)}/${s.maxTime.toFixed(3)}s state ${s.state}` : ""}`);
   else console.log("  CreateInstance returned NULL (mesh did not open)");
   if (pv!.missing.length) console.log(`  missing: ${pv!.missing.join(", ")}`);
+  pv!.destroy();
+  device.destroy();
+}
+
+async function snapEffectSet(setName: string): Promise<void> {
+  const { createClientLua } = await import("../shared/engine/startup.ts");
+  const { loadEffectSets } = await import("../shared/engine/effectsets.ts");
+  const { loadParticleSystems } = await import("../shared/engine/particles.ts");
+  const { loadXMeshPlayers } = await import("../shared/engine/xmeshplayers.ts");
+  const { msvcRand } = await import("../shared/engine/particlesim.ts");
+  const { previewCamera } = await import("../shared/render/particleview.ts");
+  const { buildEffectSetPreview } = await import("../shared/render/effectset.ts");
+  const { effectSetFamily, pickEffectSetMotion, classFamily } = await import("../shared/engine/effectsetunit.ts");
+  const { UnitManager } = await import("../shared/engine/unitmanager.ts");
+  const { EffectType } = await import("../shared/engine/effectsets.ts");
+  const sets = loadEffectSets(createClientLua(assets, { record: false }).host);
+  const set = (opt("--set") as "ui" | "game" | undefined) ?? (sets.sets.game.has(setName) ? "game" : "ui");
+  const data = sets.sets[set].get(setName);
+  if (!data) { console.error(`no effect set ${setName}`); process.exit(1); }
+  // the unit: --unit MOTION [--clip NAME], else guessed from the set name; --no-unit for none
+  let unitName = opt("--unit"), clipName = opt("--clip");
+  if (!unitName && !args.includes("--no-unit")) {
+    const fam = effectSetFamily(setName);
+    if (fam) {
+      const um = new UnitManager(createClientLua(assets, { record: false }).host);
+      um.load();
+      const files: string[] = [];
+      for (const [cls, t] of [...um.unitTemplets].sort((a, b) => a[0] - b[0])) {
+        if (classFamily(um.enumName("UNIT_CLASS", cls) ?? "") !== fam) continue;
+        for (const g of t.gameMotion) if (g && !files.includes(g)) files.push(g);
+      }
+      const cand = [];
+      for (const f of files) {
+        const b = assets.read(f);
+        const m = b ? await loadModel(b) : undefined;
+        cand.push({ file: f, clips: m ? m.clips.map((x) => x.name) : [] });
+      }
+      const pick = pickEffectSetMotion(setName, cand);
+      if (pick) { unitName = pick.file; clipName ??= pick.clip; }
+      unitName ??= files[0];
+    }
+  }
+  const unitModel = unitName ? await loadModel(assets.read(unitName) ?? (console.error(`missing ${unitName}`), process.exit(1))) : undefined;
+  const device = await headlessDevice();
+  if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
+  device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
+  const [w, h] = (opt("--size") ?? "800x600").split("x").map(Number) as [number, number];
+  const r = new XRenderer(device, "rgba8unorm");
+  r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+  const systems = loadParticleSystems((n) => assets.read(n));
+  const players = loadXMeshPlayers((n) => assets.read(n));
+  const tex = (n: string) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } };
+  const pv = await buildEffectSetPreview(r, sets, systems, players, set, setName,
+    async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; }, tex,
+    async (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+    { unit: unitModel ? { model: unitModel, clip: clipName } : undefined, hyper: args.includes("--hyper"), pause: 1e9, maxTime: 1e9, rand: msvcRand(Number(opt("--seed") ?? 1)) });
+  const secs = Number(opt("--t") ?? 0.5);
+  for (let i = 0; i < Math.round(secs * 60); i++) pv!.step(1 / 60);
+  const at = (opt("--at") ?? "0,100,0").split(",").map(Number) as [number, number, number];
+  const D = Math.PI / 180;
+  const cam = pv!.shaken(previewCamera(w / h, at, Number(opt("--distance") ?? 1200), Number(opt("--yaw") ?? 0) * D, Number(opt("--pitch") ?? 10) * D));
+  let res = { drawn: 0, meshes: 0, particles: 0 };
+  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { res = pv!.draw(pass, cam); }, [0.16, 0.17, 0.2, 1]);
+  const out = opt("--out") ?? `${setName}.effectset.png`;
+  writeFileSync(out, encodePng(w, h, px));
+  const st = pv!.engine.stats;
+  console.log(`${out}: ${set} "${setName}" at ${secs}s (${["ESTT_ANIM", "ESTT_CUSTOM"][data.timerType]}), unit ${unitName ?? "-"}${pv!.unit.clip ? ` clip ${pv!.unit.clip.name} (${pv!.unit.duration.toFixed(2)}s)` : ""}`);
+  console.log(`  effects ${data.effects.length}: created ${st.created}, failed ${st.failed}, damage effects skipped ${st.unsupported}; camera shakes ${st.shakes}/${data.cameraShakes.length}`);
+  console.log(`  drawn: ${res.meshes} mesh instances, ${res.particles} particles; live ${pv!.xmeshes.instances.length} meshes / ${pv!.particles.engine.instances().length} sequences`);
+  for (const [i, e] of data.effects.entries()) console.log(`   ${i}: ${EffectType[e.type]} ${e.name}${e.hyperName ? ` (hyper ${e.hyperName})` : ""} @${e.startTime.toFixed(2)}${e.boneName ? ` bone ${e.boneName}` : ""}${e.trace ? " TRACE" : ""} ${pv!.inst?.created[i] ? "created" : "pending"}`);
+  if (st.missing.size) console.log(`  missing templets: ${[...st.missing].join(", ")}`);
+  if (pv!.missing.length) console.log(`  missing resources: ${pv!.missing.join(", ")}`);
   pv!.destroy();
   device.destroy();
 }

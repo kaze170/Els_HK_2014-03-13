@@ -22,6 +22,8 @@ bun src/tools/gpusnap.ts --world 294 --seed 1 --warmup 3 --out chapel.png      #
                                                  # (--no-particles turns them off)
 bun src/tools/gpusnap.ts --particle RWT_GIGA_PROMINENCE_Flame_01 --t 0.5 --distance 1500   # one particle templet
 bun src/tools/gpusnap.ts --xmesh ElswordMagnumBlade --t 0.2 --pitch 35   # one XMeshPlayer templet (--player gameMajor|…)
+bun src/tools/gpusnap.ts --effectset EffectSet_ELSWORD_MEGA_SLASH --t 0.6   # one effect set played by the character it belongs to
+                                                 # (--unit Motion_X.x --clip NAME, --no-unit, --hyper, --set ui|game)
 bun src/tools/imagesweep.ts                      # decode every texture straight from the archives
 bun src/tools/extract.ts --ext lua,tet,xet --out assets/raw
 bun src/tools/runscripts.ts                      # run every client script on the Lua VM
@@ -32,4 +34,5 @@ Viewer URLs keep their state in the hash: `#m=<main model>&p=<part>,…&i=<item 
 `#n=<npc id>`, `#w=<world id>` (地圖 tab: drag to orbit, right-drag or Shift-drag to pan, wheel to zoom), or
 `#d=<dungeon id>&s=<stage>&ss=<sub-stage|all>` (副本 tab: the loaded dungeon expands into its stages and sub-stages), or
 `#pt=<system>:<templet>` (粒子 tab: one particle templet looping at the origin), or
-`#xm=<player>:<templet>` (網格特效 tab: one XMeshPlayer templet looping at the origin).
+`#xm=<player>:<templet>` (網格特效 tab: one XMeshPlayer templet looping at the origin), or
+`#es=<ui|game>:<set>[&hyper=1]` (特效組 tab: one effect set played in a loop by the skill animation it belongs to).

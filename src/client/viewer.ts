@@ -17,6 +17,8 @@ import type { ParticleSystemId } from "../shared/engine/particles.ts";
 import type { XMeshPlayerId, XMeshPlayers } from "../shared/engine/xmeshplayers.ts";
 import { buildXMeshPreview, drawXMeshPreview, xmeshRenderType, type XMeshPreview } from "../shared/render/xmesh.ts";
 import { LifeType, MeshType, type XMeshTemplet } from "../shared/formats/xmeshplayer.ts";
+import { buildEffectSetPreview, type EffectSetPreview } from "../shared/render/effectset.ts";
+import type { EffectSetData, EffectSetId } from "../shared/engine/effectsets.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
@@ -264,10 +266,11 @@ function frame(now: number) {
     depth?.destroy();
     depth = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
-  if (!world && !pview && !xview) pose();
+  if (!world && !pview && !xview && !esview) pose();
   const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
   if (pview && playing) pview.pv.step(Math.min(dt * speed, 0.1));
   if (xview && playing) xview.step(Math.min(dt * speed, 0.1));
+  if (esview && playing) esview.pv.step(Math.min(dt * speed, 0.1));
   if (world && playing) {
     worldTime += dt * speed;
     // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
@@ -279,7 +282,11 @@ function frame(now: number) {
     depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
   });
   let drawn = 0, particleCount = 0;
-  if (xview) {
+  let meshCount = 0;
+  if (esview) {
+    const c = esview.pv.shaken(previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch));
+    ({ drawn, particles: particleCount, meshes: meshCount } = esview.pv.draw(pass, c));
+  } else if (xview) {
     ({ drawn, instances: particleCount } = drawXMeshPreview(pass, xview, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
   } else if (pview) {
     ({ drawn, particles: particleCount } = drawParticlePreview(pass, pview.pv, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
@@ -293,6 +300,21 @@ function frame(now: number) {
   }
   pass.end();
   device.queue.submit([enc.finish()]);
+  if (esview) {
+    const pv = esview.pv, d = pv.data, st = pv.engine.stats, u = pv.unit;
+    tlabel.textContent = `${pv.time.toFixed(2)}s`;
+    const created = pv.inst?.created;
+    hud.textContent = `特效組 ${pv.name} · ${pv.set} · ${["ESTT_ANIM", "ESTT_CUSTOM"][d.timerType]}${esview.hyper ? " · 覺醒" : ""}`
+      + `\n單位 ${esview.unit ?? "—"}${u.clip ? ` · ${u.clip.name} ${Math.min(u.time, u.duration).toFixed(2)}/${u.duration.toFixed(2)}s` : ""}`
+      + `\n網格 ${meshCount} · 粒子 ${particleCount} · 繪製 ${drawn} · 第 ${pv.starts} 次 · ${fps.toFixed(0)} fps`
+      + `\n特效 ${d.effects.length}（已建立 ${created ? created.filter(Boolean).length : "—"}）· 傷害特效略過 ${st.unsupported} · 鏡頭震動 ${d.cameraShakes.length}${pv.camera.active ? " ⟲" : ""}`
+      + d.effects.slice(0, 14).map((e, i) => `\n ${created?.[i] ? "●" : "○"} ${e.startTime.toFixed(2)}s ${esview!.types[i]?.replace(/^ET_/, "") ?? e.type} ${esview!.hyper && e.hyperName ? e.hyperName : e.name}${e.boneName ? ` @${e.boneName}` : ""}`).join("")
+      + (d.effects.length > 14 ? `\n …共 ${d.effects.length}` : "")
+      + (st.missing.size ? `\n缺少樣板：${[...st.missing].join(", ")}` : "")
+      + (pv.missing.length ? `\n缺少：${pv.missing.join(", ")}` : "");
+    requestAnimationFrame(frame);
+    return;
+  }
   if (xview) {
     const t = xview.templet, inst = xview.root, sk = inst?.skin;
     tlabel.textContent = `${xview.time.toFixed(2)}s`;
@@ -357,6 +379,8 @@ function leaveWorld() {
   pview = undefined;
   xview?.destroy();
   xview = undefined;
+  esview?.pv.destroy();
+  esview = undefined;
 }
 
 /** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
@@ -484,6 +508,64 @@ async function runXMeshSearch() {
     const b = document.createElement("span"); b.className = "s"; b.textContent = `${e.meshType === MeshType.X_SKIN_MESH ? "SKIN" : "MESH"} · ${e.player}`;
     li.append(a, b);
     li.onclick = () => void loadXMesh(e.player, e.name).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// effect set mode (特效組 tab)
+
+let esview: { pv: EffectSetPreview; hyper: boolean; unit?: string; types: string[] } | undefined;
+interface EffectSetJson {
+  set: EffectSetId; name: string; data: EffectSetData; effectTypes: string[];
+  unit?: { family: string; motion: string; clip?: string; motions: string[] };
+  xmeshes: Record<XMeshPlayerId, Record<string, XMeshTemplet>>;
+  particles: Parameters<typeof particleSystemsFromSubset>[0];
+}
+
+/**
+ * One CX2EffectSet templet (GET /api/effectset/<set>/<name>) played by a unit at the origin facing
+ * right: the motion file / clip the server guessed from the set name, so ESTT_ANIM start times and
+ * bone positions follow the skill's animation. Camera shakes move the preview camera. Played again
+ * once the set and what it left behind have ended.
+ */
+async function loadEffectSet(set: EffectSetId, name: string, hyper = false) {
+  status(`載入特效組 ${name} …`);
+  const r = await fetch(`/api/effectset/${set}/${encodeURIComponent(name)}`);
+  if (!r.ok) return status(`特效組 ${name} 載入失敗 (${r.status})`);
+  const j = (await r.json()) as EffectSetJson;
+  const players: XMeshPlayers = { players: { uiMajor: new Map(), uiMinor: new Map(), gameMajor: new Map(), gameMinor: new Map() }, errors: [] };
+  for (const [pl, m] of Object.entries(j.xmeshes)) for (const [n, t] of Object.entries(m)) players.players[pl as XMeshPlayerId].set(n, t);
+  const sets = { sets: { ui: new Map<string, EffectSetData>(), game: new Map<string, EffectSetData>() }, errors: [], rejected: [], skipped: [] };
+  sets.sets[set].set(name, j.data);
+  const mdl = async (n: string) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; };
+  const unitModel = j.unit ? await mdl(j.unit.motion) : undefined;
+  const pv = await buildEffectSetPreview(renderer, sets, particleSystemsFromSubset(j.particles), players, set, name, mdl, (n) => loadTexture(n),
+    async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+    { unit: unitModel ? { model: unitModel, clip: j.unit!.clip } : undefined, hyper });
+  if (!pv) return status(`特效組 ${name} 不存在`);
+  leaveWorld();
+  esview = { pv, hyper, unit: j.unit && `${j.unit.motion}`, types: j.effectTypes };
+  Object.assign(cam, { center: [0, 120, 0] as Vec3, distance: 1100, yaw: 0, pitch: 0.17 });
+  $<HTMLSpanElement>("mainName").textContent = `特效組 · ${name}`;
+  saveHash();
+  status("");
+}
+
+async function runEffectSetSearch() {
+  const r = await fetch(`/api/effectsets?q=${encodeURIComponent(q.value)}&limit=600`);
+  const list = (await r.json()) as { set: EffectSetId; name: string; effects: number; shakes: number; timer: number; family?: string }[];
+  results.replaceChildren(...list.map((e) => {
+    const li = document.createElement("li");
+    li.title = `${e.set} · ${["ESTT_ANIM", "ESTT_CUSTOM"][e.timer]} · 特效 ${e.effects} · 鏡頭震動 ${e.shakes}${e.family ? ` · ${e.family}` : ""}\n點擊：預覽；「覺醒」：以 HYPER_EFFECT_NAME 播放`;
+    if (esview?.pv.name === e.name && esview.pv.set === e.set) li.className = "active";
+    const a = document.createElement("span"); a.className = "n"; a.textContent = e.name;
+    const b = document.createElement("span"); b.className = "s"; b.textContent = `${e.effects}${e.shakes ? `+${e.shakes}震` : ""} · ${e.set}`;
+    const hy = document.createElement("button"); hy.textContent = "覺醒"; hy.title = "覺醒狀態（GetIsHyperMode）：有 HYPER_EFFECT_NAME 的特效改用覺醒樣板";
+    const pick = (hyper: boolean) => void loadEffectSet(e.set, e.name, hyper).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    hy.onclick = (ev) => { ev.stopPropagation(); pick(true); };
+    li.append(a, b, hy);
+    li.onclick = () => pick(false);
     return li;
   }));
 }
@@ -648,6 +730,7 @@ async function runSearch() {
   if (kind === "dungeon") return runDungeonSearch();
   if (kind === "particle") return runParticleSearch();
   if (kind === "xmesh") return runXMeshSearch();
+  if (kind === "effectset") return runEffectSetSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -738,6 +821,12 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
+  if (esview) {
+    h.set("es", `${esview.pv.set}:${esview.pv.name}`);
+    if (esview.hyper) h.set("hyper", "1");
+    history.replaceState(null, "", `#${h.toString()}`);
+    return;
+  }
   if (xview) {
     h.set("xm", `${xview.player}:${xview.name}`);
     history.replaceState(null, "", `#${h.toString()}`);
@@ -785,6 +874,13 @@ if (h.get("d")) {
   await runSearch();
   const ss = h.get("ss") ?? "0";
   await loadDungeon(Number(h.get("d")), Number(h.get("s") ?? 0), ss === "all" ? "all" : Number(ss));
+} else if (h.get("es")) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "effectset");
+  kind = "effectset";
+  const [st, ...rest] = h.get("es")!.split(":");
+  q.value = rest.join(":");
+  void runSearch();
+  await loadEffectSet(st as EffectSetId, rest.join(":"), h.get("hyper") === "1");
 } else if (h.get("xm")) {
   for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "xmesh");
   kind = "xmesh";

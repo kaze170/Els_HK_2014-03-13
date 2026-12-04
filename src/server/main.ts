@@ -20,6 +20,9 @@
  *   GET /api/particle/<system>/<name>   one templet with its TRACE / FINAL sequences (subset JSON)
  *   GET /api/xmeshes?q=        XMeshPlayer templets of the four mesh players (name or mesh name)
  *   GET /api/xmesh/<player>/<name>   one XMeshPlayer templet (JSON)
+ *   GET /api/effectsets?q=     CX2EffectSet templets of the UI / game sets (name or effect name)
+ *   GET /api/effectset/<ui|game>/<name>   one set with the mesh-player / particle templets it can create
+ *                              and a suggested unit (motion file + clip guessed from the set name)
  *   GET /api/world/<id>/particles?game=1   the particle templets its CX2WorldObjectParticle objects use
  *                              (with TRACE / FINAL sequences), { gameMajor: { name: ParticleSequence }, ... }
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
@@ -37,6 +40,10 @@ import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dunge
 import { mappedAssets } from "../shared/engine/massfile.ts";
 import { loadXMeshPlayers, type XMeshPlayers, type XMeshPlayerId } from "../shared/engine/xmeshplayers.ts";
 import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
+import { loadEffectSets, EffectType, type EffectSetId, type EffectSets } from "../shared/engine/effectsets.ts";
+import { classFamily, effectSetFamily, pickEffectSetMotion } from "../shared/engine/effectsetunit.ts";
+import { effectTarget } from "../shared/engine/effectsetsim.ts";
+import { loadModel } from "../shared/render/model.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -178,6 +185,71 @@ function searchXMeshes(q: string, limit: number) {
     }
   }
   return out;
+}
+
+let effectSetData: EffectSets | undefined;
+function effectSets(): EffectSets {
+  if (!effectSetData) {
+    const t = performance.now();
+    effectSetData = loadEffectSets(createClientLua(assets, { record: false }).host);
+    const e = effectSetData;
+    console.log(`[server] effect sets: ui ${e.sets.ui.size}, game ${e.sets.game.size} in ${Math.round(performance.now() - t)} ms${e.errors.length ? `, errors: ${JSON.stringify(e.errors)}` : ""}`);
+  }
+  return effectSetData;
+}
+function searchEffectSets(q: string, limit: number) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const [set, m] of Object.entries(effectSets().sets)) {
+    for (const [name, d] of m) {
+      if (out.length >= limit) return out;
+      const hay = `${name} ${set} ${d.effects.map((e) => e.name).join(" ")}`.toLowerCase();
+      if (terms.every((x) => hay.includes(x))) out.push({ set, name, effects: d.effects.length, shakes: d.cameraShakes.length, timer: d.timerType, family: effectSetFamily(name) });
+    }
+  }
+  return out;
+}
+/** motion files per UNIT_CLASS family (UC_ELSWORD_* -> Motion_Elsword.x, ...), base class first */
+const familyMotions = (() => {
+  const m = new Map<string, string[]>();
+  for (const [cls, t] of [...units.um.unitTemplets].sort((a, b) => a[0] - b[0])) {
+    const f = classFamily(units.um.enumName("UNIT_CLASS", cls) ?? "");
+    if (!f) continue;
+    const list = m.get(f) ?? [];
+    for (const g of t.gameMotion) if (g && !list.includes(g)) list.push(g);
+    m.set(f, list);
+  }
+  return m;
+})();
+const clipNames = new Map<string, Promise<string[]>>();
+function motionClips(name: string): Promise<string[]> {
+  let p = clipNames.get(name);
+  if (!p) {
+    p = (async () => { const b = assets.read(name); try { return b ? (await loadModel(b, { optimizeKeys: false })).clips.map((c) => c.name) : []; } catch { return []; } })();
+    clipNames.set(name, p);
+  }
+  return p;
+}
+async function effectSetJson(set: EffectSetId, name: string) {
+  const d = effectSets().sets[set].get(name);
+  if (!d) return undefined;
+  const xm: Record<string, Record<string, unknown>> = { uiMajor: {}, uiMinor: {}, gameMajor: {}, gameMinor: {} };
+  const prefs: { system: string; sequence: string }[] = [];
+  for (const e of d.effects) {
+    const t = effectTarget(e.type);
+    for (const n of [e.name, e.hyperName].filter(Boolean)) {
+      if (t?.kind === "mesh") { const x = xmeshes().players[t.id].get(n); if (x) xm[t.id]![n] = x; }
+      else if (t?.kind === "particle") prefs.push({ system: t.id, sequence: n });
+    }
+  }
+  const family = effectSetFamily(name);
+  const motions = family ? familyMotions.get(family) ?? [] : [];
+  const pick = pickEffectSetMotion(name, await Promise.all(motions.map(async (file) => ({ file, clips: await motionClips(file) }))));
+  const unit = pick && { family: family!, motion: pick.file, clip: pick.clip, motions };
+  return {
+    set, name, data: d, unit, effectTypes: d.effects.map((e) => EffectType[e.type]),
+    xmeshes: xm, particles: subsetParticleSystems(particles(), prefs),
+  };
 }
 
 function searchParticles(q: string, limit: number) {
@@ -346,6 +418,14 @@ const server = Bun.serve({
       if (xm) {
         const t = xmeshes().players[xm[1] as XMeshPlayerId].get(decodeURIComponent(xm[2]!));
         return t ? Response.json(t) : new Response("not found", { status: 404 });
+      }
+      if (path === "/api/effectsets") {
+        return Response.json(searchEffectSets(url.searchParams.get("q") ?? "", Math.min(4000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      const em = /^\/api\/effectset\/(ui|game)\/(.+)$/.exec(path);
+      if (em) {
+        const j = await effectSetJson(em[1] as EffectSetId, decodeURIComponent(em[2]!));
+        return j ? Response.json(j) : new Response("not found", { status: 404 });
       }
       const wp = /^\/api\/world\/(\d+)\/particles$/.exec(path);
       if (wp) {
