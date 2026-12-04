@@ -6,16 +6,15 @@
  *  - string.format conversions with MSVC printf semantics.
  */
 
-/**
- * CRT emulation switches. Defaults reproduce the shipped Windows client (MSVC 2010 CRT):
- * exponents printed with at least 3 digits, e.g. tostring(1e20) == "1e+020".
- * Tests flip this to compare against a Linux reference LuaJIT build.
- */
+import { msvcFltout } from "./msvcfltout";
+
 /**
  * C runtime emulation switches. Defaults reproduce the shipped client (MSVC 2010 msvcr100, x86):
  *  - msvcExponent: exponents have at least 3 digits ("1e+015").
- *  - exactRounding=false: _fltout2 yields 17 significant digits (rounded half-up), and _fptostr
- *    rounds that digit string half-up to the requested precision, padding with '0' past digit 17.
+ *  - exactRounding=false: digits come from a bit-exact port of the CRT's $I10_OUTPUT (17
+ *    significant digits from an 80-bit approximation, see msvcfltout.ts), and _fptostr rounds that
+ *    digit string half-up to the requested precision, padding with '0' past digit 17. Also enables
+ *    the CRT's "%#g" quirk for zero (precision digits after the point).
  *    exactRounding=true: glibc behaviour (exact binary value, ties-to-even) for the reference tests.
  */
 export const crt = { msvcExponent: true, exactRounding: false };
@@ -191,8 +190,7 @@ function roundDigits(v: Digits, nsig: number, even: boolean): Digits {
 
 /** The CRT's view of the digits of x before precision rounding. */
 function crtDigits(x: number): Digits {
-  const v = exactDigits(x);
-  return crt.exactRounding ? v : roundDigits(v, 17, false);
+  return crt.exactRounding ? exactDigits(x) : msvcFltout(x);
 }
 
 function sigRound(x: number, nsig: number): Digits {
@@ -246,7 +244,8 @@ function stripFrac(s: string): string {
 /** C %g with given precision (absolute value). */
 function fmtG(x: number, prec: number, alt: boolean): string {
   if (prec === 0) prec = 1;
-  if (x === 0) return alt ? "0." + "0".repeat(prec - 1) : "0";
+  // msvcr100 treats zero as having `prec` digits after the point: printf("%#.3g", 0.0) == "0.000".
+  if (x === 0) return alt ? "0." + "0".repeat(crt.exactRounding ? prec - 1 : prec) : "0";
   const r = sigRound(x, prec);
   const d = r.d.padEnd(prec, "0");
   if (r.exp < -4 || r.exp >= prec) {
