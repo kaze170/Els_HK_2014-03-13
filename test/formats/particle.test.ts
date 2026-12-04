@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { KomAssets } from "../../src/node/komassets.ts";
 import { loadParticleSystems, particleSystemsFromSubset, subsetParticleSystems } from "../../src/shared/engine/particles.ts";
-import { buildParticleBatches, msvcRand, ParticleEngine, PARTICLE_VERTEX_STRIDE, WorldParticleObject } from "../../src/shared/engine/particlesim.ts";
+import { buildParticleBatches, meshParticleMatrix, msvcRand, Particle, ParticleEngine, PARTICLE_VERTEX_STRIDE, WorldParticleObject } from "../../src/shared/engine/particlesim.ts";
 import { compileParticleScript, ParticleType, rollRange, TokenType, tokenize } from "../../src/shared/formats/particle.ts";
-import { identity } from "../../src/shared/render/math.ts";
+import { identity, transformPoint } from "../../src/shared/render/math.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 
@@ -151,6 +151,49 @@ describe("particle simulation", () => {
   test("subsetParticleSystems follows FINAL lists", () => {
     const sub = subsetParticleSystems(systems, [{ system: "gameMajor", sequence: "Burst" }]);
     expect(Object.keys(sub.gameMajor!).sort()).toEqual(["Burst", "Spark"]);
+  });
+});
+
+describe("mesh particles", () => {
+  const MESH = `particlesystem "M" 1.00 {
+  eventsequence "Ring" { particleType = PT_MESH mesh = "Ring_Plane.y" BillboardType = BT_NONE numparticles = 1 emitrate = 100 lifetime = 1
+    emitradius = XYZ(0,0,0) initial size = XYZ(2,3,4) initial rotate = XYZ(0,90,0) }
+  eventsequence "Skin" { particleType = PT_SKINMESH mesh = "x.X" numparticles = 1 emitrate = 100 lifetime = 1
+    emitradius = XYZ(0,0,0) initial size = XYZ(2,2,2) }
+}`;
+  const systems = particleSystemsFromSubset({ gameMajor: Object.fromEntries(compileParticleScript(enc(MESH)).sequences) });
+
+  test("OnFrameRenderMesh_Draw matrix: Scale(size) * RotateDegree * Move(pos + crash), crash consumed", () => {
+    const eng = new ParticleEngine(systems, msvcRand(1));
+    const s = eng.create("gameMajor", "Ring", [10, 20, 30])!;
+    eng.step(0.05);
+    const p = s.particles[0]!;
+    p.crash = [1, 0, 0];
+    const M = meshParticleMatrix(s, p, identity(new Float32Array(16)));
+    expect(p.crash).toEqual([0, 0, 0]);
+    // local +X scaled by 2, yawed 90 degrees (D3D LH yaw: +X -> -Z), then moved
+    const q = transformPoint(M, 1, 0, 0);
+    expect(q[0]).toBeCloseTo(11, 4);
+    expect(q[1]).toBeCloseTo(20, 4);
+    expect(q[2]).toBeCloseTo(28, 4);
+    const y = transformPoint(M, 0, 1, 0);
+    expect(y[1]).toBeCloseTo(23, 4);
+  });
+
+  test("PT_SKINMESH: the skin anim is posed on the particle's frame move", () => {
+    const eng = new ParticleEngine(systems, msvcRand(1));
+    const s = eng.create("gameMajor", "Skin", [5, 0, 0])!;
+    eng.step(0.05);
+    const p = s.particles[0]!;
+    expect(p.skinMatrix).toBeUndefined(); // created this frame: no pose yet
+    eng.step(0.05);
+    expect(p.skinTime).toBeCloseTo(0.05);
+    expect(p.skinMatrix![0]).toBeCloseTo(2);
+    expect(p.skinMatrix![12]).toBeCloseTo(5);
+  });
+
+  test("a new Particle has no skin pose", () => {
+    expect(new Particle().skinMatrix).toBeUndefined();
   });
 });
 

@@ -12,6 +12,8 @@ import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from 
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
 import { particleSystemsFromSubset } from "../shared/engine/particles.ts";
+import { buildParticlePreview, drawParticlePreview, particleTypeName, previewCamera, type ParticlePreview } from "../shared/render/particleview.ts";
+import type { ParticleSystemId } from "../shared/engine/particles.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
@@ -259,8 +261,9 @@ function frame(now: number) {
     depth?.destroy();
     depth = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
-  if (!world) pose();
+  if (!world && !pview) pose();
   const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
+  if (pview && playing) pview.pv.step(Math.min(dt * speed, 0.1));
   if (world && playing) {
     worldTime += dt * speed;
     // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
@@ -272,7 +275,9 @@ function frame(now: number) {
     depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
   });
   let drawn = 0, particleCount = 0;
-  if (world) {
+  if (pview) {
+    ({ drawn, particles: particleCount } = drawParticlePreview(pass, pview.pv, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
+  } else if (world) {
     world.scene.update(worldTime);
     const wc = orbitWorldCamera(world.scene.world, w / h, cam.center, cam.distance, cam.yaw, cam.pitch);
     ({ drawn, particles: particleCount } = drawWorld(pass, renderer, world.scene, wc));
@@ -282,6 +287,16 @@ function frame(now: number) {
   }
   pass.end();
   device.queue.submit([enc.finish()]);
+  if (pview) {
+    const t = pview.t;
+    tlabel.textContent = `${pview.pv.time.toFixed(2)}s`;
+    hud.textContent = `粒子 ${pview.pv.name} · ${pview.pv.system} · ${particleTypeName(t.particleType)}${t.meshName ? ` ${t.meshName}` : ""}`
+      + `\n序列 ${pview.pv.particles.engine.instances().length} · 粒子 ${particleCount} · 繪製 ${drawn} · 第 ${pview.pv.starts} 次 · ${fps.toFixed(0)} fps`
+      + `\nLAYER ${t.layer} · 混合 ${t.srcBlend}/${t.destBlend} · BILLBOARD ${t.billboardType} · EMIT ${t.emitRate.map((x) => +x.toFixed(2)).join("–")}${pview.emit ? `（預覽用 ${pview.emit[0]}）` : ""} · 上限 ${t.maxParticles}`
+      + (pview.pv.missing.length ? `\n缺少：${pview.pv.missing.join(", ")}` : "");
+    requestAnimationFrame(frame);
+    return;
+  }
   if (world) {
     tlabel.textContent = `${worldTime.toFixed(1)}s`;
     const sk = Object.entries(world.scene.skipped).map(([k, v]) => `${k} ${v}`).join(" · ");
@@ -319,6 +334,8 @@ function resetWorldCamera() {
 function leaveWorld() {
   world?.scene.destroy();
   world = undefined;
+  pview?.pv.destroy();
+  pview = undefined;
 }
 
 /** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
@@ -336,7 +353,12 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
   const scene = await buildWorldScene(renderer, w,
     async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
     (n) => loadTexture(n),
-    { particles: rp.ok ? { systems: particleSystemsFromSubset(await rp.json()), warmup: 2 } : undefined });
+    {
+      particles: rp.ok ? {
+        systems: particleSystemsFromSubset(await rp.json()), warmup: 2,
+        xet: async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+      } : undefined,
+    });
   let missing: string[] = [];
   if (dungeon) {
     missing = await addStageUnits(renderer, scene, dungeon.units,
@@ -354,6 +376,50 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
     : `地圖 · ${w.data.worldName}`;
   saveHash();
   status("");
+}
+
+// ---------------------------------------------------------------------------
+// particle mode (粒子 tab)
+
+let pview: { pv: ParticlePreview; t: import("../shared/formats/particle.ts").ParticleSequence; emit?: [number, number] } | undefined;
+
+/**
+ * One particle templet (GET /api/particle/<system>/<name>, with its TRACE / FINAL sequences) played
+ * at the origin and restarted after it dies. Templets with EMITRATE 0 get their rate from the code
+ * that creates them (CreateSequence arguments); the preview then emits at 30 / s.
+ */
+async function loadParticle(system: ParticleSystemId, name: string) {
+  status(`載入粒子 ${name} …`);
+  const r = await fetch(`/api/particle/${system}/${encodeURIComponent(name)}`);
+  if (!r.ok) return status(`粒子 ${name} 載入失敗 (${r.status})`);
+  const systems = particleSystemsFromSubset(await r.json());
+  const t = systems.systems[system].get(name)!;
+  const emit: [number, number] | undefined = t.emitRate[1] === 0 ? [30, 30] : undefined;
+  const pv = await buildParticlePreview(renderer, {
+    systems, xet: async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+  }, system, name, async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; }, (n) => loadTexture(n), { emit });
+  if (!pv) return status(`粒子 ${name} 不存在`);
+  leaveWorld();
+  pview = { pv, t, emit };
+  Object.assign(cam, { center: [0, 100, 0] as Vec3, distance: 1000, yaw: 0, pitch: 0.17 });
+  $<HTMLSpanElement>("mainName").textContent = `粒子 · ${name}`;
+  saveHash();
+  status("");
+}
+
+async function runParticleSearch() {
+  const r = await fetch(`/api/particles?q=${encodeURIComponent(q.value)}&limit=600`);
+  const list = (await r.json()) as { system: ParticleSystemId; name: string; type: number; mesh: string; emit: number[]; layer: number }[];
+  results.replaceChildren(...list.map((e) => {
+    const li = document.createElement("li");
+    li.title = `${e.system} · ${particleTypeName(e.type)}${e.mesh ? ` · ${e.mesh}` : ""}\nEMITRATE ${e.emit.join("–")} · LAYER ${e.layer}\n點擊：預覽`;
+    if (pview?.pv.name === e.name && pview.pv.system === e.system) li.className = "active";
+    const a = document.createElement("span"); a.className = "n"; a.textContent = e.name;
+    const b = document.createElement("span"); b.className = "s"; b.textContent = `${particleTypeName(e.type)} · ${e.system}`;
+    li.append(a, b);
+    li.onclick = () => void loadParticle(e.system, e.name).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
 }
 
 /** CX2DungeonManager::CreateDungeon(id) on the server; stage `s` drawn as CX2DungeonGame would set it up. */
@@ -514,6 +580,7 @@ async function runSearch() {
   if (kind === "npc") return runNpcSearch();
   if (kind === "world") return runWorldSearch();
   if (kind === "dungeon") return runDungeonSearch();
+  if (kind === "particle") return runParticleSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -604,6 +671,11 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
+  if (pview) {
+    h.set("pt", `${pview.pv.system}:${pview.pv.name}`);
+    history.replaceState(null, "", `#${h.toString()}`);
+    return;
+  }
   if (world?.dungeon) {
     h.set("d", String(world.dungeon.info.id));
     h.set("s", String(world.dungeon.stage));
@@ -641,6 +713,13 @@ if (h.get("d")) {
   await runSearch();
   const ss = h.get("ss") ?? "0";
   await loadDungeon(Number(h.get("d")), Number(h.get("s") ?? 0), ss === "all" ? "all" : Number(ss));
+} else if (h.get("pt")) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "particle");
+  kind = "particle";
+  const [sys, ...rest] = h.get("pt")!.split(":");
+  q.value = rest.join(":");
+  void runSearch();
+  await loadParticle(sys as ParticleSystemId, rest.join(":"));
 } else if (h.get("w")) {
   for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "world");
   kind = "world";

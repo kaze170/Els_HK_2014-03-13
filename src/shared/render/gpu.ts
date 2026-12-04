@@ -83,10 +83,13 @@ export function fogConstants(f: { nearX: number; farX: number; nearY: number; fa
   return { fog: v, eye, color: [f.color[0] ?? 0, f.color[1] ?? 0, f.color[2] ?? 0, f.color[3] ?? 1], density: f.density };
 }
 
-/** D3DBLEND -> WebGPU blend factor. */
+/**
+ * D3DBLEND -> WebGPU blend factor. The client's back buffer is D3DFMT_X8R8G8B8 (DXUT windowed),
+ * which has no alpha channel: D3DBLEND_DESTALPHA reads 1 and D3DBLEND_INVDESTALPHA reads 0.
+ */
 const BLEND: Record<number, GPUBlendFactor> = {
   1: "zero", 2: "one", 3: "src", 4: "one-minus-src", 5: "src-alpha", 6: "one-minus-src-alpha",
-  7: "dst-alpha", 8: "one-minus-dst-alpha", 9: "dst", 10: "one-minus-dst", 11: "src-alpha-saturated",
+  7: "one", 8: "zero", 9: "dst", 10: "one-minus-dst", 11: "src-alpha-saturated",
 };
 
 /** RenderParam::Init(). */

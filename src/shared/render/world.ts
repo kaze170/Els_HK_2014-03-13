@@ -23,10 +23,11 @@ import type { LineMap } from "../engine/linemap.ts";
 import { fogConstants, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource, type XRenderer } from "./gpu.ts";
 import { compose, lookAtLH, mul, perspectiveFovLH, rotationYawPitchRoll, transformPoint, type Mat4, type Vec3 } from "./math.ts";
 import { attachWorld, clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
-import type { ParticleSystems } from "../engine/particles.ts";
+import type { ParticleSystemId, ParticleSystems } from "../engine/particles.ts";
 import { buildParticleBatches, defaultRand, ParticleEngine, WorldParticleObject, type Rand } from "../engine/particlesim.ts";
-import { ParticleType } from "../formats/particle.ts";
-import { ParticleRenderer } from "./particles.ts";
+import { ParticleType, type ParticleSequence } from "../formats/particle.ts";
+import { ParticleMeshDrawer, particleMeshKey, ParticleRenderer, type ParticleMeshAsset } from "./particles.ts";
+import type { XetFile } from "../formats/xet.ts";
 
 export interface WorldCamera { eye: Vec3; lookAt: Vec3; view: Mat4; proj: Mat4; viewProj: Mat4; fovy: number; near: number; far: number }
 
@@ -74,6 +75,9 @@ export interface WorldParticles {
   renderer: ParticleRenderer;
   /** loaded particle textures by upper-case name (undefined = missing) */
   textures: Map<string, GPUTexture | undefined>;
+  /** PT_MESH / PT_SKINMESH resources by particleMeshKey */
+  meshes: ParticleMeshDrawer;
+  meshAssets: Map<string, ParticleMeshAsset | undefined>;
   step(dt: number): void;
 }
 
@@ -82,6 +86,8 @@ export interface WorldParticleOptions {
   rand?: Rand;
   /** seconds simulated at 60 Hz before the first frame (steady state for snapshots) */
   warmup?: number;
+  /** XET loader for mesh particles (CHANGETEXXET / ANIXET); without it they draw untextured-swapped */
+  xet?: (name: string) => Promise<XetFile | undefined>;
 }
 
 export type ModelLoader = (name: string) => Promise<Model | undefined>;
@@ -283,25 +289,15 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
     const objects = world.particles.map((p) => new WorldParticleObject(engine, p.system === "unknown" ? undefined : p.system, p.sequence, p.delay, p.calls));
     for (const o of objects) {
       if (!o.seq) skip("particleMissing");
-      else if (o.seq.particleType !== ParticleType.PT_3D_PLANE) skip(`particle${ParticleType[o.seq.particleType]}`);
+      // a clone keeps the resources of its templet type: SetParticleType afterwards leaves it without
+      // textures (mesh templet -> plane) or without a mesh (plane templet -> mesh), drawing nothing
+      else if (o.seq.particleType !== o.seq.openedAs) skip("particleTypeChanged");
+      else if (o.seq.particleType === ParticleType.PT_2D_PLANE) skip("particlePT_2D_PLANE");
     }
-    // textures of the templets these objects can create (TRACE / FINAL lists included)
-    const names = new Set<string>();
-    const seen = new Set<string>();
-    const visit = (sys: keyof ParticleSystems["systems"], name: string) => {
-      const k = `${sys}:${name}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      const t = opts.particles!.systems.systems[sys].get(name);
-      if (!t) return;
-      for (const e of t.events) if (e.name === "TEXTURE") names.add(e.value as string);
-      for (const n of [...t.traceSeqNames, ...t.finalSeqNames]) visit(sys, n);
-    };
-    for (const o of objects) if (o.system) visit(o.system, o.sequence);
-    const loaded = new Map<string, GPUTexture | undefined>();
-    await Promise.all([...names].map(async (n) => loaded.set(n.toUpperCase(), await tex(n))));
+    const res = await loadParticleResources(r, opts.particles, objects.flatMap((o) => (o.system ? [{ system: o.system, sequence: o.sequence }] : [])), loadModel, textures, tex);
+    for (const m of res.missing) missing.add(m);
     particles = {
-      engine, objects, renderer: new ParticleRenderer(r.device, r.format, r.depthFormat, r.sampleCount), textures: loaded,
+      engine, objects, renderer: new ParticleRenderer(r.device, r.format, r.depthFormat, r.sampleCount), textures: res.textures, meshes: res.meshes, meshAssets: res.meshAssets,
       step(dt) {
         for (const o of objects) o.onFrameMove(dt);
         engine.step(dt);
@@ -315,6 +311,7 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
     update(t) { for (const it of items) it.update(t); },
     destroy() {
       particles?.renderer.destroy();
+      particles?.meshes.destroy();
       for (const it of items) for (const p of it.parts) r.destroy(p.g);
       for (const p of models.values()) void p.then((b) => b && r.destroy(b.g));
       for (const g of owned) g.destroy();
@@ -383,9 +380,99 @@ function skyView(view: Mat4, s: WorldSkyDome): Mat4 {
 }
 
 /** Draw order and per-object constants for a camera; then record the draws. */
+/**
+ * Resources the given templets can open, with their TRACE / FINAL sequences: textures of the
+ * TEXTURE events (OpenTexture) and OpenMesh / OpenSkinMesh models and XETs.
+ */
+export async function loadParticleResources(
+  r: XRenderer, opts: WorldParticleOptions, refs: { system: ParticleSystemId; sequence: string }[],
+  loadModel: ModelLoader, textures: TextureLoader, tex: (name: string) => Promise<GPUTexture | undefined>,
+): Promise<{ textures: Map<string, GPUTexture | undefined>; meshes: ParticleMeshDrawer; meshAssets: Map<string, ParticleMeshAsset | undefined>; missing: string[] }> {
+  const names = new Set<string>();
+  const templets = new Map<string, ParticleSequence>();
+  const visit = (sys: ParticleSystemId, name: string) => {
+    const k = `${sys}:${name}`;
+    if (templets.has(k)) return;
+    const t = opts.systems.systems[sys].get(name);
+    if (!t) return;
+    templets.set(k, t);
+    for (const e of t.events) if (e.name === "TEXTURE") names.add(e.value as string);
+    for (const n of [...t.traceSeqNames, ...t.finalSeqNames]) visit(sys, n);
+  };
+  for (const ref of refs) visit(ref.system, ref.sequence);
+  const loaded = new Map<string, GPUTexture | undefined>();
+  await Promise.all([...names].map(async (n) => loaded.set(n.toUpperCase(), await tex(n))));
+  const meshes = new ParticleMeshDrawer(r);
+  const meshAssets = new Map<string, ParticleMeshAsset | undefined>();
+  const xetLoader = opts.xet ?? (async () => undefined);
+  const meshTemplets = new Map<string, ParticleSequence>();
+  for (const t of templets.values()) {
+    if (t.particleType === ParticleType.PT_MESH || t.particleType === ParticleType.PT_SKINMESH) meshTemplets.set(particleMeshKey(t), t);
+  }
+  await Promise.all([...meshTemplets].map(async ([key, t]) => meshAssets.set(key, await meshes.load(t, loadModel, textures, xetLoader))));
+  return { textures: loaded, meshes, meshAssets, missing: [...meshes.missing] };
+}
+
+/** A draw of the world sort (CKTDGManager): layer, alpha set, RENDER_HINT, distance to the eye. */
+export interface DrawEntry { layer: number; forceLayer: boolean; alpha: boolean; hint: [number, number, number]; dist: number; draw: () => number }
+
+/**
+ * Draw entries of the live particle sequences: PT_MESH / PT_SKINMESH per particle
+ * (RENDER_HINT_XMESH / skin anim hints), PT_3D_PLANE as vertex batches (RENDER_HINT_DEFAULT).
+ * All are alpha objects at the sequence position. `count.particles` accumulates drawn particles.
+ */
+export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticles, cam: WorldCamera, count: { particles: number }): DrawEntry[] {
+  const entries: DrawEntry[] = [];
+  const all = wp.engine.instances();
+  wp.meshes.prune(new Set(all));
+  const seqs = all.filter((s) => s.showObject && !s.deleted && layerGroup(s.layer) >= 0);
+  for (const s of seqs) {
+    if (s.particleType !== s.openedAs || (s.particleType !== ParticleType.PT_MESH && s.particleType !== ParticleType.PT_SKINMESH)) continue;
+    if (s.latency > 0 || !s.particles.length) continue;
+    const asset = wp.meshAssets.get(particleMeshKey(s.templet));
+    if (!asset) continue;
+    const p = s.position;
+    entries.push({
+      layer: s.layer, forceLayer: s.forceLayer, alpha: true, hint: [asset.skinned ? 2 : 1, s.templet.meshRenderType, 0],
+      dist: Math.hypot(p[0] - cam.eye[0], p[1] - cam.eye[1], p[2] - cam.eye[2]),
+      draw: () => {
+        const n = wp.meshes.draw(pass, s, asset, cam);
+        count.particles += n;
+        return n ? 1 : 0;
+      },
+    });
+  }
+  const prepared = wp.renderer.prepare(seqs.map((s) => ({ seq: s, batches: buildParticleBatches(s, cam.view) })), cam.viewProj, (n) => wp.textures.get(n.toUpperCase()));
+  for (const d of prepared) {
+    if (!d.batches.length) continue;
+    count.particles += d.seq.particles.length;
+    const p = d.seq.position;
+    entries.push({
+      layer: d.seq.layer, forceLayer: d.seq.forceLayer, alpha: true, hint: [0, 0, 0],
+      dist: Math.hypot(p[0] - cam.eye[0], p[1] - cam.eye[1], p[2] - cam.eye[2]),
+      draw: () => wp.renderer.draw(pass, d),
+    });
+  }
+  return entries;
+}
+
+/** CKTDGManager::OnFrameRender order: non-alpha (or force-layer) by layer / hint / near→far, then alpha by layer / far→near. */
+export function drawSorted(entries: DrawEntry[]): number {
+  const nonAlpha = entries.filter((e) => !e.alpha || e.forceLayer);
+  const alpha = entries.filter((e) => e.alpha && !e.forceLayer);
+  const hintLess = (a: DrawEntry, b: DrawEntry) => {
+    for (let i = 0; i < 3; i++) if (a.hint[i]! !== b.hint[i]!) return a.hint[i]! - b.hint[i]!;
+    return 0;
+  };
+  nonAlpha.sort((a, b) => a.layer - b.layer || hintLess(a, b) || a.dist - b.dist);
+  alpha.sort((a, b) => a.layer - b.layer || b.dist - a.dist);
+  let drawn = 0;
+  for (const e of [...nonAlpha, ...alpha]) drawn += e.draw();
+  return drawn;
+}
+
 export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: WorldScene, cam: WorldCamera): { drawn: number; particles: number } {
-  interface Entry { layer: number; forceLayer: boolean; alpha: boolean; hint: [number, number, number]; dist: number; draw: () => number }
-  const entries: Entry[] = [];
+  const entries: DrawEntry[] = [];
   for (const it of scene.items) {
     if (layerGroup(it.layer) < 0) continue;
     const c = transformPoint(it.matrix, it.center[0], it.center[1], it.center[2]);
@@ -403,34 +490,10 @@ export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: World
       },
     });
   }
-  let particleCount = 0;
-  const wp = scene.particles;
-  if (wp) {
-    // CParticleEventSequence: an alpha object (SetAlphaObject(true)) at m_Position, RENDER_HINT_DEFAULT
-    const seqs = wp.engine.instances().filter((s) => s.showObject && !s.deleted && layerGroup(s.layer) >= 0);
-    const prepared = wp.renderer.prepare(seqs.map((s) => ({ seq: s, batches: buildParticleBatches(s, cam.view) })), cam.viewProj, (n) => wp.textures.get(n.toUpperCase()));
-    for (const d of prepared) {
-      if (!d.batches.length) continue;
-      particleCount += d.seq.particles.length;
-      const p = d.seq.position;
-      entries.push({
-        layer: d.seq.layer, forceLayer: d.seq.forceLayer, alpha: true, hint: [0, 0, 0],
-        dist: Math.hypot(p[0] - cam.eye[0], p[1] - cam.eye[1], p[2] - cam.eye[2]),
-        draw: () => wp.renderer.draw(pass, d),
-      });
-    }
-  }
-  const nonAlpha = entries.filter((e) => !e.alpha || e.forceLayer);
-  const alpha = entries.filter((e) => e.alpha && !e.forceLayer);
-  const hintLess = (a: Entry, b: Entry) => {
-    for (let i = 0; i < 3; i++) if (a.hint[i]! !== b.hint[i]!) return a.hint[i]! - b.hint[i]!;
-    return 0;
-  };
-  nonAlpha.sort((a, b) => a.layer - b.layer || hintLess(a, b) || a.dist - b.dist);
-  alpha.sort((a, b) => a.layer - b.layer || b.dist - a.dist);
-  let drawn = 0;
-  for (const e of [...nonAlpha, ...alpha]) drawn += e.draw();
-  return { drawn, particles: particleCount };
+  const count = { particles: 0 };
+  if (scene.particles) entries.push(...particleDrawEntries(pass, scene.particles, cam, count));
+  const drawn = drawSorted(entries);
+  return { drawn, particles: count.particles };
 }
 
 /** Free orbit around `center` with the world's projection (viewer): yaw 0 looks toward +Z. */

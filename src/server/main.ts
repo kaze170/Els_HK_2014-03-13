@@ -16,6 +16,8 @@
  *   GET /api/world/<id>        CX2World built by running the world script (objects, sky domes, fog, line map);
  *                              Map values are sent as { "$map": [[k, v], ...] }; ?game=1 runs it as inside a
  *                              game (g_pX2Game: game particle systems, as dungeon stages do)
+ *   GET /api/particles?q=      particle templets of the four systems (name or mesh name)
+ *   GET /api/particle/<system>/<name>   one templet with its TRACE / FINAL sequences (subset JSON)
  *   GET /api/world/<id>/particles?game=1   the particle templets its CX2WorldObjectParticle objects use
  *                              (with TRACE / FINAL sequences), { gameMajor: { name: ParticleSequence }, ... }
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
@@ -145,16 +147,32 @@ function worldJson(id: number, inGame: boolean): string | undefined {
   return s;
 }
 let particleSystems: ParticleSystems | undefined;
-function worldParticlesJson(id: number, inGame: boolean): string | undefined {
-  const w = worldJson(id, inGame);
-  if (!w) return undefined;
+function particles(): ParticleSystems {
   if (!particleSystems) {
     const t = performance.now();
     particleSystems = loadParticleSystems((n) => assets.read(n));
     console.log(`[server] particle systems compiled in ${Math.round(performance.now() - t)} ms${particleSystems.errors.length ? `, errors: ${JSON.stringify(particleSystems.errors)}` : ""}`);
   }
+  return particleSystems;
+}
+function searchParticles(q: string, limit: number) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const [system, m] of Object.entries(particles().systems)) {
+    for (const [name, t] of m) {
+      if (out.length >= limit) return out;
+      if (terms.every((x) => `${name} ${t.meshName} ${system}`.toLowerCase().includes(x))) {
+        out.push({ system, name, type: t.particleType, mesh: t.meshName, emit: t.emitRate, layer: t.layer });
+      }
+    }
+  }
+  return out;
+}
+function worldParticlesJson(id: number, inGame: boolean): string | undefined {
+  const w = worldJson(id, inGame);
+  if (!w) return undefined;
   const world = JSON.parse(w) as { particles: { system: string; sequence: string }[] };
-  return JSON.stringify(subsetParticleSystems(particleSystems, world.particles));
+  return JSON.stringify(subsetParticleSystems(particles(), world.particles));
 }
 
 const UNIT_TYPES = ["NONE", "ELSWORD", "ARME", "LIRE", "RAVEN", "EVE", "CHUNG", "ARA", "ELESIS", "ADD"];
@@ -286,6 +304,15 @@ const server = Bun.serve({
       }
       if (path === "/api/worlds") {
         return Response.json(searchWorlds(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      if (path === "/api/particles") {
+        return Response.json(searchParticles(url.searchParams.get("q") ?? "", Math.min(2000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      const pm = /^\/api\/particle\/(uiMajor|uiMinor|gameMajor|gameMinor)\/(.+)$/.exec(path);
+      if (pm) {
+        const name = decodeURIComponent(pm[2]!);
+        if (!particles().systems[pm[1] as keyof ParticleSystems["systems"]].has(name)) return new Response("not found", { status: 404 });
+        return Response.json(subsetParticleSystems(particles(), [{ system: pm[1]!, sequence: name }]));
       }
       const wp = /^\/api\/world\/(\d+)\/particles$/.exec(path);
       if (wp) {

@@ -205,7 +205,23 @@ column-vector form.
   texture × diffuse. The back buffer is X8R8G8B8, so `DESTALPHA` = 1 and the default
   SRCALPHA / DESTALPHA pair is additive. Sequences join the alpha set of the world sort
   (layer, then far → near by sequence position), `RENDER_HINT_DEFAULT`.
-- Not drawn yet: PT_2D_PLANE, PT_MESH and PT_SKINMESH sequences (counted in `skipped`).
+- **Mesh particles** (`ParticleMeshDrawer`): a clone opens its resources by its templet type
+  (`OpenMesh` / `OpenSkinMesh`: mesh, CHANGETEXXET, MULTITEXXET, ANIXET + ANINAME), so a later
+  `SetParticleType` leaves it without textures or mesh and it draws nothing. PT_MESH:
+  `OnFrameRenderMesh_Draw`, per particle `Scale(size · scaleFactor · scaleByUnit) · RotateDegree(rotate +
+  rotateLocal) · billboard · Move(pos + crash)`. PT_SKINMESH (`SKINMESH_PARTICLE_TEST`): each particle
+  has its own skin anim, posed in `CParticle::OnFrameMove` (S · R · T, no billboard) and looping
+  animation 0, so a particle created this frame has no pose yet. Per particle RenderParam: render type
+  = MESHRENDERTYPE, light = LIGHTPOS roll, colour = particle colour, cartoon edge width =
+  distance / 700 (≤ 700) or / 1000, alpha blend with the sequence blend modes, z / z-write / cull /
+  alpha test from the templet, stage-0 UV offset = TEX0UV, stage-0 texture via `_SetNowTexture`
+  (ANIXET at the event timer, CHANGETEXXET); drawn DRAWCOUNT times.
+- **Back buffer:** `XRenderer` maps D3DBLEND_DESTALPHA → one and INVDESTALPHA → zero for every
+  mesh too (X8R8G8B8 has no alpha).
+- **Preview** (`render/particleview.ts`, 粒子 tab, `gpusnap --particle`): one templet at the origin,
+  restarted 0.5 s after everything it spawned is gone; templets with EMITRATE 0 (rate given by the
+  creating code) emit at 30 / s in the viewer or `--emit` in gpusnap.
+- Not drawn yet: PT_2D_PLANE (screen-space; no world particle uses it); MULTITEXXET stages 1 / 2.
 
 ## Verification
 
@@ -222,7 +238,7 @@ column-vector form.
 | Unit / NPC scripts | `CX2UnitManager` source | 55 unit templets, 1,847 NPCs (3 duplicate IDs rejected), 1,743 stats, 8 extra abilities, no script errors. 1,751 NPC scripts give an `INIT_MOTION`; 20 scripts are not shipped and 6 PvP bots have none. |
 | World scripts | `CX2World` / `CKTDGLineMap` source | 539 / 550 WorldData entries open (11 scripts not shipped); 17,507 objects, 18,457 lines, no unbound engine calls; tool `LINE_NUM` = line index on every map (`test/engine/world.test.ts`) |
 | Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
-| Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists (`test/formats/particle.test.ts`) |
+| Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists. All 10,387 templets simulate 1 s with no exception and finite vertices / matrices (9,573 draw something); 20 meshes, 90 textures and 115 XETs they name are not in the shipped data (`test/formats/particle.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):

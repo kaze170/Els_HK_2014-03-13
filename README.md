@@ -20,6 +20,7 @@ bun src/tools/gpusnap.ts --world 258 --out ruben.png                # a whole wo
 bun src/tools/gpusnap.ts --dungeon 30000 --stage 0 --sub 0 --out eltree.png   # a dungeon stage with its NPCs placed
 bun src/tools/gpusnap.ts --world 294 --seed 1 --warmup 3 --out chapel.png      # world particles: CRT rand() seed, seconds simulated
                                                  # (--no-particles turns them off)
+bun src/tools/gpusnap.ts --particle RWT_GIGA_PROMINENCE_Flame_01 --t 0.5 --distance 1500   # one particle templet
 bun src/tools/imagesweep.ts                      # decode every texture straight from the archives
 bun src/tools/extract.ts --ext lua,tet,xet --out assets/raw
 bun src/tools/runscripts.ts                      # run every client script on the Lua VM
@@ -28,4 +29,5 @@ bun test/kac/compare.ts                          # _OptimizeKeys vs x2.exe (need
 
 Viewer URLs keep their state in the hash: `#m=<main model>&p=<part>,…&i=<item id>,…&c=<clip>`,
 `#n=<npc id>`, `#w=<world id>` (地圖 tab: drag to orbit, right-drag or Shift-drag to pan, wheel to zoom), or
-`#d=<dungeon id>&s=<stage>&ss=<sub-stage|all>` (副本 tab: the loaded dungeon expands into its stages and sub-stages).
+`#d=<dungeon id>&s=<stage>&ss=<sub-stage|all>` (副本 tab: the loaded dungeon expands into its stages and sub-stages), or
+`#pt=<system>:<templet>` (粒子 tab: one particle templet looping at the origin).

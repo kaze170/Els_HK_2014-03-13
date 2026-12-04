@@ -7,6 +7,9 @@
  *                                                  a world (CX2WorldManager::CreateWorld) from a field camera on start position N
  *   bun src/tools/gpusnap.ts --dungeon ID [--stage S] [--sub N|all] [--t s] [--size WxH]
  *                                                  a dungeon stage (CX2Dungeon) with its sub-stage NPCs placed on the line map
+ *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
+ *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
+ *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -23,6 +26,10 @@ const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i +
 let assets = new KomAssets();
 if (opt("--world") || opt("--dungeon")) {
   await snapWorld(opt("--world") ?? "");
+  process.exit(0);
+}
+if (opt("--particle")) {
+  await snapParticle(opt("--particle")!);
   process.exit(0);
 }
 let mainXet: { aniXet?: string; texChange?: string } = {};
@@ -165,7 +172,11 @@ async function snapWorld(which: string): Promise<void> {
     const systems = loadParticleSystems((n) => assets.read(n));
     for (const e of systems.errors) console.log(`  particle script ${e.file}: ${e.error}`);
     // deterministic: CRT rand() seeded with --seed, --warmup seconds simulated at 60 Hz
-    particles = { systems, rand: msvcRand(Number(opt("--seed") ?? 1)), warmup: Number(opt("--warmup") ?? 3) };
+    const { XetFile: Xet } = await import("../shared/formats/xet.ts");
+    particles = {
+      systems, rand: msvcRand(Number(opt("--seed") ?? 1)), warmup: Number(opt("--warmup") ?? 3),
+      xet: async (n) => { const b = assets.read(n); try { return b ? new Xet(b) : undefined; } catch { return undefined; } },
+    };
   }
   const scene = await buildWorldScene(r, world, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
     (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, { time: t, particles });
@@ -196,5 +207,44 @@ async function snapWorld(which: string): Promise<void> {
   if (scene.missing.length) console.log(`  missing meshes: ${scene.missing.join(", ")}`);
   if (Object.keys(scene.skipped).length) console.log(`  not drawn: ${JSON.stringify(scene.skipped)}`);
   scene.destroy();
+  device.destroy();
+}
+
+async function snapParticle(seqName: string): Promise<void> {
+  const { loadParticleSystems } = await import("../shared/engine/particles.ts");
+  const { msvcRand } = await import("../shared/engine/particlesim.ts");
+  const { buildParticlePreview, drawParticlePreview, previewCamera, particleTypeName } = await import("../shared/render/particleview.ts");
+  const systems = loadParticleSystems((n) => assets.read(n));
+  const order = ["gameMajor", "gameMinor", "uiMajor", "uiMinor"] as const;
+  const sys = (opt("--system") as (typeof order)[number] | undefined) ?? order.find((k) => systems.systems[k].has(seqName));
+  const t = sys ? systems.systems[sys].get(seqName) : undefined;
+  if (!sys || !t) { console.error(`no particle templet ${seqName}`); process.exit(1); }
+  const device = await headlessDevice();
+  if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
+  device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
+  const [w, h] = (opt("--size") ?? "640x480").split("x").map(Number) as [number, number];
+  const r = new XRenderer(device, "rgba8unorm");
+  r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+  const pv = await buildParticlePreview(r, {
+    systems, rand: msvcRand(Number(opt("--seed") ?? 1)),
+    xet: async (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+  }, sys, seqName, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+  (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } },
+  { emit: opt("--emit") ? (opt("--emit")!.split(",").map(Number).concat([NaN]).slice(0, 2).map((v, i, a) => (Number.isNaN(v) ? a[0]! : v)) as [number, number]) : undefined });
+  const secs = Number(opt("--t") ?? 0.5);
+  for (let i = 0; i < Math.round(secs * 60); i++) pv!.step(1 / 60);
+  const at = (opt("--at") ?? "0,100,0").split(",").map(Number) as [number, number, number];
+  const D = Math.PI / 180;
+  const cam = previewCamera(w / h, at, Number(opt("--distance") ?? 1000), Number(opt("--yaw") ?? 0) * D, Number(opt("--pitch") ?? 10) * D);
+  let res = { drawn: 0, particles: 0 };
+  // a neutral grey: additive effects stay visible
+  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { res = drawParticlePreview(pass, pv!, cam); }, [0.16, 0.17, 0.2, 1]);
+  const out = opt("--out") ?? `${seqName}.particle.png`;
+  writeFileSync(out, encodePng(w, h, px));
+  const seqs = pv!.particles.engine.instances();
+  console.log(`${out}: ${sys} "${seqName}" ${particleTypeName(t.particleType)}${t.meshName ? ` ${t.meshName}` : ""} at ${secs}s: ${seqs.length} sequences, ${res.particles} particles, ${res.drawn} draws`);
+  console.log(`  layer ${t.layer} blend ${t.srcBlend}/${t.destBlend} billboard ${t.billboardType} emit ${t.emitRate.join("-")} max ${t.maxParticles} lifetime ${t.lifetime.join("-")}`);
+  if (pv!.missing.length) console.log(`  missing: ${pv!.missing.join(", ")}`);
+  pv!.destroy();
   device.destroy();
 }

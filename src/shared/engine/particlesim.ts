@@ -133,6 +133,9 @@ export class Particle {
   screwValue = -1;
   screwRotateSpeed = 10;
   traceSeqs: SequenceInstance[] = [];
+  /** PT_SKINMESH: m_pXSkinAnim's matrix (set on each OnFrameMove; undefined before the first) and play time */
+  skinMatrix?: Mat4;
+  skinTime = 0;
 
   /** SetVelocity(v, bInvalidateAccumPos) */
   setVelocity(v: Vec3, invalidate = true): void {
@@ -180,9 +183,16 @@ export class Particle {
       this.pos = add(this.pos, scale(dir, this.dirSpeed * dt));
     }
     this.pos = add(this.pos, scale(this.blackHoleSpeed, dt));
-    // PT_SKINMESH: the particle's skin animation follows pos + crash (not drawn by this port)
+    // PT_SKINMESH (SKINMESH_PARTICLE_TEST, GIANT_UNIT_GIANT_EFFECT_TEST): the particle's CKTDGXSkinAnim
+    // gets Rotate(rotate + rotateLocal) / Move(pos + crash) / Scale(size * scaleFactor * scaleByUnit),
+    // then OnFrameMove (XAP_LOOP of animation 0)
     if (master.particleType === ParticleType.PT_SKINMESH) {
+      const posCrash = add(this.pos, this.crash);
       this.crash = [0, 0, 0];
+      const rot = add(this.rotate, this.rotateLocal);
+      const S: Vec3 = [0, 1, 2].map((k) => this.size[k]! * master.scaleFactor[k]! * master.scaleByUnit[k]!) as Vec3;
+      this.skinMatrix = srtMatrix(S, rotationYawPitchRoll(new Float32Array(16), rot[1] * DEG, rot[0] * DEG, rot[2] * DEG), posCrash);
+      this.skinTime += dt;
     }
     this.traceSeqs = this.traceSeqs.filter((s) => !s.deleted);
     for (const s of this.traceSeqs) s.setPosition(this.pos);
@@ -570,6 +580,32 @@ export const PARTICLE_VERTEX_STRIDE = 24;
 /** (DWORD)D3DXCOLOR: each channel clamped to [0, 1], * 255 + 0.5. */
 function colorByte(v: number): number {
   return v >= 1 ? 255 : v <= 0 ? 0 : Math.trunc(v * 255 + 0.5);
+}
+
+/** CKTDGMatrix::GetMatrix(BT_NONE): S * R * T. */
+export function srtMatrix(scaleV: Vec3, R: Mat4, pos: Vec3): Mat4 {
+  const S = identity(new Float32Array(16));
+  S[0] = scaleV[0]; S[5] = scaleV[1]; S[10] = scaleV[2];
+  const M = mul(new Float32Array(16), S, R);
+  M[12] += pos[0]; M[13] += pos[1]; M[14] += pos[2];
+  return M;
+}
+
+/**
+ * OnFrameRenderMesh_Draw: the world matrix of a PT_MESH particle, Move(pos + crash) /
+ * RotateDegree(rotate + rotateLocal) / Scale(size * scaleFactor * scaleByUnit) /
+ * GetMatrix(billboardType). Consumes the CRASH offset like the C++ (SetCrash(0)).
+ */
+export function meshParticleMatrix(s: SequenceInstance, p: Particle, view: Mat4): Mat4 {
+  const posCrash = add(p.pos, p.crash);
+  p.crash = [0, 0, 0];
+  const rot = add(p.rotate, p.rotateLocal);
+  const R = rotationYawPitchRoll(new Float32Array(16), rot[1] * DEG, rot[0] * DEG, rot[2] * DEG);
+  const S = identity(new Float32Array(16));
+  S[0] = p.size[0] * s.scaleFactor[0] * s.scaleByUnit[0];
+  S[5] = p.size[1] * s.scaleFactor[1] * s.scaleByUnit[1];
+  S[10] = p.size[2] * s.scaleFactor[2] * s.scaleByUnit[2];
+  return billboardMatrix(s.billboardType, mul(new Float32Array(16), S, R), posCrash, view);
 }
 
 /** CKTDGMatrix::GetMatrix(billboardType, pRotationMatrix): S(1) * R * bill * T. */
