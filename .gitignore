@@ -3,3 +3,4 @@ node_modules/
 assets/
 *.log
 .DS_Store
+__pycache__/

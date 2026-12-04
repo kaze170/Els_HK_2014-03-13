@@ -11,6 +11,8 @@
     "assets:inventory": "bun run src/tools/inventory.ts",
     "assets:extract": "bun run src/tools/extract.ts",
     "test": "bun test",
+    "lua:run": "bun src/tools/runscripts.ts",
+    "lua:scan": "bun src/tools/luascan.ts",
     "dev": "bun run src/server/main.ts"
   },
   "devDependencies": {
