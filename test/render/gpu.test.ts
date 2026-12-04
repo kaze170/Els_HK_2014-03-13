@@ -47,6 +47,24 @@ describe.skipIf(!device)("XRenderer (WebGPU)", () => {
     expect(await center(tri([0, 2, 1], [0, 0, -1]), { ...p, cullMode: "none" })).toEqual([255, 255, 255]);
   });
 
+  test("stage-0 override (XET) swaps the bound texture per draw; unloaded names fall back to white", async () => {
+    const r = R();
+    const m = tri([0, 1, 2], [0, 0, -1]);
+    m.meshes[0]!.materials = [{ texture: "A.TGA" } as never];
+    const solid = (c: number[]) => ({ width: 1, height: 1, data: new Uint8Array([...c, 255]) });
+    const srcs: Record<string, ReturnType<typeof solid>> = { "A.TGA": solid([255, 0, 0]), "B.TGA": solid([0, 255, 0]) };
+    const g = r.upload(m, (n) => srcs[n.toUpperCase()], defaultRenderParam());
+    r.pose(g, identity());
+    const px = async () => [...(await renderOffscreen(d, 32, 32, "rgba8unorm", (pass) => r.draw(pass, g, identity()))).subarray((16 * 32 + 16) * 4, (16 * 32 + 16) * 4 + 3)];
+    expect(await px()).toEqual([255, 0, 0]);
+    g.stage0 = (org) => (org === "A.TGA" ? "B.TGA" : org);
+    expect(await px()).toEqual([0, 255, 0]);
+    expect(g.textureFor("C.TGA")).toBeUndefined();
+    g.stage0 = () => "C.TGA";
+    expect(await px()).toEqual([255, 255, 255]);
+    r.destroy(g);
+  });
+
   test.skipIf(!existsSync("data"))("cartoon ramp: u = dot(N, normalize(L, 1)), U clamped, point sampled", async () => {
     const r = R();
     r.setCartoonTexture(decodeImage(new KomAssets().read("CartoonNormal.bmp")!));

@@ -181,7 +181,8 @@ interface GpuMesh {
   index: GPUBuffer;
   palette: GPUBuffer;
   paletteGroup: GPUBindGroup;
-  groups: { bind: GPUBindGroup; start: number; count: number }[];
+  /** One per material group; `binds` caches a bind group per resolved stage-0 texture name. */
+  groups: { org: string | undefined; binds: Map<string, GPUBindGroup>; start: number; count: number }[];
   bones: number;
 }
 
@@ -193,6 +194,13 @@ export interface GpuModel {
   drawGroups: GPUBindGroup[];
   param: RenderParam;
   textures: GPUTexture[];
+  /**
+   * Per-draw stage-0 texture override (XET texture change / animated textures, see
+   * formats/xet.ts resolveStage0Texture). Called with the material's original texture name.
+   */
+  stage0?: (org: string) => string;
+  /** Texture for a name, via the upload-time resolver (undefined when it does not load). */
+  textureFor(name: string): GPUTexture | undefined;
 }
 
 export type TextureSource = DecodedImage | { width: number; height: number; data: Uint8Array } | GPUTexture;
@@ -286,17 +294,16 @@ export class XRenderer {
   upload(model: Model, textures: (name: string) => TextureSource | undefined, param: RenderParam = unitViewerRenderParam()): GpuModel {
     const d = this.device;
     const owned: GPUTexture[] = [];
-    const cache = new Map<string, GPUTexture>();
-    const tex = (name?: string) => {
-      if (!name) return this.white;
+    const cache = new Map<string, GPUTexture | undefined>();
+    const textureFor = (name: string) => {
       const k = name.toUpperCase();
       if (!cache.has(k)) {
         const src = textures(name);
-        let t = this.white;
+        let t: GPUTexture | undefined;
         if (src) { t = this.texture(src); if (t !== src) owned.push(t); }
         cache.set(k, t);
       }
-      return cache.get(k)!;
+      return cache.get(k);
     };
     const buf = (data: ArrayBufferView, usage: number) => {
       const size = Math.max(4, (data.byteLength + 3) & ~3);
@@ -316,19 +323,7 @@ export class XRenderer {
       const V = GPUBufferUsage.VERTEX;
       const bones = mesh.skin ? mesh.skin.bones.length : 1;
       const palette = d.createBuffer({ size: Math.max(1, bones) * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const groups = mesh.groups.map((g) => ({
-        start: g.start,
-        count: g.count,
-        bind: d.createBindGroup({
-          layout: this.layouts[2]!,
-          entries: [
-            { binding: 0, resource: tex(mesh.materials[g.material]?.texture).createView() },
-            { binding: 1, resource: this.sampler0 },
-            { binding: 2, resource: this.cartoon.createView() },
-            { binding: 3, resource: this.sampler1 },
-          ],
-        }),
-      }));
+      const groups = mesh.groups.map((g) => ({ start: g.start, count: g.count, org: mesh.materials[g.material]?.texture, binds: new Map<string, GPUBindGroup>() }));
       return {
         mesh,
         buffers: [buf(mesh.positions, V), buf(mesh.normals, V), buf(mesh.uvs, V), buf(joints, V), buf(weights, V)],
@@ -341,7 +336,8 @@ export class XRenderer {
     });
     const draws = [0, 1].map(() => d.createBuffer({ size: DRAW_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
     const drawGroups = draws.map((b) => d.createBindGroup({ layout: this.layouts[0]!, entries: [{ binding: 0, resource: { buffer: b } }] }));
-    const g: GpuModel = { model, meshes, draws, drawGroups, param, textures: owned };
+    const g: GpuModel = { model, meshes, draws, drawGroups, param, textures: owned, textureFor };
+    for (const m of meshes) for (const grp of m.groups) this.groupBind(g, grp); // build the default binds up front
     this.prepare(g);
     return g;
   }
@@ -366,6 +362,26 @@ export class XRenderer {
   }
 
   /** Record one model (see drawScene). */
+  /** Bind group for a material group with its stage-0 texture resolved for this draw (NULL → white). */
+  private groupBind(g: GpuModel, grp: GpuMesh["groups"][number]): GPUBindGroup {
+    const name = grp.org ? (g.stage0 ? g.stage0(grp.org) : grp.org) : "";
+    let b = grp.binds.get(name);
+    if (!b) {
+      const t = (name && g.textureFor(name)) || this.white;
+      b = this.device.createBindGroup({
+        layout: this.layouts[2]!,
+        entries: [
+          { binding: 0, resource: t.createView() },
+          { binding: 1, resource: this.sampler0 },
+          { binding: 2, resource: this.cartoon.createView() },
+          { binding: 3, resource: this.sampler1 },
+        ],
+      });
+      grp.binds.set(name, b);
+    }
+    return b;
+  }
+
   draw(pass: GPURenderPassEncoder, g: GpuModel, viewProj: Mat4, order?: number[]): void {
     this.drawScene(pass, [{ model: g, order }], viewProj);
   }
@@ -405,7 +421,7 @@ export class XRenderer {
           m.buffers.forEach((b, i) => pass.setVertexBuffer(i, b));
           pass.setIndexBuffer(m.index, "uint32");
           for (const grp of m.groups) {
-            pass.setBindGroup(2, grp.bind);
+            pass.setBindGroup(2, this.groupBind(g, grp));
             pass.drawIndexed(grp.count, 1, grp.start);
           }
         }

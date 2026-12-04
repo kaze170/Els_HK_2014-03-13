@@ -10,6 +10,7 @@ import { encodePng } from "../node/png.ts";
 import { decodeImage } from "../shared/formats/image.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type RenderType } from "../shared/render/gpu.ts";
 import { KimFile, UseType } from "../shared/formats/kim.ts";
+import { resolveStage0Texture, XetFile, type XetBinding } from "../shared/formats/xet.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const args = process.argv.slice(2);
@@ -29,7 +30,19 @@ const r = new XRenderer(device, "rgba8unorm");
 r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
 const param = { ...unitViewerRenderParam(), renderType: (opt("--type") ?? "CARTOON_BLACK_EDGE") as RenderType };
 const g = r.upload(model, (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, param);
-const world = combine(model, sampleLocal(model, clip, clip ? clipTicks(clip, Number(opt("--t") ?? 0)) : 0));
+const ticks = clip ? clipTicks(clip, Number(opt("--t") ?? 0)) : 0;
+const world = combine(model, sampleLocal(model, clip, ticks));
+const xetOf = (n: string) => { if (!n) return undefined; const bb = assets.read(n); try { return bb ? new XetFile(bb) : undefined; } catch { return undefined; } };
+/** CKTDGXRenderer::_SetNowTexture for a part (see formats/xet.ts). */
+const bindXet = (pg: { stage0?: (o: string) => string; textureFor(n: string): unknown }, xet: XetBinding, animName: string, time: number) => {
+  if (!xet.aniXet && !xet.texChange && !xet.animAniXet) return;
+  pg.stage0 = (org) => {
+    const r = resolveStage0Texture(org, xet, animName, time, (n) => pg.textureFor(n) !== undefined);
+    if (r !== org) swaps.add(`${org} -> ${r}`);
+    return r;
+  };
+};
+const swaps = new Set<string>();
 const order = skinMeshDrawOrder(model);
 r.pose(g, world);
 const b = poseBounds(model, world, deform, order);
@@ -47,11 +60,16 @@ if (opt("--items")) {
       const frame = t.attachFrameName(i) || t.attachFrameName(0);
       const root = (t.useType === UseType.ATTACH_ANIM || t.useType === UseType.ATTACH_NORMAL) && frame
         ? attachRoot(model, world, frame, t.renderScale(t.unitType), t.renderRotate(t.unitType), t.frameOffset(t.unitType)) : undefined;
+      const aniXet = xetOf(t.aniXETName), texChange = xetOf(t.textureChangeXETName);
+      const pg = r.upload(part, tex, param);
       if (root) {
         const c = t.aniName ? part.clips.find((cc) => cc.name === t.aniName) : undefined;
         pw = combine(part, sampleLocal(part, c, 0), root);
-      } else pw = attachWorld(part, model, world);
-      const pg = r.upload(part, tex, param);
+        bindXet(pg, { aniXet, texChange, animAniXet: aniXet }, c?.name ?? "", 0);
+      } else {
+        pw = attachWorld(part, model, world);
+        bindXet(pg, { aniXet, texChange }, clip?.name ?? "", clip ? ticks / clip.ticksPerSecond : 0);
+      }
       r.pose(pg, pw);
       extra.push({ g: pg, order: skinMeshDrawOrder(part) });
       console.log(`item ${id} ${t.name}: ${m} ${root ? `on ${frame}` : "by frame index"}`);
@@ -64,5 +82,6 @@ const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { r.draw(
 const out = opt("--out") ?? `${name.replace(/\.[^.]+$/, "")}.gpu.png`;
 writeFileSync(out, encodePng(w, h, px));
 console.log(`${out}: ${param.renderType}, meshes ${order.length}/${model.meshes.length}`);
+for (const sw of swaps) console.log(`  XET ${sw}`);
 device.destroy();
 process.exit(0);

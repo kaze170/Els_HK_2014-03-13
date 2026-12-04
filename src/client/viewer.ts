@@ -5,6 +5,7 @@
  * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>.
  */
 import { decodeImage } from "../shared/formats/image.ts";
+import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from "../shared/formats/xet.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
@@ -74,8 +75,14 @@ function loadTexture(name: string): Promise<GPUTexture | undefined> {
 // scene
 
 /** UT_ATTACH_ANIM / UT_ATTACH_NORMAL items hang off a named owner frame instead of copying frames by index. */
-interface Attach { item: number; frame: string; scale: number[]; rotate: number[]; offset: number[]; clip: number }
-interface Loaded { name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array; attach?: Attach }
+interface Attach { frame: string; scale: number[]; rotate: number[]; offset: number[]; clip: number }
+/** XET file names bound to a part (CKTDGXSkinAnim::AddModelXSkinMesh / SetAnimXSkinMesh). */
+interface XetNames { aniXet?: string; texChange?: string; animAniXet?: string }
+interface Loaded {
+  name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array;
+  /** Item.kim id this part came from (persisted as #i=). */
+  item?: number; attach?: Attach; xetNames?: XetNames; xet?: XetBinding;
+}
 let main: Loaded | undefined;
 let parts: Loaded[] = [];
 let clipIndex = 0;
@@ -85,15 +92,24 @@ let seconds = 0;
 const param: RenderParam = unitViewerRenderParam();
 let cartoonName = "CartoonNormal.bmp";
 
-async function build(name: string): Promise<Loaded> {
+async function loadXet(name?: string): Promise<XetFile | undefined> {
+  if (!name) return undefined;
+  const b = await fetchAsset(name);
+  try { return b ? new XetFile(b) : undefined; } catch (e) { console.warn("xet", name, e); return undefined; }
+}
+
+async function build(name: string, xetNames?: XetNames): Promise<Loaded> {
   const bytes = (await fetchAsset(name)) ?? fail(`找不到 ${name}`);
   const model = await loadModel(bytes);
   const names = new Set<string>();
   for (const m of model.meshes) for (const mat of m.materials) if (mat.texture) names.add(mat.texture);
+  const [aniXet, texChange, animAniXet] = await Promise.all([loadXet(xetNames?.aniXet), loadXet(xetNames?.texChange), loadXet(xetNames?.animAniXet)]);
+  const xet: XetBinding | undefined = aniXet || texChange || animAniXet ? { aniXet, texChange, animAniXet } : undefined;
+  if (xet) for (const n of xetTextureNames(xet)) names.add(n);
   const tex = new Map<string, GPUTexture | undefined>();
   await Promise.all([...names].map(async (n) => tex.set(n.toUpperCase(), await loadTexture(n))));
   const gpu = renderer.upload(model, (n) => tex.get(n.toUpperCase()), param);
-  return { name, model, gpu, order: skinMeshDrawOrder(model), world: new Float32Array(model.frames.length * 16) };
+  return { name, model, gpu, order: skinMeshDrawOrder(model), world: new Float32Array(model.frames.length * 16), xetNames, xet };
 }
 
 async function setCartoon(name: string) {
@@ -106,8 +122,9 @@ async function rebuildAll() {
   const names = [main?.name, ...parts.map((p) => p.name)];
   if (main) renderer.destroy(main.gpu);
   parts.forEach((p) => renderer.destroy(p.gpu));
+  const old = parts;
   main = names[0] ? await build(names[0]) : undefined;
-  parts = await Promise.all(names.slice(1).map((n) => build(n!)));
+  parts = await Promise.all(old.map(async (p) => ({ ...(await build(p.name, p.xetNames)), item: p.item, attach: p.attach })));
 }
 
 async function setMain(name: string) {
@@ -126,13 +143,15 @@ async function setMain(name: string) {
   status("");
 }
 
-async function addPart(name: string, attach?: Omit<Attach, "clip"> & { aniName?: string }) {
+async function addPart(name: string, opts: { item?: number; xet?: XetNames; attach?: Omit<Attach, "clip"> & { aniName?: string } } = {}) {
   if (!main) return setMain(name);
   status(`載入部件 ${name} …`);
-  const l = await build(name);
+  const l = await build(name, opts.xet);
+  l.item = opts.item;
+  const attach = opts.attach;
   if (attach) {
     const clip = attach.aniName ? l.model.clips.findIndex((c) => c.name === attach.aniName) : -1;
-    l.attach = { item: attach.item, frame: attach.frame, scale: attach.scale, rotate: attach.rotate, offset: attach.offset, clip };
+    l.attach = { frame: attach.frame, scale: attach.scale, rotate: attach.rotate, offset: attach.offset, clip };
   }
   parts.push(l);
   refreshScene();
@@ -150,15 +169,27 @@ function currentClip() { return main?.model.clips[clipIndex]; }
 function pose() {
   if (!main) return;
   const clip = currentClip();
-  const local = sampleLocal(main.model, clip, clip ? clipTicks(clip, seconds) : 0);
+  const ticks = clip ? clipTicks(clip, seconds) : 0;
+  const local = sampleLocal(main.model, clip, ticks);
+  // XET texture changes: SKIN parts follow the unit's animation name / GetNowAnimationTime()
+  const bindXet = (l: Loaded, animName: string, time: number) => {
+    const xet = l.xet;
+    l.gpu.stage0 = xet ? (org) => resolveStage0Texture(org, xet, animName, time, (n) => l.gpu.textureFor(n) !== undefined) : undefined;
+  };
+  bindXet(main, clip?.name ?? "", clip ? ticks / clip.ticksPerSecond : 0);
   combine(main.model, local, undefined, main.world);
   renderer.pose(main.gpu, main.world);
   for (const p of parts) {
     const root = p.attach && attachRoot(main.model, main.world, p.attach.frame, p.attach.scale, p.attach.rotate, p.attach.offset);
     if (p.attach && root) {
       const c = p.model.clips[p.attach.clip];
-      combine(p.model, sampleLocal(p.model, c, c ? clipTicks({ ...c, playback: 0 }, seconds) : 0), root, p.world); // XAP_LOOP
-    } else attachWorld(p.model, main.model, main.world, p.world);
+      const t = c ? clipTicks({ ...c, playback: 0 }, seconds) : 0; // XAP_LOOP
+      combine(p.model, sampleLocal(p.model, c, t), root, p.world);
+      bindXet(p, c?.name ?? "", c ? t / c.ticksPerSecond : 0);
+    } else {
+      attachWorld(p.model, main.model, main.world, p.world);
+      bindXet(p, clip?.name ?? "", clip ? ticks / clip.ticksPerSecond : 0);
+    }
     renderer.pose(p.gpu, p.world);
   }
 }
@@ -242,7 +273,7 @@ const results = $<HTMLUListElement>("results");
 let kind = "all";
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
-interface ItemHit { id: number; name: string; type: string; grade: string; use: string; unit: string; models: string[]; xet: string; level: number }
+interface ItemHit { id: number; name: string; type: string; grade: string; use: string; unit: string; models: string[]; xet: string; aniXet: string; level: number }
 const gradeColor: Record<string, string> = { UNIQUE: "#ffcc99", ELITE: "#ff66ff", RARE: "#ffff66", LOW: "#888888" };
 
 interface ItemDetail extends ItemHit {
@@ -255,18 +286,22 @@ async function equipItem(id: number) {
   const it = (await r.json()) as ItemDetail;
   const attached = it.use === "ATTACH_ANIM" || it.use === "ATTACH_NORMAL";
   for (const [i, m] of it.models.entries()) {
-    if (main && (main.name === m || parts.some((p) => p.name === m && p.attach?.item === (attached ? id : undefined)))) continue;
+    if (main && (main.name === m || parts.some((p) => p.name === m && p.item === id))) continue;
     // per-UNIT_TYPE values; the item's own unit type is the owner it was made for
     const frame = it.attachFrames[i] ?? it.attachFrames[0];
-    await addPart(m, attached && frame ? {
-      item: id, frame, aniName: it.ani,
-      scale: it.renderScale[it.unit] ?? [1, 1, 1], rotate: it.renderRotate[it.unit] ?? [0, 0, 0], offset: it.frameOffset[it.unit] ?? [0, 0, 0],
-    } : undefined);
+    const att = attached && frame;
+    await addPart(m, {
+      item: id,
+      // CX2Eqip: AddModelXSkinMesh(model, AniXET, MultiTexXET, TexChangeXET); attached items also SetAnimXSkinMesh(model, AniXET)
+      xet: { aniXet: it.aniXet || undefined, texChange: it.xet || undefined, animAniXet: att ? it.aniXet || undefined : undefined },
+      attach: att ? {
+        frame, aniName: it.ani,
+        scale: it.renderScale[it.unit] ?? [1, 1, 1], rotate: it.renderRotate[it.unit] ?? [0, 0, 0], offset: it.frameOffset[it.unit] ?? [0, 0, 0],
+      } : undefined,
+    });
   }
-  equipped.add(id);
   saveHash();
 }
-const equipped = new Set<number>();
 
 async function runItemSearch() {
   const r = await fetch(`/api/items?q=${encodeURIComponent(q.value)}&limit=400`);
@@ -376,10 +411,9 @@ function status(t: string) {
 function saveHash() {
   const h = new URLSearchParams();
   if (main) h.set("m", main.name);
-  const fromItems = parts.filter((p) => p.attach);
-  const plain = parts.filter((p) => !p.attach);
+  const plain = parts.filter((p) => p.item === undefined);
   if (plain.length) h.set("p", plain.map((p) => p.name).join(","));
-  const ids = [...new Set(fromItems.map((p) => p.attach!.item))];
+  const ids = [...new Set(parts.flatMap((p) => (p.item === undefined ? [] : [p.item])))];
   if (ids.length) h.set("i", ids.join(","));
   const c = currentClip();
   if (c) h.set("c", c.name);

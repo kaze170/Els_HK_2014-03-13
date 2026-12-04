@@ -147,3 +147,49 @@ export class XetFile {
     };
   }
 }
+
+/**
+ * The XETs bound to one model of a CKTDGXSkinAnim (AddModelXSkinMesh / SetAnimXSkinMesh):
+ *   aniXet     per-model AniXET → m_pModelAniDataList[i] = aniXet.GetAniData(nowAnimName)
+ *   texChange  per-model TexChange XET
+ *   animAniXet the skin anim's own AniXET (m_pAnimAniXET), consulted only when neither of the above
+ */
+export interface XetBinding { aniXet?: XetFile; texChange?: XetFile; animAniXet?: XetFile }
+
+/**
+ * CKTDGXRenderer::_SetNowTexture, stage 0: the texture actually drawn for material texture `org`.
+ * `loaded(name)` says whether OpenTexture(name) succeeded; a change texture that failed to load
+ * is NULL in the client's m_vecTexture and falls back exactly like a missing entry.
+ * `time` is GetNowAnimationTime(): seconds into the current animation (restarts on loop).
+ */
+export function resolveStage0Texture(org: string, b: XetBinding, animName: string, time: number, loaded: (name: string) => boolean): string {
+  if (!org) return org;
+  const tex = (name: string | undefined) => (name && loaded(name) ? name : undefined);
+  const aniTexture = (xet: XetFile, ani: XetAniData) => {
+    const e = xet.findAniTexChangeEvent(ani, time, org);
+    return e < 0 ? undefined : tex(xet.aniEventAt(e).changeTex);
+  };
+  const aniIdx = b.aniXet ? b.aniXet.findAniData(animName) : -1;
+  let result: string | undefined;
+  if (aniIdx >= 0) result = aniTexture(b.aniXet!, b.aniXet!.aniDataAt(aniIdx)) ?? org;
+  if (b.texChange) {
+    if (result !== undefined) result = tex(b.texChange.changeTexture(result)) ?? result;
+    else result = tex(b.texChange.changeTexture(org)) ?? org;
+  }
+  if (aniIdx < 0 && !b.texChange) {
+    const a = b.animAniXet ? b.animAniXet.findAniData(animName) : -1;
+    result = a >= 0 ? aniTexture(b.animAniXet!, b.animAniXet!.aniDataAt(a)) ?? org : org;
+  }
+  return result ?? org;
+}
+
+/** Every texture a binding can switch to (to preload before drawing). */
+export function xetTextureNames(b: XetBinding): string[] {
+  const out = new Set<string>();
+  for (const x of [b.aniXet, b.texChange, b.animAniXet]) {
+    if (!x) continue;
+    for (let i = 0; i < x.numChangeTexture; i++) { const t = x.changeTextureAt(i).changeTex; if (t) out.add(t); }
+    for (let i = 0; i < x.numAniEvent; i++) { const t = x.aniEventAt(i).changeTex; if (t) out.add(t); }
+  }
+  return [...out];
+}
