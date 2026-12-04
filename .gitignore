@@ -1,0 +1,5 @@
+node_modules/
+# Converted / extracted assets are generated from data/*.kom by `bun run assets:*`
+assets/
+*.log
+.DS_Store

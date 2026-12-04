@@ -1,0 +1,103 @@
+false	errors.lua:9: attempt to index global 'undefined_global' (a nil value)
+false	errors.lua:10: attempt to index field 'missing' (a nil value)
+false	errors.lua:11: attempt to index field 'missing' (a nil value)
+false	errors.lua:12: attempt to call method 'nomethod' (a nil value)
+false	errors.lua:13: attempt to index upvalue 'up' (a nil value)
+false	errors.lua:14: attempt to index local 'l' (a nil value)
+false	errors.lua:15: attempt to perform arithmetic on global 'undefined_global' (a nil value)
+false	errors.lua:16: attempt to perform arithmetic on global 'undefined_global' (a nil value)
+false	errors.lua:17: attempt to perform arithmetic on field 'missing' (a nil value)
+false	errors.lua:18: attempt to perform arithmetic on field 'missing' (a nil value)
+false	errors.lua:19: attempt to perform arithmetic on field 'missing' (a nil value)
+false	errors.lua:20: attempt to perform arithmetic on field 'missing' (a nil value)
+false	errors.lua:21: attempt to perform arithmetic on field 'missing' (a nil value)
+false	errors.lua:22: attempt to get length of global 'undefined_global' (a nil value)
+false	errors.lua:23: attempt to get length of field 'n' (a number value)
+false	errors.lua:24: attempt to concatenate field 'missing' (a nil value)
+false	errors.lua:25: attempt to concatenate field 'missing' (a nil value)
+false	errors.lua:26: attempt to concatenate field 'sub' (a table value)
+false	errors.lua:27: attempt to concatenate a table value
+false	errors.lua:28: attempt to call global 'undefined_fn' (a nil value)
+false	errors.lua:29: attempt to call field 'missing' (a nil value)
+false	errors.lua:30: attempt to call method 'm' (a nil value)
+false	errors.lua:31: attempt to call global 'undefined_fn' (a nil value)
+false	errors.lua:32: attempt to call local 'f' (a number value)
+false	errors.lua:33: attempt to call upvalue 'up' (a nil value)
+false	errors.lua:34: attempt to call a nil value
+false	errors.lua:35: attempt to index field 'x' (a nil value)
+false	errors.lua:36: attempt to index field 'a' (a nil value)
+false	errors.lua:37: attempt to compare table with number
+false	errors.lua:38: attempt to compare two table values
+false	errors.lua:39: attempt to concatenate a nil value
+false	errors.lua:40: attempt to index a number value
+false	bad argument #1 to '?' (number expected, got nil)
+true	false
+false	errors.lua:43: attempt to index local 'a' (a number value)
+false	errors.lua:44: bad argument #1 to 'rep' (string expected, got no value)
+false	errors.lua:45: plain
+false	lvl2
+false	<table>
+false	errors.lua:48: table index is nil
+false	errors.lua:49: table index is NaN
+false	errors.lua:50: 'for' limit must be a number
+false	errors.lua:51: attempt to call method 'bad' (a nil value)
+true	nil
+false	errors.lua:53: attempt to perform arithmetic on local 'b' (a nil value)
+false	errors.lua:54: attempt to index field 'z' (a nil value)
+false	errors.lua:57: bad argument #1 to 'tailfloor' (number expected, got nil)
+false	errors.lua:58: bad argument #1 to 'tailfloor' (number expected, got nil)
+false	errors.lua:60: bad argument #1 to 'gtail' (string expected, got no value)
+false	bad argument #2 to '?' (number expected, got table)
+false	errors.lua:62: bad argument #2 to 'rep' (number expected, got table)
+false	errors.lua:63: bad argument #1 to 'rep' (string expected, got nil)
+false	errors.lua:64: calling 'm' on bad self (string expected, got nil)
+false	errors.lua:65: bad argument #1 to 'f' (string expected, got table)
+false	bad argument #1 to '?' (index out of range)
+false	invalid value (table) at index 2 in table for 'concat'
+false	wrong number of arguments to 'insert'
+false	errors.lua:69: deep
+false	errors.lua:70: tail
+false	tailed
+false	errors.lua:72: 42
+false	42
+false	nil
+false	direct
+false	errors.lua:3: direct2
+false	assertion failed!
+false	custom
+false	bad argument #2 to '?' (string expected, got table)
+false	12
+false	bad argument #1 to '?' (value expected)
+3
+true	true	true	true
+false	bad argument #1 to '?' (invalid level)
+false	bad argument #1 to '?' (number expected, got table)
+false	errors.lua:87: 'setfenv' cannot change environment of given object
+false	errors.lua:88: bad argument #1 to 'setfenv' (invalid level)
+envval
+envval
+12	34
+2
+[12]
+[true]
+function: builtin#30	function: builtin#2	function: builtin#92	function: builtin#129	function: builtin#77
+function: builtin#100	function: builtin#39	function: builtin#6	function: builtin#89	function: builtin#4
+function: builtin#23	function: builtin#24	function: builtin#56	function: builtin#4
+1	nil	true	1.5	s
+<1>	<a>	<nil>
+7
+false	'tostring' must return a string to 'print'
+nil	attempt to load chunk with wrong mode
+false	bad argument #1 to '?' (function expected, got table)
+nil	attempt to load chunk with wrong mode
+true	nil	reader function must return a string
+false	errors.lua:125: bad argument #1 to '__index' (string expected, got table)
+false	errors.lua:126: bad argument #1 to '__add' (string expected, got table)
+false	errors.lua:127: bad argument #1 to '__concat' (number expected, got table)
+false	bad argument #1 to '?' (string expected, got table)
+false	errors.lua:129: bad argument #2 to '(for generator)' (string expected, got nil)
+false	errors.lua:130: bad argument #1 to '__newindex' (string expected, got table)
+false	errors.lua:131: bad argument #1 to '__eq' (string expected, got table)
+false	errors.lua:132: bad argument #1 to '__lt' (string expected, got table)
+true	0
+false	errors.lua:134: bad argument #1 to '__unm' (string expected, got table)

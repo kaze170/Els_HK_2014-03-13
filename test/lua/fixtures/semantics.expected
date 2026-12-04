@@ -1,0 +1,55 @@
+0.33333333333333 | 5 | 1e+15 | 1e+100 | -0 | 9.007199254741e+15 | 1.2345678901234e+14 | 0.3 | 1e-05 | 100 | 2 | -2 | 1.5
+inf | -inf
+ 3.14|ab      |00042|ff|FF|10|1.234568e+04|0.0001|1e+20|1.23457e+08|A|"a\
+b\"c\0d"
++5 +0.667  7 0xff 010 2 3.       abcd|
+nil true true
+31 | 12.5 | 1000 | nil | 2 | 255 | nil | nil | 0.5 | 5 | inf | true
+15 | 12 | 1020 | 16 | -2
+-4 | -3 | 7 | 1 | 4 | 1 | -1
+3 | -3 | 0.5 | 8 | 4 | 3.1415926535898
+3 | 3 | 1 | 1.4142135623731 | nan
+21 | HELLO, WORLD! 123 ABC | hello, world! 123 abc | ello | abc | Hello, World! 123 abc |  | 72 | Hello, World! 123 abc-Hello, World! 123 abc | cba 321 !dlroW ,olleH
+8 | 9 | 15 | 1 | nil | nil
+123 | Hello | 3 | abc
+Hell0, W0rld! 123 abc | HELLO, WORLD! 123 ABC | <Hello>, <World>! 123 abc | -a-b-c- | 4
+world hello lua from | Bob is 42 | 2
+one,two,three
+a | 1
+b | 2
+c | 3
+5 | [a] | THE | trim
+Hi | 42 | 3 |  | 99
+5 | 3 | 2 | 3
+0 4 9 16 25 36 49 64 81 100 99 | 11 | 99 | 10
+0,1,2,3,3,4,5,5,5,7,8,9
+9,8,7,5,5,5,4,3,3,2,1,0
+20,12,16,4,8,9,17,13,1,5,14,2,10,18,6,3,15,11,7,19
+1
+2
+5
+5050 | nil
+3 | 1
+1 | 2 | 3
+3 | 1 | nil | 1 | nil | 3
+50005000
+1 | 1 | 3 | 4
+2
+V(3) | true | true | true | true | V(1)&V(2) | 10 | V(-1) | 1
+10 | zzz! | nil
+1 | 2 | nil
+false | boom
+true
+true
+true | 1 | 2 | 3
+false | handled:fixtures/semantics.luac:0: bad
+function | nil | table | string | number | boolean
+true | false | true | true
+1 1.25 1.5 1.75 2
+10 7 4 1
+1 2 3
+0.35797374661876 | 21 | 9 | 417680
+55451435
+15 | 7 | 6 | -2147483648 | 15 | -16 | 000000ff | FFFF | -1 | 2 | 2018915346
+true | true | true | true | true | true | true | false
+  7|7  | | x | nil | inf

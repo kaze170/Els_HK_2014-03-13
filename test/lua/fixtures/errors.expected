@@ -1,0 +1,103 @@
+false	fixtures/errors.luac:0: attempt to index global 'undefined_global' (a nil value)
+false	fixtures/errors.luac:0: attempt to index field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to index field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to call method 'nomethod' (a nil value)
+false	fixtures/errors.luac:0: attempt to index upvalue '' (a nil value)
+false	fixtures/errors.luac:0: attempt to index a nil value
+false	fixtures/errors.luac:0: attempt to perform arithmetic on global 'undefined_global' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on global 'undefined_global' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to perform arithmetic on field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to get length of global 'undefined_global' (a nil value)
+false	fixtures/errors.luac:0: attempt to get length of field 'n' (a number value)
+false	fixtures/errors.luac:0: attempt to concatenate field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to concatenate field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to concatenate field 'sub' (a table value)
+false	fixtures/errors.luac:0: attempt to concatenate a table value
+false	fixtures/errors.luac:0: attempt to call global 'undefined_fn' (a nil value)
+false	fixtures/errors.luac:0: attempt to call field 'missing' (a nil value)
+false	fixtures/errors.luac:0: attempt to call method 'm' (a nil value)
+false	fixtures/errors.luac:0: attempt to call global 'undefined_fn' (a nil value)
+false	fixtures/errors.luac:0: attempt to call a number value
+false	fixtures/errors.luac:0: attempt to call upvalue '' (a nil value)
+false	fixtures/errors.luac:0: attempt to call a nil value
+false	fixtures/errors.luac:0: attempt to index field 'x' (a nil value)
+false	fixtures/errors.luac:0: attempt to index field 'a' (a nil value)
+false	fixtures/errors.luac:0: attempt to compare table with number
+false	fixtures/errors.luac:0: attempt to compare two table values
+false	fixtures/errors.luac:0: attempt to concatenate a nil value
+false	fixtures/errors.luac:0: attempt to index a number value
+false	bad argument #1 to '?' (number expected, got nil)
+true	false
+false	fixtures/errors.luac:0: attempt to index a number value
+false	fixtures/errors.luac:0: bad argument #1 to 'rep' (string expected, got no value)
+false	fixtures/errors.luac:0: plain
+false	lvl2
+false	<table>
+false	fixtures/errors.luac:0: table index is nil
+false	fixtures/errors.luac:0: table index is NaN
+false	fixtures/errors.luac:0: 'for' limit must be a number
+false	fixtures/errors.luac:0: attempt to call method 'bad' (a nil value)
+true	nil
+false	fixtures/errors.luac:0: attempt to perform arithmetic on a nil value
+false	fixtures/errors.luac:0: attempt to index field 'z' (a nil value)
+false	fixtures/errors.luac:0: bad argument #1 to '' (number expected, got nil)
+false	fixtures/errors.luac:0: bad argument #1 to '' (number expected, got nil)
+false	fixtures/errors.luac:0: bad argument #1 to 'gtail' (string expected, got no value)
+false	bad argument #2 to '?' (number expected, got table)
+false	fixtures/errors.luac:0: bad argument #2 to 'rep' (number expected, got table)
+false	fixtures/errors.luac:0: bad argument #1 to 'rep' (string expected, got nil)
+false	fixtures/errors.luac:0: calling 'm' on bad self (string expected, got nil)
+false	fixtures/errors.luac:0: bad argument #1 to 'byte' (string expected, got table)
+false	bad argument #1 to '?' (index out of range)
+false	invalid value (table) at index 2 in table for 'concat'
+false	wrong number of arguments to 'insert'
+false	fixtures/errors.luac:0: deep
+false	fixtures/errors.luac:0: tail
+false	tailed
+false	fixtures/errors.luac:0: 42
+false	42
+false	nil
+false	direct
+false	fixtures/errors.luac:0: direct2
+false	assertion failed!
+false	custom
+false	bad argument #2 to '?' (string expected, got table)
+false	12
+false	bad argument #1 to '?' (value expected)
+3
+true	true	true	true
+false	bad argument #1 to '?' (invalid level)
+false	bad argument #1 to '?' (number expected, got table)
+false	fixtures/errors.luac:0: 'setfenv' cannot change environment of given object
+false	fixtures/errors.luac:0: bad argument #1 to 'setfenv' (invalid level)
+envval
+envval
+12	34
+2
+[12]
+[true]
+function: builtin#30	function: builtin#2	function: builtin#92	function: builtin#129	function: builtin#77
+function: builtin#100	function: builtin#39	function: builtin#6	function: builtin#89	function: builtin#4
+function: builtin#23	function: builtin#24	function: builtin#56	function: builtin#4
+1	nil	true	1.5	s
+<1>	<a>	<nil>
+7
+false	'tostring' must return a string to 'print'
+nil	attempt to load chunk with wrong mode
+false	bad argument #1 to '?' (function expected, got table)
+nil	attempt to load chunk with wrong mode
+true	nil	reader function must return a string
+false	fixtures/errors.luac:0: bad argument #1 to '__index' (string expected, got table)
+false	fixtures/errors.luac:0: bad argument #1 to '__add' (string expected, got table)
+false	fixtures/errors.luac:0: bad argument #1 to '__concat' (number expected, got table)
+false	bad argument #1 to '?' (string expected, got table)
+false	fixtures/errors.luac:0: bad argument #2 to 'gmatch' (string expected, got nil)
+false	fixtures/errors.luac:0: bad argument #1 to '__newindex' (string expected, got table)
+false	fixtures/errors.luac:0: bad argument #1 to '__eq' (string expected, got table)
+false	fixtures/errors.luac:0: bad argument #1 to '__lt' (string expected, got table)
+true	0
+false	fixtures/errors.luac:0: bad argument #1 to '__unm' (string expected, got table)
