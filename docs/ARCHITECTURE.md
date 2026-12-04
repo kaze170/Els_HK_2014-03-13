@@ -31,11 +31,11 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap) and `massfile` (KGCMassFileManager name mapping). |
-| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras), and `raster` (CPU reference rasterizer). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
-| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, and `/api/world/<id>`. |
-| `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, and whole worlds. State lives in the URL hash. |
+| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>` and `/api/dungeon/<id>/stage/<s>?sub=`. |
+| `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, whole worlds, and dungeon stages. State lives in the URL hash. |
 | `src/tools/` | CLIs: `extract`, `inventory`, `imagesweep`, `gpusnap`, `snapshot`, `runscripts`, `luascan`, and `bindings`. |
 | `tools/` | Python oracles that run the original DLLs and `x2.exe` code under Unicorn (see *Verification*). |
 | `test/` | `bun test` suites (no network or oracles needed), plus `test/x` and `test/kac` differential drivers that do need the oracles. |
@@ -82,6 +82,24 @@ the stack is the last argument; numeric strings count as numbers, `true` is not 
   rejected. Walls take a line index (`FIX_LINE_TYPE_WALL`): the tool-written `LINE_NUM` equals
   the index on every shipped map. `drawState()` folds world colour, fog, and UV scroll into the
   per-object draw constants.
+- **Dungeons (`dungeon.ts`).** `DungeonManager.load()` runs `DungeonData.lua` with
+  `g_pDungeonManager` bound: `AddDefaultRoomTitle_LUA` and `AddDungeonData` (the
+  `AddDungeonData_LUA` keys and defaults of the HK build, `BOSS_DROP_ITEM` / `ENDING_SPEECH<n>` per
+  unit type, a duplicate ID keeps the first entry). `openDungeon()` follows
+  `CX2Dungeon::OpenScriptFile`: `LoadLuaTinker(file)` on the shared state (trigger functions),
+  then the file in a new environment, reading `STAGE_LIST.STAGE<i>` (`StageData::LoadData`),
+  `SUB_STAGE<j>` (line sets, `CLEAR_COND<k>` with `NEXT_STAGE<n>` and the condition's list,
+  curtains, triggers, secret-stage speech), `DUNGEON_MAP` (x − 40) and the dungeon colours.
+  - `NPC_GROUP` is read with `FetchNPCData`'s keys and defaults. The real client gets the list from
+    the server (one `START_POS` and one `SUB_NPC` rolled per group); here every alternative is
+    kept, and `LEVEL` ≤ 0 becomes `m_MinLevel`.
+  - `placeNPC()` reproduces `CX2GUNPC::InitPosition` + `SetIsRightNow`
+    (`X2OPTIMIZE_ROBUST_NPC_ROTATION`): start position + `ADD_POS`, rotation = the start line's
+    `dirDegree` (`CKTDGLineMap::MakeLine`: y = atan2(−dir.z, dir.x), z = asin(dir.y)), flipped
+    by 180° when facing left. `stageUnits()` takes each group's first alternative at its first
+    start position, adds `ADD_ROTATE_*`, and the scale `UNIT_SCALE` (−1 → the NPC script's
+    `INIT_SYSTEM.UNIT_SCALE`). `applyStageColors()` is `CX2DungeonGame`'s
+    `SetOriginColor_LUA` / `SetLightColor_LUA` choice (dungeon colour, else the stage's).
 - **Mass-file mapping (`massfile.ts`).** `MassFileMappingList_HK.lua` registers time-windowed
   renames (`KGCMassFileManager`), mostly HK advert boards. `resolve()` applies the windows active
   at the build date (2014-03-13). A later index wins, and targets must exist. `mappedAssets()`
@@ -155,6 +173,13 @@ column-vector form.
   start line's absolute line-map camera, or `NomalTrackingCamera` at zoom 0 (distance 1200,
   height 200) on the line closest to the map centre.
 
+- Units (`addSceneUnit`, `render/dungeon.ts`): layer `XL_UNIT_0` (11), matrix
+  `Scale(UNIT_SCALE) · RotateDegree(dirDegree + ADD_ROTATE) · Move(pos)`, render type from
+  `INIT_SYSTEM.RENDER_PARAM` (default `RT_CARTOON_BLACK_EDGE`), outline 1.2
+  (`UNIT_SCALE_COMBINE_ONE`), the world's light position and light colour (`ApplyWorldLightColor`),
+  no fog. The NPC plays its wait clip; the state machine (`START_STATE`) is not run.
+  The stage camera looks across the median line direction at the units' bounding box.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -169,6 +194,7 @@ column-vector form.
 | Item.kim | Struct layout from `X2Item_Preprocessing.inl` | 57,106 items consistent: sorted IDs, in-range offsets, and set → item references |
 | Unit / NPC scripts | `CX2UnitManager` source | 55 unit templets, 1,847 NPCs (3 duplicate IDs rejected), 1,743 stats, 8 extra abilities, no script errors. 1,751 NPC scripts give an `INIT_MOTION`; 20 scripts are not shipped and 6 PvP bots have none. |
 | World scripts | `CX2World` / `CKTDGLineMap` source | 539 / 550 WorldData entries open (11 scripts not shipped); 17,507 objects, 18,457 lines, no unbound engine calls; tool `LINE_NUM` = line index on every map (`test/engine/world.test.ts`) |
+| Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -193,9 +219,9 @@ Oracle notes (Unicorn, 32-bit):
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
 - **Render:** The particle and effect systems (TET is parsed, not played), XET multi-texture
-  stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`), and NPC scale / `ADD_ROTATE_*` are
-  not done. Worlds lack world layers (2D overlays), billboards, particles, light flows, and lens
+  stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
+  their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, particles, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
-- **Data managers:** Items, units, NPCs and worlds are done. Skill, dungeon and quest templets still load
+- **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load
   only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`
   are not implemented.

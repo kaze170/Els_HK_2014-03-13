@@ -2,8 +2,10 @@
  * Browser model viewer: KSM / KME / .x meshes from data/*.kom, rendered with the XRenderer port.
  * A "main" model supplies the skeleton + animation sets (usually Motion_*.x); "parts" are equipment
  * meshes bound to that skeleton by client frame index (CKTDGXSkinAnim::CopyModelFrameStructure).
- * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>, #n=<npc id>, or #w=<world id>.
- * World mode (地圖 tab) draws a CX2World from /api/world/<id> with render/world.ts.
+ * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>, #n=<npc id>, #w=<world id>, or
+ * #d=<dungeon id>&s=<stage>&ss=<sub-stage|all>.
+ * World mode (地圖 tab) draws a CX2World from /api/world/<id> with render/world.ts; the 副本 tab draws
+ * a dungeon stage's world with its sub-stage NPCs (/api/dungeon/<id>/stage/<s>, render/dungeon.ts).
  */
 import { decodeImage } from "../shared/formats/image.ts";
 import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from "../shared/formats/xet.ts";
@@ -11,6 +13,8 @@ import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullM
 import type { Vec3 } from "../shared/render/math.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
+import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
+import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -292,11 +296,16 @@ function frame(now: number) {
 // ---------------------------------------------------------------------------
 // world mode
 
-let world: { data: WorldData; scene: WorldScene } | undefined;
+let world: { data: WorldData; scene: WorldScene; dungeon?: { info: DungeonInfo; stage: number; sub: number | "all"; units: StageUnit[] } } | undefined;
+interface DungeonInfo { id: number; d: Dungeon & { worldNames: Record<string, string | null> } }
+let dungeonInfo: DungeonInfo | undefined;
 let worldTime = 0;
 
 function resetWorldCamera() {
   if (!world) return;
+  const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+  const o = world.dungeon ? stageCameraOrbit(world.dungeon.units, aspect) : undefined;
+  if (o) { Object.assign(cam, o); return; }
   const c = worldCamera(world.scene.world, canvas.clientWidth / Math.max(1, canvas.clientHeight));
   Object.assign(cam, orbitFromEye(c.eye, c.lookAt));
 }
@@ -307,22 +316,94 @@ function leaveWorld() {
 }
 
 /** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
-async function loadWorld(id: number) {
+async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeon"] & { worldColor: number[] | null; unitColor: number[] | null }) {
   status(`載入地圖 #${id} …`);
   const r = await fetch(`/api/world/${id}`);
   if (!r.ok) return status(`地圖 #${id} 載入失敗 (${r.status})`);
   const w = JSON.parse(await r.text(), (_k, v) => (v && typeof v === "object" && "$map" in v ? new Map(v.$map) : v)) as World;
   if (!w.ok) return status(`地圖腳本 ${w.data.dataFileName} 執行失敗`);
+  // CX2DungeonGame: SetOriginColor_LUA / SetLightColor_LUA from the dungeon or stage colours
+  if (dungeon?.worldColor) for (let i = 0; i < 3; i++) w.originColor[i] = dungeon.worldColor[i]!;
+  if (dungeon?.unitColor) for (let i = 0; i < 3; i++) w.lightColor[i] = dungeon.unitColor[i]!;
   const scene = await buildWorldScene(renderer, w,
     async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
     (n) => loadTexture(n));
+  let missing: string[] = [];
+  if (dungeon) {
+    missing = await addStageUnits(renderer, scene, dungeon.units,
+      async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
+      (n) => loadTexture(n),
+      async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } });
+    scene.missing.push(...missing);
+  }
   leaveWorld();
-  world = { data: w.data, scene };
+  world = { data: w.data, scene, dungeon: dungeon && { info: dungeon.info, stage: dungeon.stage, sub: dungeon.sub, units: dungeon.units } };
   worldTime = 0;
   resetWorldCamera();
-  $<HTMLSpanElement>("mainName").textContent = `地圖 · ${w.data.worldName}`;
+  $<HTMLSpanElement>("mainName").textContent = dungeon
+    ? `副本 · ${dungeon.info.d.data.name.trim()} · 關卡 ${dungeon.stage} · 子關卡 ${dungeon.sub === "all" ? "全部" : dungeon.sub}`
+    : `地圖 · ${w.data.worldName}`;
   saveHash();
   status("");
+}
+
+/** CX2DungeonManager::CreateDungeon(id) on the server; stage `s` drawn as CX2DungeonGame would set it up. */
+async function loadDungeon(id: number, stage = 0, sub: number | "all" = 0) {
+  if (dungeonInfo?.id !== id) {
+    status(`載入副本 #${id} …`);
+    const r = await fetch(`/api/dungeon/${id}`);
+    if (!r.ok) return status(`副本 #${id} 載入失敗 (${r.status})`);
+    dungeonInfo = { id, d: JSON.parse(await r.text(), (_k, v) => (v && typeof v === "object" && "$map" in v ? new Map(v.$map) : v)) };
+  }
+  const info = dungeonInfo!;
+  if (!info.d.ok) return status(`副本腳本 ${info.d.data.dataFileName} 執行失敗`);
+  const r = await fetch(`/api/dungeon/${id}/stage/${stage}?sub=${sub}`);
+  if (!r.ok) return status(`關卡 ${stage} 載入失敗 (${r.status})`);
+  const st = (await r.json()) as { worldID: number; worldColor: number[] | null; unitColor: number[] | null; units: StageUnit[] };
+  await loadWorld(st.worldID, { info, stage, sub, units: st.units, worldColor: st.worldColor, unitColor: st.unitColor });
+  if (kind === "dungeon") renderDungeonResults();
+}
+
+async function runDungeonSearch() {
+  const r = await fetch(`/api/dungeons?q=${encodeURIComponent(q.value)}&limit=600`);
+  dungeonList = (await r.json()) as typeof dungeonList;
+  renderDungeonResults();
+}
+let dungeonList: { dungeonID: number; name: string; dataFileName: string; difficulty: number; minLevel: number; maxLevel: number }[] = [];
+const DIFF = ["普通", "困難", "非常困難"];
+
+/** Dungeon list; the loaded dungeon expands into its stages and sub-stages. */
+function renderDungeonResults() {
+  const cur = world?.dungeon;
+  const items: HTMLLIElement[] = [];
+  for (const d of dungeonList) {
+    const li = document.createElement("li");
+    li.title = `#${d.dungeonID} ${d.name}\n${d.dataFileName}\nLv ${d.minLevel}–${d.maxLevel} · ${DIFF[d.difficulty] ?? d.difficulty}\n點擊：載入第一關卡`;
+    const a = document.createElement("span"); a.className = "n"; a.textContent = `${d.name || d.dataFileName.replace(/\.lua$/i, "")} ${d.difficulty ? `(${DIFF[d.difficulty]})` : ""}`;
+    const b = document.createElement("span"); b.className = "s"; b.textContent = String(d.dungeonID);
+    li.append(a, b);
+    li.onclick = () => void loadDungeon(d.dungeonID);
+    items.push(li);
+    if (cur && cur.info.id === d.dungeonID) {
+      li.className = "active";
+      cur.info.d.stages.forEach((st, si) => {
+        const subs: (number | "all")[] = st.subStages.length > 1 ? [...st.subStages.keys(), "all"] : [0];
+        for (const ss of subs) {
+          const e = document.createElement("li");
+          const npcs = ss === "all" ? st.subStages.reduce((n, x) => n + x.npcs.length, 0) : st.subStages[ss]!.npcs.length;
+          e.title = `關卡 ${si}${st.secretStage ? "（秘密）" : ""} · 子關卡 ${ss === "all" ? "全部" : ss}\nWORLD_ID ${st.worldID} (${cur.info.d.worldNames[st.worldID] ?? "?"})\nNPC_GROUP ${npcs}`;
+          const x = document.createElement("span"); x.className = "n";
+          x.textContent = `　└ 關卡 ${si}${ss === "all" ? " · 全部" : st.subStages.length > 1 ? `-${ss}` : ""}${st.secretStage ? " 秘密" : ""}`;
+          const y = document.createElement("span"); y.className = "s"; y.textContent = `${npcs} NPC`;
+          e.append(x, y);
+          if (cur.stage === si && cur.sub === ss) e.className = "active";
+          e.onclick = () => void loadDungeon(d.dungeonID, si, ss);
+          items.push(e);
+        }
+      });
+    }
+  }
+  results.replaceChildren(...items);
 }
 
 async function runWorldSearch() {
@@ -423,6 +504,7 @@ async function runSearch() {
   if (kind === "item") return runItemSearch();
   if (kind === "npc") return runNpcSearch();
   if (kind === "world") return runWorldSearch();
+  if (kind === "dungeon") return runDungeonSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -513,6 +595,13 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
+  if (world?.dungeon) {
+    h.set("d", String(world.dungeon.info.id));
+    h.set("s", String(world.dungeon.stage));
+    h.set("ss", String(world.dungeon.sub));
+    history.replaceState(null, "", `#${h.toString()}`);
+    return;
+  }
   if (world) {
     h.set("w", String(world.data.worldID));
     history.replaceState(null, "", `#${h.toString()}`);
@@ -536,7 +625,14 @@ await setCartoon(cartoonName);
 const h = new URLSearchParams(location.hash.slice(1));
 q.value = h.get("m") || h.get("n") ? "" : "motion elsword";
 void runSearch();
-if (h.get("w")) {
+if (h.get("d")) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "dungeon");
+  kind = "dungeon";
+  q.value = "";
+  await runSearch();
+  const ss = h.get("ss") ?? "0";
+  await loadDungeon(Number(h.get("d")), Number(h.get("s") ?? 0), ss === "all" ? "all" : Number(ss));
+} else if (h.get("w")) {
   for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "world");
   kind = "world";
   void runSearch();

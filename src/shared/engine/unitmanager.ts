@@ -101,6 +101,10 @@ export interface NPCUnitInfo { templet: NPCUnitTemplet; stat?: NPCUnitStat }
 export interface NPCMotion {
   motionFileName: string;
   changeTexXET: string;
+  /** INIT_SYSTEM.UNIT_SCALE (default 1) */
+  unitScale: number;
+  /** INIT_SYSTEM.RENDER_PARAM (CKTDGXRenderer::RENDER_TYPE, default 1 = RT_CARTOON_BLACK_EDGE) */
+  renderType: number;
   aniTexXET: string;
   multiTexXET: string;
   addRotateDegree: [number, number, number];
@@ -281,8 +285,18 @@ export class UnitManager {
       aniTexXET: s("MOTION_ANI_TEX_XET"),
       multiTexXET: s("MOTION_MULTI_TEX_XET"),
       addRotateDegree: [L.float("ADD_ROTATE_X") ?? 0, L.float("ADD_ROTATE_Y") ?? 0, L.float("ADD_ROTATE_Z") ?? 0],
+      unitScale: 1,
+      renderType: 1,
     };
     L.endTable();
+    // CX2GUNPC::InitSystem: LUA_GET_VALUE( "UNIT_SCALE", m_fScale, 1.f ) (used when the dungeon
+    // NPC data's UNIT_SCALE is -1)
+    if (L.beginTable("INIT_SYSTEM")) {
+      m.unitScale = L.float("UNIT_SCALE") ?? 1;
+      // CX2GameUnit::InitSystem: RENDER_PARAM (enum, default RT_CARTOON_BLACK_EDGE)
+      m.renderType = L.int("RENDER_PARAM") ?? 1;
+      L.endTable();
+    }
     return m;
   }
 }

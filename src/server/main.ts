@@ -10,6 +10,9 @@
  *   GET /api/npcs?q=           NPC search over NPCTemplet.lua (name, NUI_ enum, model or ID)
  *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
+ *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
+ *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
+ *   GET /api/dungeon/<id>/stage/<s>?sub=N|all   the stage's NPCs placed on its world's line map (stageUnits)
  *   GET /api/world/<id>        CX2World built by running the world script (objects, sky domes, fog, line map);
  *                              Map values are sent as { "$map": [[k, v], ...] }
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
@@ -22,7 +25,8 @@ import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shar
 import { StringTable } from "../shared/formats/ess.ts";
 import { createClientLua } from "../shared/engine/startup.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
-import { WorldManager } from "../shared/engine/world.ts";
+import { WorldManager, type World } from "../shared/engine/world.ts";
+import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
 import { mappedAssets } from "../shared/engine/massfile.ts";
 
 const ROOT = join(import.meta.dir, "../..");
@@ -80,8 +84,41 @@ const worlds = (() => {
   const wm = new WorldManager(host);
   wm.load();
   console.log(`[server] worlds: ${wm.worlds.length} WorldData entries`);
-  return { wm, cache: new Map<number, string>() };
+  const dm = new DungeonManager(host, strings);
+  dm.load();
+  console.log(`[server] dungeons: ${dm.dungeons.size} DungeonData entries`);
+  return { wm, dm, cache: new Map<number, string>(), opened: new Map<number, World | null>(), dungeons: new Map<number, Dungeon | null>() };
 })();
+function openWorld(id: number): World | undefined {
+  let w = worlds.opened.get(id);
+  if (w === undefined) {
+    const data = worlds.wm.worldData(id);
+    w = data ? worlds.wm.openWorld(data) : null;
+    worlds.opened.set(id, w);
+  }
+  return w ?? undefined;
+}
+function openDungeon(id: number): Dungeon | undefined {
+  let d = worlds.dungeons.get(id);
+  if (d === undefined) {
+    d = worlds.dm.createDungeon(id) ?? null;
+    worlds.dungeons.set(id, d);
+  }
+  return d ?? undefined;
+}
+function searchDungeons(q: string, limit: number) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const d of worlds.dm.dungeons.values()) {
+    const name = d.name.trim();
+    if (terms.every((t) => `${d.dungeonID} ${name} ${d.dataFileName}`.toLowerCase().includes(t))) {
+      out.push({ dungeonID: d.dungeonID, name, dataFileName: d.dataFileName, difficulty: d.difficulty, dungeonType: d.dungeonType, minLevel: d.minLevel, maxLevel: d.maxLevel });
+    }
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+const mapJson = (_k: string, v: unknown) => (v instanceof Map ? { $map: [...v] } : v);
 function searchWorlds(q: string, limit: number) {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   const out = [];
@@ -97,7 +134,7 @@ function worldJson(id: number): string | undefined {
     const data = worlds.wm.worldData(id); // first entry with the id wins (CX2WorldManager::AddWorldData_LUA)
     if (!data) return undefined;
     const w = worlds.wm.openWorld(data);
-    s = JSON.stringify(w, (_k, v) => (v instanceof Map ? { $map: [...v] } : v));
+    s = JSON.stringify(w, mapJson);
     worlds.cache.set(id, s);
   }
   return s;
@@ -209,6 +246,26 @@ const server = Bun.serve({
         const n = units.um.npcs.get(id);
         if (!n) return new Response("not found", { status: 404 });
         return Response.json({ ...npcSummary(id), templet: n.templet, stat: n.stat, motion: units.motions.get(id) });
+      }
+      if (path === "/api/dungeons") {
+        return Response.json(searchDungeons(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      const dm = /^\/api\/dungeon\/(\d+)(?:\/stage\/(\d+))?$/.exec(path);
+      if (dm) {
+        const d = openDungeon(Number(dm[1]));
+        if (!d) return new Response("not found", { status: 404 });
+        if (dm[2] === undefined) {
+          const worldNames = Object.fromEntries(d.stages.map((st) => [st.worldID, worlds.wm.worldData(st.worldID)?.dataFileName ?? null]));
+          return new Response(JSON.stringify({ ...d, worldNames }, mapJson), { headers: { "content-type": "application/json" } });
+        }
+        const stage = d.stages[Number(dm[2])];
+        if (!stage) return new Response("no such stage", { status: 404 });
+        const w = openWorld(stage.worldID);
+        const sub = url.searchParams.get("sub") ?? "0";
+        const um = units.um;
+        const lookup = { npcs: um.npcs, enumName: um.enumName.bind(um), npcMotion: (id: number) => units.motions.get(id) };
+        const list = w?.lineMap ? stageUnits(stage, w.lineMap, lookup, sub === "all" ? undefined : Number(sub)) : [];
+        return Response.json({ worldID: stage.worldID, worldOk: !!w?.ok, worldColor: d.worldColor ?? stage.worldColor ?? null, unitColor: d.unitColor ?? stage.unitColor ?? null, units: list });
       }
       if (path === "/api/worlds") {
         return Response.json(searchWorlds(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));

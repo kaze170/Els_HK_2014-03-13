@@ -92,6 +92,6 @@ describe.skipIf(!existsSync("data/data001.kom"))("HK unit data", () => {
     expect(um.unitTemplets.get(1)).toMatchObject({ unitType: 1, basicFaceItemID: 2, promotionWeaponItemID: 128000, commonMotion: "Motion_Elsword_Common.x" });
     if (strings) expect(um.unitTemplets.get(1)!.name).toBe("艾索德");
     expect(um.enumName("NPC_UNIT_ID", 2)).toBe("NUI_BEEBOMB");
-    expect(um.npcMotion(2)).toEqual({ motionFileName: "Motion_Bee.x", changeTexXET: "Motion_BeeBomb.xet", aniTexXET: "Motion_BeeBomb.xet", multiTexXET: "", addRotateDegree: [0, 0, 0] });
+    expect(um.npcMotion(2)).toEqual({ motionFileName: "Motion_Bee.x", changeTexXET: "Motion_BeeBomb.xet", aniTexXET: "Motion_BeeBomb.xet", multiTexXET: "", addRotateDegree: [0, 0, 0], unitScale: 1, renderType: 1 });
   });
 });

@@ -50,6 +50,8 @@ export interface WorldScene {
   missing: string[];
   /** objects not drawn: billboards, layers, particles, light flows, lens flares (not ported) */
   skipped: Record<string, number>;
+  /** units added with addSceneUnit (their GPU models are destroyed with the scene) */
+  units: SceneUnit[];
   /** advance every object to world time `t` seconds */
   update(t: number): void;
   destroy(): void;
@@ -249,7 +251,7 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
     ...world.skyDomes.map(addSky),
   ]);
   const scene: WorldScene = {
-    world, items, missing: [...missing], skipped,
+    world, items, missing: [...missing], skipped, units: [],
     update(t) { for (const it of items) it.update(t); },
     destroy() {
       for (const it of items) for (const p of it.parts) r.destroy(p.g);
@@ -259,6 +261,53 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
   };
   if (opts.time) scene.update(opts.time);
   return scene;
+}
+
+/** X2_LAYER::XL_UNIT_0 (CX2GameUnit::SetLayer) */
+export const XL_UNIT_0 = 11;
+
+/** A game unit (NPC) placed in a world scene: an uploaded skin model posed by `update`. */
+export interface SceneUnit {
+  name: string;
+  /** motion model (skeleton) and its uploaded instance (stage0 / XET already bound) */
+  model: Model;
+  g: GpuModel;
+  matrix: Mat4;
+  /** clip played in a loop; time in seconds */
+  clip?: Model["clips"][number];
+  renderType: number;
+  outlineWidth: number;
+  alpha?: boolean;
+}
+
+/**
+ * Add a unit (CX2GUNPC) to the scene at layer XL_UNIT_0. The game draws units with the world's
+ * light position (SEASON3_MONSTER_2010_12) and, with ApplyWorldLightColor, the world's light
+ * colour (CX2World::SetLightColor, which the dungeon's UNIT_COLOR overrides). No fog
+ * (USE_UNIT_FOG_RENDER_PARAM is off).
+ */
+export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): void {
+  const w = scene.world;
+  const order = skinMeshDrawOrder(u.model);
+  const world = new Float32Array(u.model.frames.length * 16);
+  const state: DrawState = {
+    color: [w.lightColor[0], w.lightColor[1], w.lightColor[2], 1], alpha: !!u.alpha, renderType: u.renderType, lightPos: w.lightPos,
+    zEnable: true, zWrite: true, alphaTest: false, cullMode: 3, srcBlend: 5, destBlend: 6, texOffset0: [0, 0],
+  };
+  u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
+  const inv = combine(u.model, sampleLocal(u.model, undefined, 0));
+  const it: SceneItem = {
+    kind: "skin", name: u.name, layer: XL_UNIT_0, forceLayer: false, hint: [2, u.renderType, 0],
+    parts: [{ g: u.g, model: u.model, world, order }], center: centroid(u.model, inv, order), matrix: u.matrix, state,
+    update(t) {
+      const ticks = u.clip ? clipTicks(u.clip, t) : 0;
+      combine(u.model, sampleLocal(u.model, u.clip, ticks), u.matrix, world);
+      r.pose(u.g, world);
+    },
+  };
+  it.update(0);
+  scene.items.push(it);
+  scene.units.push(u);
 }
 
 /** Sky view (CKTDGSkyDome::OnFrameRender_Draw). */

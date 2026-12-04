@@ -5,6 +5,8 @@
  *   bun src/tools/gpusnap.ts --npc ID [...]        an NPC: model and XETs from its script's INIT_MOTION (CX2GUNPC::InitMotion)
  *   bun src/tools/gpusnap.ts --world ID|FILE.lua [--start N] [--eye x,y,z --at x,y,z] [--distance D] [--t s] [--size WxH]
  *                                                  a world (CX2WorldManager::CreateWorld) from a field camera on start position N
+ *   bun src/tools/gpusnap.ts --dungeon ID [--stage S] [--sub N|all] [--t s] [--size WxH]
+ *                                                  a dungeon stage (CX2Dungeon) with its sub-stage NPCs placed on the line map
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -19,8 +21,8 @@ import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleL
 const args = process.argv.slice(2);
 const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
 let assets = new KomAssets();
-if (opt("--world")) {
-  await snapWorld(opt("--world")!);
+if (opt("--world") || opt("--dungeon")) {
+  await snapWorld(opt("--world") ?? "");
   process.exit(0);
 }
 let mainXet: { aniXet?: string; texChange?: string } = {};
@@ -112,16 +114,42 @@ async function snapWorld(which: string): Promise<void> {
   const { createClientLua } = await import("../shared/engine/startup.ts");
   const { WorldManager } = await import("../shared/engine/world.ts");
   const { mappedAssets } = await import("../shared/engine/massfile.ts");
-  const { buildWorldScene, drawWorld, worldCamera } = await import("../shared/render/world.ts");
+  const { buildWorldScene, drawWorld, orbitWorldCamera, worldCamera } = await import("../shared/render/world.ts");
   const { host, mapping } = createClientLua(assets, { record: false });
   // CX2Main: MassFileMapping() after LoadLuaEnum (at the build date, see engine/massfile.ts)
   assets = mappedAssets(assets, mapping.resolve((n) => assets.read(n) !== undefined));
   const wm = new WorldManager(host);
   wm.load();
+  let dungeonInfo: { dungeon: import("../shared/engine/dungeon.ts").Dungeon; stage: import("../shared/engine/dungeon.ts").StageData; s: number; sub?: number } | undefined;
+  if (opt("--dungeon")) {
+    const { DungeonManager } = await import("../shared/engine/dungeon.ts");
+    const { StringTable } = await import("../shared/formats/ess.ts");
+    const { existsSync, readFileSync } = await import("node:fs");
+    const essPath = new URL("../../data/general.ess", import.meta.url).pathname;
+    const dm = new DungeonManager(host, existsSync(essPath) ? StringTable.parse(new Uint8Array(readFileSync(essPath))) : undefined);
+    dm.load();
+    const dungeon = dm.createDungeon(Number(opt("--dungeon")));
+    if (!dungeon?.ok) { console.error(`no dungeon ${opt("--dungeon")}`); process.exit(1); }
+    const s = Number(opt("--stage") ?? 0);
+    const stage = dungeon.stages[s];
+    if (!stage) { console.error(`dungeon ${dungeon.data.dungeonID} has ${dungeon.stages.length} stages`); process.exit(1); }
+    const subArg = opt("--sub") ?? "0";
+    dungeonInfo = { dungeon, stage, s, sub: subArg === "all" ? undefined : Number(subArg) };
+    which = String(stage.worldID);
+  }
   const data = /^\d+$/.test(which) ? wm.worldData(+which) : wm.worlds.find((w) => w.dataFileName.toLowerCase() === which.toLowerCase()) ?? { worldID: -1, worldName: "", dataFileName: which };
   if (!data) { console.error(`no world ${which}`); process.exit(1); }
   const world = wm.openWorld(data);
   if (!world.ok) { console.error(`world script failed: ${host.errors.slice(-3).join("; ")}`); process.exit(1); }
+  const { applyStageColors, stageUnits } = await import("../shared/engine/dungeon.ts");
+  let units: import("../shared/engine/dungeon.ts").StageUnit[] = [];
+  if (dungeonInfo) {
+    applyStageColors(world, dungeonInfo.dungeon, dungeonInfo.stage);
+    const { UnitManager } = await import("../shared/engine/unitmanager.ts");
+    const um = new UnitManager(host);
+    um.load();
+    if (world.lineMap) units = stageUnits(dungeonInfo.stage, world.lineMap, um, dungeonInfo.sub);
+  }
   const device = await headlessDevice();
   if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
   device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
@@ -132,11 +160,26 @@ async function snapWorld(which: string): Promise<void> {
   const scene = await buildWorldScene(r, world, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
     (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, { time: t });
   const v3 = (s?: string) => (s ? (s.split(",").map(Number) as [number, number, number]) : undefined);
-  const cam = worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
+  const { addStageUnits, stageCameraOrbit } = await import("../shared/render/dungeon.ts");
+  const { XetFile } = await import("../shared/formats/xet.ts");
+  if (units.length) {
+    const miss = await addStageUnits(r, scene, units, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+      (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } },
+      (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } });
+    if (t) scene.update(t);
+    if (miss.length) console.log(`  missing NPC models: ${miss.join(", ")}`);
+  }
+  const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;
+  const cam = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
   let drawn = 0;
   const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { drawn = drawWorld(pass, r, scene, cam).drawn; });
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;
   writeFileSync(out, encodePng(w, h, px));
+  if (dungeonInfo) {
+    const d = dungeonInfo.dungeon.data;
+    console.log(`dungeon ${d.dungeonID} ${d.name.trim()} (${d.dataFileName}) stage ${dungeonInfo.s}/${dungeonInfo.dungeon.stages.length} sub ${dungeonInfo.sub ?? "all"}/${dungeonInfo.stage.subStages.length}: ${units.length} NPCs`);
+    for (const u of units) console.log(`  [${u.subStage}.${u.group}] ${u.npcID} ${u.enumName ?? ""} ${u.name} Lv${u.level} start ${u.startKey} pos ${u.pos.map((x) => x.toFixed(0)).join(",")} rotY ${u.rotateDegree[1].toFixed(0)} scale ${u.scale.toFixed(2)}${u.boss ? " BOSS" : ""}`);
+  }
   console.log(`${out}: world ${data.worldID} ${data.worldName} (${data.dataFileName}), ${scene.items.length} objects, ${drawn} draws`);
   console.log(`  eye ${cam.eye.map((x) => x.toFixed(0)).join(",")} lookAt ${cam.lookAt.map((x) => x.toFixed(0)).join(",")} fov ${(cam.fovy * 180 / Math.PI).toFixed(1)} near ${cam.near} far ${cam.far}`);
   if (scene.missing.length) console.log(`  missing meshes: ${scene.missing.join(", ")}`);
