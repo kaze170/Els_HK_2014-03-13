@@ -69,7 +69,7 @@ class D3DXEmu(emulate.Emu):
                      (TEB_BASE, 0x1000), (PEB_BASE, 0x1000), (GDT_BASE, 0x1000), (SCRATCH, 0x10000)]:
             mu.mem_map(b, s)
         self.heap_top = HEAP_BASE
-        self.sizes = {}
+        self.sizes, self.cls, self.free = {}, {}, {}
         self.tls, self.fls, self.next_tls, self.last_error = {}, {}, 1, 0
         self.exports = self.crt.exports
         self.stubs, self.proc_stubs = {}, {}
@@ -91,30 +91,56 @@ class D3DXEmu(emulate.Emu):
         mu.mem_write(EXIT_ADDR, b"\xF4")
         mu.hook_add(UC_HOOK_CODE, self.on_stub, begin=STUB_BASE, end=STUB_BASE + 0xFFFF)
 
+    # Heap: power-of-two size classes with free lists (a pure bump allocator runs out on the
+    # largest meshes, whose token buffers are grown by repeated realloc).
+    @staticmethod
+    def _cls(n):
+        c = 16
+        while c < n:
+            c <<= 1
+        return c
+
     def alloc(self, n, zero=True):
-        n = (n + 15) & ~15
-        a = self.heap_top
-        self.heap_top += n + 16
-        if self.heap_top > HEAP_BASE + HEAP_SIZE:
-            raise RuntimeError("emulated heap exhausted")
+        c = self._cls(max(n, 1))
+        fl = self.free.get(c)
+        if fl:
+            a = fl.pop()
+        else:
+            a = self.heap_top
+            self.heap_top += c
+            if self.heap_top > HEAP_BASE + HEAP_SIZE:
+                raise RuntimeError("emulated heap exhausted")
+        self.cls[a] = c
         if zero:
-            self.mu.mem_write(a, b"\0" * n)
+            self.mu.mem_write(a, b"\0" * min(n, c))
         return a
+
+    def release(self, a):
+        c = self.cls.pop(a, None)
+        if c is not None:
+            self.sizes.pop(a, None)
+            self.free.setdefault(c, []).append(a)
 
     def reset_heap(self, mark):
         self.heap_top = mark
         self.sizes = {a: n for a, n in self.sizes.items() if a < mark}
+        self.cls = {a: c for a, c in self.cls.items() if a < mark}
+        self.free = {c: [a for a in l if a < mark] for c, l in self.free.items()}
 
-    # Size-tracking heap (emulate.py's HeapReAlloc copies at most 4 KB, which is enough for
-    # printf but truncates d3dx's growing token buffers).
     def k_HeapAlloc(self):
         n = self.arg(2); a = self.alloc(max(n, 1), True); self.sizes[a] = n; self.ret(a, 3)
+    def k_HeapFree(self):
+        self.release(self.arg(2)); self.ret(1, 3)
     def k_HeapSize(self): self.ret(self.sizes.get(self.arg(2), 0), 3)
     def k_HeapReAlloc(self):
         old, n = self.arg(2), self.arg(3)
+        if old and old in self.cls and n <= self.cls[old]:
+            self.sizes[old] = n
+            return self.ret(old, 4)
         a = self.alloc(max(n, 1), True)
         if old:
             self.mu.mem_write(a, bytes(self.mu.mem_read(old, min(n, self.sizes.get(old, 0)))))
+            self.release(old)
         self.sizes[a] = n
         self.ret(a, 4)
 
