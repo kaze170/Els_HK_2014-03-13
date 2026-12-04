@@ -106,7 +106,7 @@ column-vector form. Fog is not ported yet.
 | KOM | — | 97,893 / 97,893 members extract and pass CRC |
 | Lua VM | Reference LuaJIT 2.0.2 built from the client's vendored source | All differential scripts identical (`test/lua`) |
 | Number formatting | Real `msvcr100.dll` under Unicorn (`tools/msvcrt`) | Bit-exact |
-| `.x` loading | Real `d3dx9_43.dll` `D3DXLoadMeshHierarchyFromX` under Unicorn (`tools/d3dx/xoracle.py`, `test/x/compare.ts`) | First 14,637 files identical (the full 25,312-file sweep is in progress) |
+| `.x` loading | Real `d3dx9_43.dll` `D3DXLoadMeshHierarchyFromX` under Unicorn (`tools/d3dx/xoracle.py`, `test/x/compare.ts`) | **25,312 / 25,312** xof files identical (every `.x`/`.y` that is not KSM/KME) |
 | `_OptimizeKeys` | `x2.exe`'s own function under Unicorn, with real d3dx9_43 math (`tools/kac/optoracle.py`, `test/kac/compare.ts`) | 65,930 / 65,930 tracks bit-identical, real and synthetic |
 | KSM / KME | — | 1,033 / 1,033 and 109 / 109 parse |
 | Textures | — | 55,385 / 55,387 decode. The two failures are 0-byte files in the shipped data. |
