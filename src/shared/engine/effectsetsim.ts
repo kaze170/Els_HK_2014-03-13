@@ -13,11 +13,14 @@
  * TRACE_MATRIX on skin meshes (SetUseDXMatrix = the bone's combined matrix), BONE_TRACE_TARGET_MESH
  * (later effects take bones from the target mesh), lifetime, DELETE_SHAKE_COUNT (no-op without
  * direction changes), PASSIVE_EFFECT and the destruction of remaining effects with the set.
- * Not ported: ET_DAMAGE_EFFECT (CX2DamageEffect: counted in `unsupported`), sub attack lists,
- * TRACE_MATRIX on particles, pets / square units / riding pets.
+ * ET_DAMAGE_EFFECT goes to a DamageEffectEngine (CX2DamageEffect) when one is given (else it is
+ * counted in `unsupported`): CreateInstance with the set's power rate, SetScale, SetPos on trace,
+ * SetUseDXMatrix on its main mesh for TRACE_MATRIX, DestroyInstance with the set.
+ * Not ported: sub attack lists, TRACE_MATRIX on particles, pets / square units / riding pets.
  */
 import type { Mat4, Vec3 } from "../render/math.ts";
 import { CameraShake, ShakeType } from "./camerashake.ts";
+import type { DamageEffect, DamageEffectEngine } from "./damageeffectsim.ts";
 import { EffectType, EffectSetTimerType, IGNORE_DISTANCE, type CameraShakeData, type EffectData, type EffectSetData, type EffectSetId, type EffectSets } from "./effectsets.ts";
 import type { ParticleSystemId } from "./particles.ts";
 import type { ParticleEngine, SequenceInstance } from "./particlesim.ts";
@@ -44,6 +47,8 @@ export interface EffectUnit {
   weaponBonePos?(weaponIndex: number, name: string, modelIndex: number): Vec3;
   /** m_pXSkinAnim->GetNowAnimationTime(); undefined when the unit has no skin anim */
   animTime(): number | undefined;
+  /** GetPowerRate (damage effects of a set played without a power rate); default 1 */
+  powerRate?: number;
 }
 
 /** CX2GameUnit::GetZVector */
@@ -77,12 +82,14 @@ export interface EffectInstance {
   data: EffectData;
   mesh?: XMeshInstance;
   seq?: SequenceInstance;
+  damage?: DamageEffect;
   alive: boolean;
 }
 
 export interface PlayOptions {
   hyper?: boolean;
   powerRate?: number;
+  powerRateScale?: number;
   /** m_fLifeTime: > 0 deletes the set after this many seconds */
   lifeTime?: number;
   /** m_vScale (SetEffectScale) */
@@ -102,6 +109,8 @@ export class EffectSetInstance {
   readonly effects: EffectInstance[] = [];
   hyper = false;
   powerRate = 0;
+  /** m_fPowerRateScale */
+  powerRateScale = 1;
   lifeTime = 0;
   scale: Vec3 = [1, 1, 1];
   customPosition = false;
@@ -223,8 +232,10 @@ export interface EffectSetStats {
   created: number;
   /** CreateInstance / CreateSequence returned NULL (unknown templet or unopened mesh) */
   failed: number;
-  /** ET_DAMAGE_EFFECT entries reached (not simulated) */
+  /** ET_DAMAGE_EFFECT entries reached without a damage-effect engine */
   unsupported: number;
+  /** damage effects created on the damage-effect engine */
+  damage: number;
   shakes: number;
   /** names of templets that failed */
   missing: Set<string>;
@@ -233,7 +244,7 @@ export interface EffectSetStats {
 /** CX2EffectSet (one of the UI / game sets) driving the engines. */
 export class EffectSetEngine {
   readonly instances: EffectSetInstance[] = [];
-  readonly stats: EffectSetStats = { created: 0, failed: 0, unsupported: 0, shakes: 0, missing: new Set() };
+  readonly stats: EffectSetStats = { created: 0, failed: 0, unsupported: 0, damage: 0, shakes: 0, missing: new Set() };
 
   constructor(
     readonly sets: EffectSets,
@@ -242,6 +253,8 @@ export class EffectSetEngine {
     readonly camera: CameraShake = new CameraShake(),
     /** g_pX2Game->GetMyUnit()->GetPos() for LIMIT_DISTANCE (undefined: no my unit) */
     readonly myUnitPos: () => Vec3 | undefined = () => undefined,
+    /** g_pX2Game->GetDamageEffect() (undefined: damage effects are only counted) */
+    readonly damage?: DamageEffectEngine,
   ) {}
 
   templet(set: EffectSetId, name: string): EffectSetData | undefined {
@@ -255,6 +268,7 @@ export class EffectSetEngine {
     const inst = new EffectSetInstance(set, data, unit);
     inst.hyper = o.hyper ?? false;
     inst.powerRate = o.powerRate ?? -1;
+    inst.powerRateScale = o.powerRateScale ?? 1;
     inst.lifeTime = o.lifeTime ?? -1;
     inst.scale = o.scale ? [...o.scale] : [1, 1, 1];
     inst.useAnimationTiming = o.useAnimationTiming ?? true;
@@ -279,6 +293,7 @@ export class EffectSetEngine {
     for (const e of inst.effects) {
       if (e.mesh && e.mesh.alive) this.xmeshes.destroy(e.mesh);
       if (e.seq && !e.seq.deleted) this.particles.destroy(e.seq);
+      if (e.damage && this.damage) this.damage.destroy(e.damage);
       e.alive = false;
     }
   }
@@ -313,7 +328,7 @@ export class EffectSetEngine {
   private createEffect(inst: EffectSetInstance, e: EffectData): void {
     const target = effectTarget(e.type);
     if (!target) return;
-    if (target.kind === "damage") { this.stats.unsupported++; return; }
+    if (target.kind === "damage" && !this.damage) { this.stats.unsupported++; return; }
     const pos = inst.effectPosition(e);
     const rot = inst.effectRotation(e);
     const scale = inst.effectScale(e);
@@ -322,7 +337,20 @@ export class EffectSetEngine {
     const s: Vec3 = e.traceMatrix
       ? [0, 1, 2].map((k) => scale[k]! / u.scaleByUnit[k]! / inst.boneTraceTargetMeshScale[k]!) as Vec3
       : scale;
-    if (target.kind === "mesh") {
+    if (target.kind === "damage") {
+      const power = (inst.powerRate < 0 ? u.powerRate ?? 1 : inst.powerRate) * inst.powerRateScale;
+      const d = this.damage!.create(u, name, power, pos, rot, rot);
+      if (!d) { this.stats.failed++; this.stats.missing.add(`damage/${name}`); return; }
+      this.stats.created++;
+      this.stats.damage++;
+      d.setScale(s);
+      inst.effects.push({ data: e, damage: d, alive: true });
+      if (e.boneTraceTargetMesh && !inst.targetMesh && d.mesh) {
+        inst.targetMesh = d.mesh;
+        inst.isTargetMesh = true;
+        inst.boneTraceTargetMeshScale = e.scale[0] === 0 ? [1, 1, 1] : [...e.scale];
+      }
+    } else if (target.kind === "mesh") {
       const m = this.xmeshes.create(target.id, name, pos, { angleDegree: rot, moveAxisDegree: rot });
       if (!m) { this.stats.failed++; this.stats.missing.add(`${target.id}/${name}`); return; }
       this.stats.created++;
@@ -356,7 +384,7 @@ export class EffectSetEngine {
         let alive = inst.created.some((c) => !c);
         for (const e of inst.effects) {
           if (!e.alive) continue;
-          if (e.mesh ? !e.mesh.alive : e.seq ? e.seq.deleted : true) e.alive = false;
+          if (e.damage ? !this.damage?.isLive(e.damage) : e.mesh ? !e.mesh.alive : e.seq ? e.seq.deleted : true) e.alive = false;
           if (e.alive && !e.data.passiveEffect) alive = true;
         }
         if (!alive) remove = true;
@@ -373,11 +401,13 @@ export class EffectSetEngine {
         if (!fx.alive) continue;
         const pos = inst.effectPosition(e);
         if (inst.isTargetMesh && !e.traceUserTargetForce && !(inst.targetMesh && inst.targetMesh.alive)) break;
-        if (fx.mesh) fx.mesh.pos = pos;
+        if (fx.damage) fx.damage.setPos(pos);
+        else if (fx.mesh) fx.mesh.pos = pos;
         else if (fx.seq) fx.seq.setPosition(pos, e.traceMore, e.traceMore);
-        if (e.traceMatrix && fx.mesh) {
+        const tm = fx.damage ? fx.damage.mesh : fx.mesh;
+        if (e.traceMatrix && tm) {
           const m = this.combineMatrix(inst, e);
-          if (m) fx.mesh.dxMatrix = m;
+          if (m) tm.dxMatrix = m;
         }
       }
     }

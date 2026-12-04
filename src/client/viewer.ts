@@ -19,6 +19,7 @@ import { buildXMeshPreview, drawXMeshPreview, xmeshRenderType, type XMeshPreview
 import { LifeType, MeshType, type XMeshTemplet } from "../shared/formats/xmeshplayer.ts";
 import { buildEffectSetPreview, type EffectSetPreview } from "../shared/render/effectset.ts";
 import type { EffectSetData, EffectSetId } from "../shared/engine/effectsets.ts";
+import type { DamageEffectTemplet } from "../shared/engine/damageeffects.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
@@ -307,10 +308,12 @@ function frame(now: number) {
     hud.textContent = `特效組 ${pv.name} · ${pv.set} · ${["ESTT_ANIM", "ESTT_CUSTOM"][d.timerType]}${esview.hyper ? " · 覺醒" : ""}`
       + `\n單位 ${esview.unit ?? "—"}${u.clip ? ` · ${u.clip.name} ${Math.min(u.time, u.duration).toFixed(2)}/${u.duration.toFixed(2)}s` : ""}`
       + `\n網格 ${meshCount} · 粒子 ${particleCount} · 繪製 ${drawn} · 第 ${pv.starts} 次 · ${fps.toFixed(0)} fps`
-      + `\n特效 ${d.effects.length}（已建立 ${created ? created.filter(Boolean).length : "—"}）· 傷害特效略過 ${st.unsupported} · 鏡頭震動 ${d.cameraShakes.length}${pv.camera.active ? " ⟲" : ""}`
+      + `\n特效 ${d.effects.length}（已建立 ${created ? created.filter(Boolean).length : "—"}）· 鏡頭震動 ${d.cameraShakes.length}${pv.camera.active ? " ⟲" : ""}`
+      + (pv.damage ? `\n傷害特效 存活 ${pv.damage.live.length}（${[...new Set(pv.damage.live.map((x) => x.name))].slice(0, 3).join(", ")}${pv.damage.live.length > 3 ? " …" : ""}）· 建立 ${pv.damage.stats.created} · 子特效 ${pv.damage.stats.children} · 粒子 ${pv.damage.stats.particles} · 震動 ${pv.damage.stats.shakes}` : "")
       + d.effects.slice(0, 14).map((e, i) => `\n ${created?.[i] ? "●" : "○"} ${e.startTime.toFixed(2)}s ${esview!.types[i]?.replace(/^ET_/, "") ?? e.type} ${esview!.hyper && e.hyperName ? e.hyperName : e.name}${e.boneName ? ` @${e.boneName}` : ""}`).join("")
       + (d.effects.length > 14 ? `\n …共 ${d.effects.length}` : "")
       + (st.missing.size ? `\n缺少樣板：${[...st.missing].join(", ")}` : "")
+      + (pv.damage?.stats.missing.size ? `\n傷害特效缺少：${[...pv.damage.stats.missing].join(", ")}` : "")
       + (pv.missing.length ? `\n缺少：${pv.missing.join(", ")}` : "");
     requestAnimationFrame(frame);
     return;
@@ -521,6 +524,8 @@ interface EffectSetJson {
   unit?: { family: string; motion: string; clip?: string; motions: string[] };
   xmeshes: Record<XMeshPlayerId, Record<string, XMeshTemplet>>;
   particles: Parameters<typeof particleSystemsFromSubset>[0];
+  /** the set's damage effects and their children (DamageEffect.lua templets) */
+  damage: Record<string, DamageEffectTemplet>;
 }
 
 /**
@@ -542,7 +547,7 @@ async function loadEffectSet(set: EffectSetId, name: string, hyper = false) {
   const unitModel = j.unit ? await mdl(j.unit.motion) : undefined;
   const pv = await buildEffectSetPreview(renderer, sets, particleSystemsFromSubset(j.particles), players, set, name, mdl, (n) => loadTexture(n),
     async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
-    { unit: unitModel ? { model: unitModel, clip: j.unit!.clip } : undefined, hyper });
+    { unit: unitModel ? { model: unitModel, clip: j.unit!.clip } : undefined, hyper, damage: new Map(Object.entries(j.damage ?? {})) });
   if (!pv) return status(`特效組 ${name} 不存在`);
   leaveWorld();
   esview = { pv, hyper, unit: j.unit && `${j.unit.motion}`, types: j.effectTypes };

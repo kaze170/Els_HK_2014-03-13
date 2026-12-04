@@ -31,7 +31,7 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement) and `massfile` (KGCMassFileManager name mapping). |
 | `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
@@ -299,10 +299,64 @@ column-vector form.
     match. 1,367 game sets get a family and 929 get a clip.
   - Camera shakes offset the preview camera. The set restarts after it and everything it left behind
     have ended.
+- **ET_DAMAGE_EFFECT:** the entry is created on the damage-effect engine (next section) with power
+  rate = (instance POWER_RATE, or the unit's when negative) × POWER_RATE_SCALE, then SetScale. TRACE
+  calls SetPos, TRACE_MATRIX calls SetUseDXMatrix on its main mesh, and BONE_TRACE_TARGET_MESH uses
+  the main mesh. Without a damage engine the entry is only counted.
 - **Not done:**
-  - ET_DAMAGE_EFFECT (CX2DamageEffect) entries are only counted.
   - Weapon and riding-pet bones fall back to the unit's frames.
   - TRACE_MATRIX on particles.
+
+### Damage effects (`engine/damageeffects.ts`, `engine/damageeffectsim.ts`)
+- **Templets:** X2Game runs DamageEffect.lua → DamageEffect_INT.lua through one KLuaManager
+  (`LoadAndDoMemory`) into a fresh environment whose `__index` is the globals. Every table-valued
+  global of that environment is a templet named after the damage effect.
+  - With DAMAGE_EFFECT_WORK each CEffect re-reads its table in the constructor (LoadStartParticle,
+    LoadPassiveParticle, LoadTimeParticle, LoadCameraData, LoadScreenData, LoadSoundData,
+    LoadDamageEffect, LoadDieDamageEffect, LoadSinMoveData, LoadLockOnData, LoadBlackHoleData,
+    LoadHitParticle, LoadHitDamageEffect, LoadAfterImage). The reads never depend on the instance,
+    so they are done once into plain data.
+  - Keys follow the HK defines. SERV_RENA_NIGHT_WATCHER, SERV_ADD_CHUNG_SHELLING_GUARDIAN and
+    SERV_RAVEN_VETERAN_COMMANDER are on (their strings are in `x2.exe`). SERV_ELESIS_SECOND_CLASS_CHANGE
+    and LOOP_CREATE_DAMAGE_EFFECT are off, so ONLY_APPLY_ROTATE and LOOP_* are not read.
+  - HK data: 3,240 templets, no script error, and every one names a main mesh. All main meshes are
+    skin meshes on the game-major XMeshPlayer.
+  - `damageEffectClosure` gives the templets, meshes and particles that a set of names needs, by
+    following CREATE_ / DIE_DAMAGE_EFFECT children. The server sends that closure with each effect set.
+- **Instances** (`DamageEffectEngine` = CX2DamageEffect, `DamageEffect` = CEffect):
+  - **CreateInstance** creates the main mesh (MAIN_EFFECT_NAME, CreateInstance(pos, rot, rot) at the
+    land height). It returns nothing when the templet or main mesh is missing.
+  - **First frame:** START_ and PASSIVE_PARTICLE. Positions are BONE (the main mesh's frame),
+    UNIT_BONE (the owner's), IMPACT_POINT and POS. Then come APPLY_ROTATED_OFFSET (x along the
+    flattened direction, z along (−dir.z, 0, dir.x)), ROTATE_* / MOVE_ANGLE_*_PER_FRAME, scale,
+    TRACE / TRACE_MORE, SCALE_BY_MAINEFFECT_SCALE_Y, SHOW_INNER_LANDHEIGHT, REVERSE_Y and FORCE_DIE.
+    A particle is dropped when the effect option is above its SHOW_LEVEL (default OL_LOW).
+  - **Every frame:**
+    - Passive particles follow the main mesh's matrix as of the previous frame, because the damage
+      effect runs before the mesh player.
+    - TIME_PARTICLE, CAMERA, SCREEN and SOUND fire when the skin animation's event timer
+      (`XSkinAnim.eventTimer`, the C++ EventTimer) crosses EVENT_TIME, or on the global time with
+      USE_GLOBAL_TIME.
+    - CAMERA honours UNIT_SELECT and every CRASH_TYPE: DECT_UP_DOWN is ShakeUpDown(gap, time, 0.05),
+      and RANDOM is a 15-step random shake.
+    - CREATE_DAMAGE_EFFECT spawns children (new instances of the same engine) at their global time.
+    - SIN_MOVE_DATA bobs the mesh by move · sin(t / T · 2π).
+    - Crash-land and REFRESH_LAND_POS use a land provider. The default is a flat line at the effect's
+      land height.
+  - **Death:** when the main mesh dies or crashes, DIE_DAMAGE_EFFECT children are created
+    (LAND_CRASH_ONLY / LIFE_TIME_ONLY, DEPT_DIE_POS). DestroyInstance creates them too unless
+    silent. Disposal destroys FORCE_DIE particles and sets the rest to auto-die.
+  - SOUND entries are counted, not played. SCREEN goes to a `clearScreen` callback.
+- **Preview:** effect sets carry their damage effects in the 特效組 tab (HUD line 傷害特效) and in
+  `gpusnap --effectset` (`--no-damage` turns them off). Most attack meshes are
+  `DummyAttackBox_*.X` collision boxes, which the mesh player never draws. What shows is their
+  particles and children.
+- **Not done:**
+  - Nothing that needs the damage manager, other units or a line map: DAMAGE_DATA and DamageCheck
+    (so no HIT_PARTICLE / HIT_DAMAGE_EFFECT, and the impact point stays (0, 0, 0)), LOCK_ON_DATA,
+    BLACKHOLE_DATA, FOLLOW_LINE, scale by unit, and a defender's IMPACT position.
+  - AFTER_IMAGE, reserved (delayed) and parabolic instances, the reflected-plane x flip, and the
+    line-map direction for rotated die offsets without a mesh.
 
 ## Verification
 
@@ -321,7 +375,8 @@ column-vector form.
 | Dungeon scripts | `CX2DungeonManager` / `CX2Dungeon` / stage / sub-stage source | 229 DungeonData entries, 229 / 229 dungeon scripts open; 1,190 stages, 2,018 sub-stages, 15,037 NPC_GROUP entries, no unbound calls. 14,943 NPCs land on their world's line map (56 start keys missing, 38 in two worlds whose scripts are not shipped) (`test/engine/dungeon.test.ts`) |
 | Particle scripts | `CKTDGParticleSystem` / `CParticleEmitterTokenizer` source | All 27 system files compile with no error: 8,771 game major, 367 game minor, 1,200 UI major, 49 UI minor templets. 758 world particle objects in 83 worlds simulate with finite vertices; every texture they use exists. All 10,387 templets simulate 1 s with no exception and finite vertices / matrices (9,573 draw something); 20 meshes, 90 textures and 115 XETs they name are not in the shipped data (`test/formats/particle.test.ts`) |
 | XMeshPlayer scripts | `CKTDGXMeshPlayer` / `CXMeshPlayerTokenizer` / `CXMeshInstance` source | All 6 files compile with no error (3,477 templets). With their real meshes, 3,431 instances are created (42 meshes are not shipped), and none throws or produces non-finite matrices during 10 s at 60 Hz. 2,858 end by themselves. The 694 that never draw are explained by the data: 393 have DRAWCOUNT 0, the others have no ANINAME or name an animation the mesh lacks (`test/formats/xmeshplayer.test.ts`) |
-| Effect sets | `CX2EffectSet` / `KTDGCamera` source | UI 56 + game 2,969 sets load with no script error. Every set plays for 10 s on a stand-in unit: no exception and no non-finite camera values. 2,381 sets end by themselves. 15,376 effects are created; 219 fail on 153 templet names that are not in the shipped scripts; 2,193 damage effects are skipped (`test/engine/effectset.test.ts`) |
+| Effect sets | `CX2EffectSet` / `KTDGCamera` source | UI 56 + game 2,969 sets load with no script error. Every set plays for 10 s on a stand-in unit: no exception and no non-finite camera values. 2,381 sets end by themselves. 15,376 effects are created; 219 fail on 153 templet names that are not in the shipped scripts (`test/engine/effectset.test.ts`) |
+| Damage effects | `CX2DamageEffect` source | 3,240 templets load with no script error; every one names a main mesh. With damage effects on, all 3,025 sets play for 20 s at 60 Hz: no exception and no non-finite values. 1,279 sets contain damage effects, and 1,186 of them end by themselves. The sets create 2,138 damage effects; the engine creates 2,853 in total (715 children), plus 5,410 particles and 225 camera shakes. 60 creates fail, on 46 distinct resources (templets or meshes that are not shipped) (`test/engine/damageeffect.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -345,10 +400,12 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** 2D particles, damage effects (CX2DamageEffect, which effect sets reference), slash traces, XET multi-texture
+- **Render:** 2D particles, slash traces, XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine (start state, `START_MOTION`, triggers). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
+- **Damage effects:** visual side only (no damage manager, hit checks, lock-on, black holes or
+  follow-line). The impact point is (0, 0, 0) and the land is flat.
 - **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load
   only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`
   are not implemented.

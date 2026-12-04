@@ -6,9 +6,13 @@
  * moment the set starts, which is what ESTT_ANIM start times are measured against
  * (GetNowAnimationTime). Without a model it is an invisible point whose "animation" clock is the
  * set's elapsed time and whose bones all resolve to GetHeadBonePos (pos + 170).
+ * ET_DAMAGE_EFFECT entries run on a DamageEffectEngine when the damage templets are given
+ * (opt.damage): their main meshes / particles / children / camera shakes, without damage checks.
  * The set is played again `pause` seconds after it ended (or after `maxTime`).
  */
 import { CameraShake, type ShakeOffset } from "../engine/camerashake.ts";
+import { damageEffectClosure, type DamageEffectTemplet } from "../engine/damageeffects.ts";
+import { DamageEffectEngine } from "../engine/damageeffectsim.ts";
 import { EffectSetEngine, effectTarget, type EffectSetInstance, type EffectUnit } from "../engine/effectsetsim.ts";
 import type { EffectSetData, EffectSetId, EffectSets } from "../engine/effectsets.ts";
 import type { ParticleSystemId, ParticleSystems } from "../engine/particles.ts";
@@ -92,6 +96,8 @@ export interface EffectSetPreview {
   name: string;
   data: EffectSetData;
   engine: EffectSetEngine;
+  /** the damage effects of the set (undefined without damage templets) */
+  damage?: DamageEffectEngine;
   xmeshes: XMeshEngine;
   particles: WorldParticles;
   drawer: XMeshDrawer;
@@ -112,8 +118,11 @@ export interface EffectSetPreview {
   destroy(): void;
 }
 
-/** Every mesh-player / particle templet a set can create (names and hyper names). */
-export function effectSetRefs(data: EffectSetData): { meshes: { player: XMeshPlayerId; name: string }[]; particles: { system: ParticleSystemId; sequence: string }[]; damage: string[] } {
+/**
+ * Every mesh-player / particle templet a set can create (names and hyper names); with damage
+ * templets also the game-major meshes / particles of its damage effects and their children.
+ */
+export function effectSetRefs(data: EffectSetData, damageTemplets?: Map<string, DamageEffectTemplet>): { meshes: { player: XMeshPlayerId; name: string }[]; particles: { system: ParticleSystemId; sequence: string }[]; damage: string[] } {
   const meshes: { player: XMeshPlayerId; name: string }[] = [];
   const particles: { system: ParticleSystemId; sequence: string }[] = [];
   const damage: string[] = [];
@@ -125,18 +134,23 @@ export function effectSetRefs(data: EffectSetData): { meshes: { player: XMeshPla
       else if (t?.kind === "damage") damage.push(n);
     }
   }
+  if (damageTemplets) {
+    const c = damageEffectClosure(damageTemplets, damage);
+    for (const n of c.meshes) meshes.push({ player: "gameMajor", name: n });
+    for (const n of c.particles) particles.push({ system: "gameMajor", sequence: n });
+  }
   return { meshes, particles, damage };
 }
 
 export async function buildEffectSetPreview(
   r: XRenderer, sets: EffectSets, systems: ParticleSystems, players: XMeshPlayers, set: EffectSetId, name: string,
   loadModel: EffectModelLoader, loadTexture: EffectTextureLoader, loadXet: EffectXetLoader,
-  opt: { unit?: { model: Model; clip?: string }; hyper?: boolean; pause?: number; maxTime?: number; rand?: Rand } = {},
+  opt: { unit?: { model: Model; clip?: string }; hyper?: boolean; pause?: number; maxTime?: number; rand?: Rand; damage?: Map<string, DamageEffectTemplet> } = {},
 ): Promise<EffectSetPreview | undefined> {
   const data = sets.sets[set].get(name);
   if (!data) return undefined;
   const rand = opt.rand ?? defaultRand;
-  const refs = effectSetRefs(data);
+  const refs = effectSetRefs(data, opt.damage);
   const drawer = new XMeshDrawer(r);
   const templets: XMeshTemplet[] = [];
   for (const m of refs.meshes) { const t = players.players[m.player].get(m.name); if (t) templets.push(t); }
@@ -173,12 +187,14 @@ export async function buildEffectSetPreview(
   const xmeshes = new XMeshEngine(players, drawer.resolver, rand);
   xmeshes.onCreate = (inst) => { if (inst.skin) inst.boneMatrix = (n) => drawer.frameMatrix(inst, n); };
   const camera = new CameraShake(rand);
-  const engine = new EffectSetEngine(sets, particleEngine, xmeshes, camera, () => unit.pos);
+  // GetRandomFloat of the owner (sin moves): from the preview's generator
+  const damage = opt.damage ? new DamageEffectEngine(opt.damage, particleEngine, xmeshes, { camera, random: () => (rand() % 32768) / 32768 }) : undefined;
+  const engine = new EffectSetEngine(sets, particleEngine, xmeshes, camera, () => unit.pos, damage);
   const pause = opt.pause ?? 0.6, maxTime = opt.maxTime ?? 8;
   let wait = 0;
   let view = { eye: [0, 150, -1000] as Vec3, lookAt: [0, 100, 0] as Vec3 };
   const pv: EffectSetPreview = {
-    set, name, data, engine, xmeshes, drawer, camera, unit, starts: 0, time: 0, missing,
+    set, name, data, engine, damage, xmeshes, drawer, camera, unit, starts: 0, time: 0, missing,
     shake: { eye: [0, 0, 0], lookAt: [0, 0, 0] },
     particles: {
       engine: particleEngine, objects: [], renderer: new ParticleRenderer(r.device, r.format, r.depthFormat, r.sampleCount),
@@ -186,6 +202,7 @@ export async function buildEffectSetPreview(
     },
     restart() {
       for (const i of [...engine.instances]) engine.stop(i);
+      damage?.clear();
       for (const i of [...xmeshes.instances]) xmeshes.destroy(i);
       for (const s of particleEngine.instances()) particleEngine.destroy(s);
       particleEngine.step(0);
@@ -199,6 +216,7 @@ export async function buildEffectSetPreview(
       pv.time += dt;
       unit.setTime(unit.time + dt);
       engine.step(dt);
+      damage?.step(dt);
       xmeshes.step(dt);
       particleEngine.step(dt);
       pv.shake = camera.update(dt, view.eye, view.lookAt);
@@ -206,7 +224,7 @@ export async function buildEffectSetPreview(
         if (pv.inst && engine.instances.includes(pv.inst)) engine.stop(pv.inst);
         pv.inst = undefined;
         // let what the set left behind (particles without a set, finishing meshes) play out
-        const leftovers = xmeshes.instances.length + particleEngine.instances().length;
+        const leftovers = xmeshes.instances.length + particleEngine.instances().length + (damage?.live.length ?? 0);
         wait += dt;
         if ((leftovers === 0 && wait >= pause) || wait >= pause + 3) { wait = 0; pv.restart(); }
       }

@@ -118,6 +118,10 @@ export class XSkinAnim {
     this.beforeTime = this.currTime;
     this.currTime = Math.min(Math.max(this.trackPosition, 0), this.maxTime);
   }
+  /** CKTDGXSkinAnim::EventTimer: m_fAnimBeforeTime < t <= m_fAnimCurrTime */
+  eventTimer(t: number): boolean {
+    return this.beforeTime < t && this.currTime >= t;
+  }
   frameMove(dt: number): void {
     if (this.state === XAnimState.XAS_PLAYING) {
       this.animEnd = false;
@@ -164,13 +168,15 @@ export class XMeshInstance {
   pos: Vec3;
   posBefore: Vec3;
   readonly angleDegree: Vec3;
-  readonly moveAxisDegree: Vec3;
+  /** m_vMoveAxisAngleDegree (SetMoveAxisAngleDegree) */
+  moveAxisDegree: Vec3;
   manualDirDegree: Vec3;
 
   nowPlayCount = 0;
   readonly maxPlayCount: number;
   nowLifeTime = 0;
-  readonly maxLifeTime: number;
+  /** m_fMaxLifeTime (SetMaxLifeTime) */
+  maxLifeTime: number;
   readonly lightPos: Vec3;
   readonly outLineWide: number;
   readonly lightFlowWide: number;
@@ -256,6 +262,30 @@ export class XMeshInstance {
   }
 
   get alive(): boolean { return this.state !== XMeshState.IS_DIE; }
+  /** CKTDGXMeshPlayer::IsDyingByCrash */
+  get dyingByCrash(): boolean { return this.state === XMeshState.IS_DYING_BY_CRASH; }
+  /** PlayEnd: IS_DIE (the die events are not used) */
+  playEnd(): void { this.state = XMeshState.IS_DIE; }
+
+  /**
+   * EventTimerGlobal (ELSWORD_SHEATH_KNIGHT): m_fGlobalTimeBefore <= t < m_fGlobalTime, or a t
+   * inside the first frame. Needs per-frame simulation (every instance here is).
+   */
+  eventTimerGlobal(t: number): boolean {
+    if (this.globalTimeBefore <= t && this.globalTime > t) return true;
+    return t >= 0 && t < this.elapsed && this.globalTimeBefore - this.elapsed <= t;
+  }
+
+  /** GetDirVec (LOCAL_ROTATE_EFFECT): +X rotated by m_vRotate + m_vRotateLocal */
+  dirVec(): Vec3 {
+    const d = transformPoint(yprDeg(add(this.rotate, this.rotateLocal)), 1, 0, 0);
+    return [d[0], d[1], d[2]];
+  }
+
+  /** GetMatrix().GetRotateDegree() (the skin anim's matrix has the same rotation) */
+  matrixRotateDegree(): Vec3 {
+    return scale(this.matRotate, 1 / DEG);
+  }
 
   /** GetBonePos( name, OUT ): undefined when the frame is unknown (or no frames are attached) */
   bonePosition(name: string): Vec3 | undefined {

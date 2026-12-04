@@ -21,7 +21,7 @@
  *   GET /api/xmeshes?q=        XMeshPlayer templets of the four mesh players (name or mesh name)
  *   GET /api/xmesh/<player>/<name>   one XMeshPlayer templet (JSON)
  *   GET /api/effectsets?q=     CX2EffectSet templets of the UI / game sets (name or effect name)
- *   GET /api/effectset/<ui|game>/<name>   one set with the mesh-player / particle templets it can create
+ *   GET /api/effectset/<ui|game>/<name>   one set with the mesh-player / particle / damage-effect templets it can create
  *                              and a suggested unit (motion file + clip guessed from the set name)
  *   GET /api/world/<id>/particles?game=1   the particle templets its CX2WorldObjectParticle objects use
  *                              (with TRACE / FINAL sequences), { gameMajor: { name: ParticleSequence }, ... }
@@ -41,6 +41,7 @@ import { mappedAssets } from "../shared/engine/massfile.ts";
 import { loadXMeshPlayers, type XMeshPlayers, type XMeshPlayerId } from "../shared/engine/xmeshplayers.ts";
 import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
 import { loadEffectSets, EffectType, type EffectSetId, type EffectSets } from "../shared/engine/effectsets.ts";
+import { damageEffectClosure, loadDamageEffects, type DamageEffects } from "../shared/engine/damageeffects.ts";
 import { classFamily, effectSetFamily, pickEffectSetMotion } from "../shared/engine/effectsetunit.ts";
 import { effectTarget } from "../shared/engine/effectsetsim.ts";
 import { loadModel } from "../shared/render/model.ts";
@@ -197,6 +198,17 @@ function effectSets(): EffectSets {
   }
   return effectSetData;
 }
+let damageEffectData: DamageEffects | undefined;
+/** DamageEffect.lua + DamageEffect_INT.lua (CX2DamageEffect templets) */
+function damageEffects(): DamageEffects {
+  if (!damageEffectData) {
+    const t = performance.now();
+    damageEffectData = loadDamageEffects(createClientLua(assets, { record: false }).host);
+    const e = damageEffectData;
+    console.log(`[server] damage effects: ${e.templets.size} in ${Math.round(performance.now() - t)} ms${e.errors.length ? `, errors: ${JSON.stringify(e.errors)}` : ""}`);
+  }
+  return damageEffectData;
+}
 function searchEffectSets(q: string, limit: number) {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   const out = [];
@@ -235,20 +247,27 @@ async function effectSetJson(set: EffectSetId, name: string) {
   if (!d) return undefined;
   const xm: Record<string, Record<string, unknown>> = { uiMajor: {}, uiMinor: {}, gameMajor: {}, gameMinor: {} };
   const prefs: { system: string; sequence: string }[] = [];
+  const dnames: string[] = [];
   for (const e of d.effects) {
     const t = effectTarget(e.type);
     for (const n of [e.name, e.hyperName].filter(Boolean)) {
       if (t?.kind === "mesh") { const x = xmeshes().players[t.id].get(n); if (x) xm[t.id]![n] = x; }
       else if (t?.kind === "particle") prefs.push({ system: t.id, sequence: n });
+      else if (t?.kind === "damage") dnames.push(n);
     }
   }
+  // the damage effects (with their CREATE / DIE / HIT children), their main meshes and particles
+  const dc = damageEffectClosure(damageEffects().templets, dnames);
+  for (const n of dc.meshes) { const x = xmeshes().players.gameMajor.get(n); if (x) xm.gameMajor![n] = x; }
+  for (const n of dc.particles) prefs.push({ system: "gameMajor", sequence: n });
+  const damage = Object.fromEntries(dc.templets.map((t) => [t.name, t]));
   const family = effectSetFamily(name);
   const motions = family ? familyMotions.get(family) ?? [] : [];
   const pick = pickEffectSetMotion(name, await Promise.all(motions.map(async (file) => ({ file, clips: await motionClips(file) }))));
   const unit = pick && { family: family!, motion: pick.file, clip: pick.clip, motions };
   return {
     set, name, data: d, unit, effectTypes: d.effects.map((e) => EffectType[e.type]),
-    xmeshes: xm, particles: subsetParticleSystems(particles(), prefs),
+    xmeshes: xm, particles: subsetParticleSystems(particles(), prefs), damage, damageMissing: dc.missing,
   };
 }
 

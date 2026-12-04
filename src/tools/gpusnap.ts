@@ -312,7 +312,10 @@ async function snapEffectSet(setName: string): Promise<void> {
   const { effectSetFamily, pickEffectSetMotion, classFamily } = await import("../shared/engine/effectsetunit.ts");
   const { UnitManager } = await import("../shared/engine/unitmanager.ts");
   const { EffectType } = await import("../shared/engine/effectsets.ts");
+  const { loadDamageEffects } = await import("../shared/engine/damageeffects.ts");
   const sets = loadEffectSets(createClientLua(assets, { record: false }).host);
+  // --no-damage: count ET_DAMAGE_EFFECT entries instead of running them
+  const damage = args.includes("--no-damage") ? undefined : loadDamageEffects(createClientLua(assets, { record: false }).host).templets;
   const set = (opt("--set") as "ui" | "game" | undefined) ?? (sets.sets.game.has(setName) ? "game" : "ui");
   const data = sets.sets[set].get(setName);
   if (!data) { console.error(`no effect set ${setName}`); process.exit(1); }
@@ -352,7 +355,7 @@ async function snapEffectSet(setName: string): Promise<void> {
   const pv = await buildEffectSetPreview(r, sets, systems, players, set, setName,
     async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; }, tex,
     async (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
-    { unit: unitModel ? { model: unitModel, clip: clipName } : undefined, hyper: args.includes("--hyper"), pause: 1e9, maxTime: 1e9, rand: msvcRand(Number(opt("--seed") ?? 1)) });
+    { unit: unitModel ? { model: unitModel, clip: clipName } : undefined, hyper: args.includes("--hyper"), pause: 1e9, maxTime: 1e9, damage, rand: msvcRand(Number(opt("--seed") ?? 1)) });
   const secs = Number(opt("--t") ?? 0.5);
   for (let i = 0; i < Math.round(secs * 60); i++) pv!.step(1 / 60);
   const at = (opt("--at") ?? "0,100,0").split(",").map(Number) as [number, number, number];
@@ -364,7 +367,9 @@ async function snapEffectSet(setName: string): Promise<void> {
   writeFileSync(out, encodePng(w, h, px));
   const st = pv!.engine.stats;
   console.log(`${out}: ${set} "${setName}" at ${secs}s (${["ESTT_ANIM", "ESTT_CUSTOM"][data.timerType]}), unit ${unitName ?? "-"}${pv!.unit.clip ? ` clip ${pv!.unit.clip.name} (${pv!.unit.duration.toFixed(2)}s)` : ""}`);
-  console.log(`  effects ${data.effects.length}: created ${st.created}, failed ${st.failed}, damage effects skipped ${st.unsupported}; camera shakes ${st.shakes}/${data.cameraShakes.length}`);
+  console.log(`  effects ${data.effects.length}: created ${st.created} (damage ${st.damage}), failed ${st.failed}, damage effects skipped ${st.unsupported}; camera shakes ${st.shakes}/${data.cameraShakes.length}`);
+  const ds = pv!.damage?.stats;
+  if (ds) console.log(`  damage effects: created ${ds.created} (children ${ds.children}), failed ${ds.failed}, particles ${ds.particles}, shakes ${ds.shakes}, sounds skipped ${ds.sounds}; live ${pv!.damage!.live.map((d) => d.name).join(", ") || "-"}${ds.missing.size ? `; missing ${[...ds.missing].join(", ")}` : ""}`);
   console.log(`  drawn: ${res.meshes} mesh instances, ${res.particles} particles; live ${pv!.xmeshes.instances.length} meshes / ${pv!.particles.engine.instances().length} sequences`);
   for (const [i, e] of data.effects.entries()) console.log(`   ${i}: ${EffectType[e.type]} ${e.name}${e.hyperName ? ` (hyper ${e.hyperName})` : ""} @${e.startTime.toFixed(2)}${e.boneName ? ` bone ${e.boneName}` : ""}${e.trace ? " TRACE" : ""} ${pv!.inst?.created[i] ? "created" : "pending"}`);
   if (st.missing.size) console.log(`  missing templets: ${[...st.missing].join(", ")}`);
