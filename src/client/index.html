@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elsword HK 2014-03-13 · 模型檢視器</title>
+<style>
+  :root { --bg: #1d2026; --panel: #252931; --line: #343a45; --fg: #d8dee9; --dim: #8b93a3; --acc: #e0a84f; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.4 system-ui, "Noto Sans TC", "Microsoft JhengHei", sans-serif; }
+  body { display: grid; grid-template-columns: 320px 1fr; grid-template-rows: 100%; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
+  aside section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  aside h2 { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .06em; color: var(--dim); text-transform: uppercase; }
+  input, select, button { font: inherit; color: var(--fg); background: #1b1e24; border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+  button { cursor: pointer; } button:hover { border-color: var(--acc); }
+  input[type=range] { padding: 0; width: 100%; accent-color: var(--acc); }
+  .row { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+  .row > label { color: var(--dim); min-width: 64px; }
+  .row > .grow { flex: 1; min-width: 0; }
+  #results { flex: 1; overflow: auto; padding: 0; margin: 0; list-style: none; min-height: 120px; }
+  #results li { display: flex; align-items: center; gap: 6px; padding: 3px 12px; cursor: pointer; white-space: nowrap; }
+  #results li:hover { background: #2e333d; }
+  #results li .n { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  #results li .s { color: var(--dim); font-size: 11px; }
+  #results li button { padding: 0 6px; font-size: 11px; visibility: hidden; }
+  #results li:hover button { visibility: visible; }
+  #results li.active { background: #3a3424; }
+  #parts { list-style: none; margin: 0; padding: 0; }
+  #parts li { display: flex; gap: 6px; align-items: center; padding: 2px 0; }
+  #parts li span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #parts li button { padding: 0 6px; font-size: 11px; }
+  main { position: relative; min-width: 0; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #hud { position: absolute; left: 10px; top: 8px; color: var(--dim); font-size: 12px; pointer-events: none; white-space: pre; text-shadow: 0 1px 2px #000; }
+  #msg { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 40px; color: var(--dim); }
+  .tabs { display: flex; gap: 4px; margin-top: 6px; }
+  .tabs button.on { border-color: var(--acc); color: var(--acc); }
+</style>
+</head>
+<body>
+<aside>
+  <section>
+    <h2>搜尋模型 (.x / .y)</h2>
+    <input id="q" class="grow" style="width:100%" placeholder="例如 motion elsword、mesh elsword upbody" autocomplete="off">
+    <div class="tabs" id="kinds">
+      <button data-kind="all" class="on">全部</button><button data-kind="motion">Motion</button><button data-kind="mesh">Mesh</button>
+    </div>
+  </section>
+  <ul id="results"></ul>
+  <section>
+    <h2>場景</h2>
+    <div class="row"><label>主模型</label><span id="mainName" class="grow" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">—</span></div>
+    <ul id="parts"></ul>
+  </section>
+  <section>
+    <h2>動畫</h2>
+    <div class="row"><label>動作</label><select id="clip" class="grow"></select></div>
+    <div class="row"><button id="play">⏸</button><input id="time" class="grow" type="range" min="0" max="1" step="0.001" value="0"><span id="tlabel" style="min-width:76px;text-align:right">0.00s</span></div>
+    <div class="row"><label>速度</label><input id="speed" class="grow" type="range" min="0" max="2" step="0.05" value="1"><span id="slabel" style="min-width:32px">1.0×</span></div>
+  </section>
+  <section>
+    <h2>渲染 (XRenderer.fx)</h2>
+    <div class="row"><label>技法</label><select id="rtype" class="grow">
+      <option>CARTOON_BLACK_EDGE</option><option>CARTOON_COLOR_EDGE</option><option>CARTOON</option>
+      <option>ADD_CARTOON_BLACK_EDGE</option><option>ADD_CARTOON</option><option>REAL_COLOR</option><option>BLACK_EDGE</option>
+    </select></div>
+    <div class="row"><label>卡通貼圖</label><select id="ctex" class="grow">
+      <option>CartoonNormal.bmp</option><option>CartoonFire.BMP</option><option>CartoonGreen.bmp</option><option>CartoonViolet.bmp</option>
+      <option>CartoonCounterLight.bmp</option><option>CartoonDamage.bmp</option><option>CartoonInvincible.bmp</option>
+      <option>CartoonPetrified.bmp</option><option>CartoonSkyBlue.bmp</option><option>CartoonScarlet.bmp</option>
+    </select></div>
+    <div class="row"><label>外框寬</label><input id="outline" class="grow" type="range" min="0" max="5" step="0.1" value="1.2"><span id="olabel" style="min-width:32px">1.2</span></div>
+    <div class="row"><label>剔除</label><select id="cull" class="grow"><option value="ccw">CCW (預設)</option><option value="none">NONE</option><option value="cw">CW</option></select></div>
+    <div class="row"><label>光源</label><input id="light" class="grow" value="300, 300, -500"></div>
+    <div class="row"><button id="reset" class="grow">重設鏡頭</button></div>
+  </section>
+</aside>
+<main>
+  <canvas id="c"></canvas>
+  <div id="hud"></div>
+  <div id="msg"></div>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

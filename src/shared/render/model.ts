@@ -66,6 +66,12 @@ export interface Clip {
 export interface Model {
   /** Parents always precede children. */
   frames: ModelFrame[];
+  /**
+   * XSkinMeshProxy::m_apFrameList order: clientOrder[j] = index into `frames` of the client's
+   * frame j. KSM: file order; D3DX-loaded .x: SetupFrameList (frame, its siblings, then children).
+   * Equipment meshes are bound to the motion skeleton by this index (CopyModelFrameStructure).
+   */
+  clientOrder?: number[];
   meshes: ModelMesh[];
   clips: Clip[];
   /** Bounding sphere from the file when available. */
@@ -98,9 +104,17 @@ function topInfluences(n: number, bones: { vertices: ArrayLike<number>; weights:
     const inf = per[vertexOf(i)] ?? [];
     inf.sort((a, b) => b.w - a.w);
     const used = inf.slice(0, 4);
-    const sum = used.reduce((s, x) => s + x.w, 0);
-    const scale = inf.length > 4 && sum > 0 ? 1 / sum : 1;
-    used.forEach((x, k) => { joints[i * 4 + k] = x.b; weights[i * 4 + k] = x.w * scale; });
+    // XSkinMeshProxy (after ConvertToIndexedBlendedMesh + CloneMeshFVF to XYZB4|LASTBETA_UBYTE4)
+    // stores n-1 weights and XRenderer.fx VS_Skin derives the last as 1 - sum(others).
+    // A vertex no bone influences ends up as index 0 with the derived weight 1.
+    if (!used.length) { weights[i * 4] = 1; continue; }
+    let rest = 1;
+    used.forEach((x, k) => {
+      joints[i * 4 + k] = x.b;
+      const w = k === used.length - 1 ? rest : x.w;
+      weights[i * 4 + k] = w;
+      rest -= w;
+    });
   }
   return { joints, weights };
 }
@@ -163,7 +177,7 @@ export function modelFromKsm(k: KsmFile): Model {
     });
     return { name: s.name ?? "", ticksPerSecond: s.ticksPerSecond, period, playback: s.playbackType, tracks };
   });
-  return { frames, meshes, clips, bounds: { center: k.center, radius: k.maxBoundingRadius } };
+  return { frames, meshes, clips, clientOrder: Array.from(remap), bounds: { center: k.center, radius: k.maxBoundingRadius } };
 }
 
 export function modelFromKme(m: KmeFile): Model {
@@ -251,7 +265,38 @@ export function modelFromX(scene: XScene): Model {
     }
     return { name: set.name, ticksPerSecond: scene.ticksPerSecond, period, playback: 0, tracks };
   });
-  return { frames, meshes, clips };
+  return { frames, meshes, clips, clientOrder: setupFrameListOrder(frames) };
+}
+
+/** XSkinMeshProxy::SetupFrameList order: push frame, recurse into next sibling, then first child. */
+function setupFrameListOrder(frames: ModelFrame[]): number[] {
+  const children: number[][] = frames.map(() => []);
+  const roots: number[] = [];
+  frames.forEach((f, i) => (f.parent < 0 ? roots : children[f.parent]!).push(i));
+  const out: number[] = [];
+  const visit = (list: number[], k: number) => {
+    const f = list[k]!;
+    out.push(f);
+    if (k + 1 < list.length) visit(list, k + 1);
+    if (children[f]!.length) visit(children[f]!, 0);
+  };
+  if (roots.length) visit(roots, 0);
+  return out;
+}
+
+/**
+ * Combined matrices for an equipment model driven by a motion skeleton, as
+ * CKTDGXSkinAnim::CopyModelFrameStructure does: model frame j (client order) takes the skeleton's
+ * frame j combined matrix, for j < skeleton frame count. Remaining frames use the model's own
+ * hierarchy (their combineMatrix is never written by the client; bind pose is the best stand-in).
+ */
+export function attachWorld(part: Model, skeleton: Model, skeletonWorld: Float32Array, out?: Float32Array): Float32Array {
+  const world = combine(part, sampleLocal(part, undefined, 0), undefined, out);
+  const po = part.clientOrder ?? part.frames.map((_, i) => i);
+  const so = skeleton.clientOrder ?? skeleton.frames.map((_, i) => i);
+  const n = Math.min(po.length, so.length);
+  for (let j = 0; j < n; j++) world.set(skeletonWorld.subarray(so[j]! * 16, so[j]! * 16 + 16), po[j]! * 16);
+  return world;
 }
 
 function emptyTrack(): KeyTrack { return { times: new Float32Array(0), values: new Float32Array(0) }; }

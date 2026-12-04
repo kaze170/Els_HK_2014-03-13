@@ -1,0 +1,346 @@
+/**
+ * Browser model viewer: KSM / KME / .x meshes from data/*.kom, rendered with the XRenderer port.
+ * A "main" model supplies the skeleton + animation sets (usually Motion_*.x); "parts" are equipment
+ * meshes bound to that skeleton by client frame index (CKTDGXSkinAnim::CopyModelFrameStructure).
+ * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>.
+ */
+import { decodeImage } from "../shared/formats/image.ts";
+import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
+import type { Vec3 } from "../shared/render/math.ts";
+import { attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const canvas = $<HTMLCanvasElement>("c");
+const hud = $<HTMLDivElement>("hud");
+const msg = $<HTMLDivElement>("msg");
+
+function fail(text: string): never {
+  msg.style.display = "flex";
+  msg.textContent = text;
+  throw new Error(text);
+}
+
+if (!navigator.gpu) fail("這個瀏覽器不支援 WebGPU（請使用新版 Chrome / Edge，或在 Firefox / Safari 開啟 WebGPU）。");
+const adapter = (await navigator.gpu.requestAdapter()) ?? fail("找不到 WebGPU adapter。");
+const device = await adapter.requestDevice({ requiredFeatures: adapter.features.has("texture-compression-bc") ? ["texture-compression-bc"] : [] });
+device.lost.then((i) => fail(`WebGPU device lost: ${i.message}`));
+const format = navigator.gpu.getPreferredCanvasFormat();
+const ctx = canvas.getContext("webgpu")!;
+ctx.configure({ device, format, alphaMode: "opaque" });
+const renderer = new XRenderer(device, format);
+
+// ---------------------------------------------------------------------------
+// assets
+
+const bytesCache = new Map<string, Promise<Uint8Array | undefined>>();
+function fetchAsset(name: string): Promise<Uint8Array | undefined> {
+  const k = name.toUpperCase();
+  let p = bytesCache.get(k);
+  if (!p) {
+    p = fetch(`/asset/${encodeURIComponent(name)}`).then(async (r) => (r.ok ? new Uint8Array(await r.arrayBuffer()) : undefined));
+    bytesCache.set(k, p);
+  }
+  return p;
+}
+
+const texCache = new Map<string, Promise<GPUTexture | undefined>>();
+function loadTexture(name: string): Promise<GPUTexture | undefined> {
+  const k = name.toUpperCase();
+  let p = texCache.get(k);
+  if (!p) {
+    p = (async () => {
+      const b = await fetchAsset(name);
+      if (!b) return undefined;
+      try {
+        const img = decodeImage(b);
+        if (img.kind === "encoded") {
+          const bmp = await createImageBitmap(new Blob([b as BlobPart], { type: img.mime }));
+          const t = device.createTexture({ size: [bmp.width, bmp.height], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+          device.queue.copyExternalImageToTexture({ source: bmp }, { texture: t }, [bmp.width, bmp.height]);
+          return t;
+        }
+        return renderer.texture(img as TextureSource);
+      } catch (e) {
+        console.warn("texture", name, e);
+        return undefined;
+      }
+    })();
+    texCache.set(k, p);
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// scene
+
+interface Loaded { name: string; model: Model; gpu: GpuModel; order: number[]; world: Float32Array }
+let main: Loaded | undefined;
+let parts: Loaded[] = [];
+let clipIndex = 0;
+let playing = true;
+let speed = 1;
+let seconds = 0;
+const param: RenderParam = unitViewerRenderParam();
+let cartoonName = "CartoonNormal.bmp";
+
+async function build(name: string): Promise<Loaded> {
+  const bytes = (await fetchAsset(name)) ?? fail(`找不到 ${name}`);
+  const model = await loadModel(bytes);
+  const names = new Set<string>();
+  for (const m of model.meshes) for (const mat of m.materials) if (mat.texture) names.add(mat.texture);
+  const tex = new Map<string, GPUTexture | undefined>();
+  await Promise.all([...names].map(async (n) => tex.set(n.toUpperCase(), await loadTexture(n))));
+  const gpu = renderer.upload(model, (n) => tex.get(n.toUpperCase()), param);
+  return { name, model, gpu, order: skinMeshDrawOrder(model), world: new Float32Array(model.frames.length * 16) };
+}
+
+async function setCartoon(name: string) {
+  const t = await loadTexture(name);
+  if (t) renderer.setCartoonTexture(t);
+  cartoonName = name;
+}
+
+async function rebuildAll() {
+  const names = [main?.name, ...parts.map((p) => p.name)];
+  if (main) renderer.destroy(main.gpu);
+  parts.forEach((p) => renderer.destroy(p.gpu));
+  main = names[0] ? await build(names[0]) : undefined;
+  parts = await Promise.all(names.slice(1).map((n) => build(n!)));
+}
+
+async function setMain(name: string) {
+  status(`載入 ${name} …`);
+  const l = await build(name);
+  if (main) renderer.destroy(main.gpu);
+  main = l;
+  clipIndex = Math.min(clipIndex, Math.max(0, l.model.clips.length - 1));
+  const keep = new URLSearchParams(location.hash.slice(1)).get("c");
+  const byName = keep ? l.model.clips.findIndex((c) => c.name === keep) : -1;
+  clipIndex = byName >= 0 ? byName : 0;
+  seconds = 0;
+  fillClips();
+  fitCamera();
+  refreshScene();
+  status("");
+}
+
+async function addPart(name: string) {
+  if (!main) return setMain(name);
+  status(`載入部件 ${name} …`);
+  parts.push(await build(name));
+  refreshScene();
+  status("");
+}
+
+function removePart(i: number) {
+  renderer.destroy(parts[i]!.gpu);
+  parts.splice(i, 1);
+  refreshScene();
+}
+
+function currentClip() { return main?.model.clips[clipIndex]; }
+
+function pose() {
+  if (!main) return;
+  const clip = currentClip();
+  const local = sampleLocal(main.model, clip, clip ? clipTicks(clip, seconds) : 0);
+  combine(main.model, local, undefined, main.world);
+  renderer.pose(main.gpu, main.world);
+  for (const p of parts) {
+    attachWorld(p.model, main.model, main.world, p.world);
+    renderer.pose(p.gpu, p.world);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// camera
+
+const cam = { center: [0, 0, 0] as Vec3, distance: 300, yaw: 0, pitch: 0.15 };
+function fitCamera() {
+  if (!main) return;
+  pose();
+  const b = poseBounds(main.model, main.world, deform, main.order);
+  cam.center = b.center;
+  cam.distance = (b.radius / Math.sin(Math.PI / 8)) * 1.05;
+  cam.yaw = 0;
+  cam.pitch = 0.15;
+}
+
+let drag: { x: number; y: number; button: number } | undefined;
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+canvas.addEventListener("pointerdown", (e) => { drag = { x: e.clientX, y: e.clientY, button: e.shiftKey ? 2 : e.button }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointerup", () => (drag = undefined));
+canvas.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.button === 0) {
+    cam.yaw -= dx * 0.01;
+    cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.01));
+  } else {
+    // pan in the view plane
+    const s = cam.distance * 0.0015;
+    const right: Vec3 = [Math.cos(cam.yaw), 0, -Math.sin(cam.yaw)];
+    cam.center = [cam.center[0] - right[0] * dx * s, cam.center[1] + dy * s, cam.center[2] - right[2] * dx * s];
+  }
+});
+canvas.addEventListener("wheel", (e) => { e.preventDefault(); cam.distance *= Math.exp(e.deltaY * 0.001); }, { passive: false });
+
+// ---------------------------------------------------------------------------
+// frame loop
+
+let depth: GPUTexture | undefined;
+let last = performance.now();
+let fps = 0;
+function frame(now: number) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  fps = fps * 0.95 + (dt > 0 ? 1 / dt : 0) * 0.05;
+  const clip = currentClip();
+  if (playing && clip) seconds += dt * speed;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h || !depth) {
+    canvas.width = w; canvas.height = h;
+    depth?.destroy();
+    depth = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+  }
+  pose();
+  const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
+  const enc = device.createCommandEncoder();
+  const pass = enc.beginRenderPass({
+    colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 40 / 255, g: 44 / 255, b: 52 / 255, a: 1 } }],
+    depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
+  });
+  const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
+  renderer.drawScene(pass, items, vp);
+  pass.end();
+  device.queue.submit([enc.finish()]);
+  updateTimeUi();
+  hud.textContent = main
+    ? `${main.name}${parts.length ? ` + ${parts.length} 部件` : ""}\n骨架 ${main.model.frames.length} · 網格 ${main.order.length}/${main.model.meshes.length} · ${param.renderType} · ${fps.toFixed(0)} fps`
+    : "從左側選擇模型";
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------------
+// UI
+
+const q = $<HTMLInputElement>("q");
+const results = $<HTMLUListElement>("results");
+let kind = "all";
+let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function runSearch() {
+  const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
+  const list = (await r.json()) as { name: string; size: number }[];
+  results.replaceChildren(...list.map((e) => {
+    const li = document.createElement("li");
+    li.title = `${e.name} · 點擊：設為主模型`;
+    if (main && e.name === main.name) li.className = "active";
+    const n = document.createElement("span"); n.className = "n"; n.textContent = e.name;
+    const s = document.createElement("span"); s.className = "s"; s.textContent = `${Math.round(e.size / 1024)}K`;
+    const add = document.createElement("button"); add.textContent = "+部件"; add.title = "掛到目前骨架上（依 frame 索引綁定）";
+    add.onclick = (ev) => { ev.stopPropagation(); void addPart(e.name).then(saveHash); };
+    li.append(n, s, add);
+    li.onclick = () => void setMain(e.name).then(saveHash).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
+}
+q.addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 150); });
+for (const b of $<HTMLDivElement>("kinds").querySelectorAll("button")) {
+  b.addEventListener("click", () => {
+    kind = b.dataset.kind!;
+    for (const x of $<HTMLDivElement>("kinds").querySelectorAll("button")) x.classList.toggle("on", x === b);
+    void runSearch();
+  });
+}
+
+const clipSel = $<HTMLSelectElement>("clip");
+function fillClips() {
+  const clips = main?.model.clips ?? [];
+  clipSel.replaceChildren(...clips.map((c, i) => new Option(`${c.name}  (${(c.period / c.ticksPerSecond).toFixed(2)}s)`, String(i))));
+  clipSel.value = String(clipIndex);
+  clipSel.disabled = !clips.length;
+}
+clipSel.addEventListener("change", () => { clipIndex = +clipSel.value; seconds = 0; saveHash(); });
+
+const playBtn = $<HTMLButtonElement>("play");
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? "⏸" : "▶"; };
+const time = $<HTMLInputElement>("time");
+const tlabel = $<HTMLSpanElement>("tlabel");
+time.addEventListener("input", () => {
+  const c = currentClip();
+  if (!c) return;
+  seconds = (+time.value * c.period) / c.ticksPerSecond;
+  playing = false; playBtn.textContent = "▶";
+});
+function updateTimeUi() {
+  const c = currentClip();
+  if (!c || c.period <= 0) { tlabel.textContent = "—"; return; }
+  const t = clipTicks(c, seconds);
+  if (document.activeElement !== time) time.value = String(t / c.period);
+  tlabel.textContent = `${(t / c.ticksPerSecond).toFixed(2)} / ${(c.period / c.ticksPerSecond).toFixed(2)}s`;
+}
+const speedIn = $<HTMLInputElement>("speed");
+speedIn.addEventListener("input", () => { speed = +speedIn.value; $<HTMLSpanElement>("slabel").textContent = `${speed.toFixed(2)}×`; });
+
+function applyParam() {
+  for (const l of main ? [main, ...parts] : []) { l.gpu.param = param; renderer.prepare(l.gpu); }
+}
+$<HTMLSelectElement>("rtype").addEventListener("change", (e) => { param.renderType = (e.target as HTMLSelectElement).value as RenderType; applyParam(); });
+$<HTMLSelectElement>("cull").addEventListener("change", (e) => { param.cullMode = (e.target as HTMLSelectElement).value as CullMode; applyParam(); });
+const outline = $<HTMLInputElement>("outline");
+outline.addEventListener("input", () => { param.outlineWidth = +outline.value; $<HTMLSpanElement>("olabel").textContent = outline.value; });
+$<HTMLInputElement>("light").addEventListener("change", (e) => {
+  const v = (e.target as HTMLInputElement).value.split(/[\s,]+/).map(Number);
+  if (v.length === 3 && v.every(Number.isFinite)) param.lightPos = v as Vec3;
+});
+$<HTMLSelectElement>("ctex").addEventListener("change", async (e) => {
+  await setCartoon((e.target as HTMLSelectElement).value);
+  await rebuildAll(); // material bind groups capture the stage-1 texture
+  refreshScene();
+});
+$<HTMLButtonElement>("reset").onclick = fitCamera;
+
+function refreshScene() {
+  $<HTMLSpanElement>("mainName").textContent = main?.name ?? "—";
+  const ul = $<HTMLUListElement>("parts");
+  ul.replaceChildren(...parts.map((p, i) => {
+    const li = document.createElement("li");
+    const s = document.createElement("span"); s.textContent = `＋ ${p.name}`; s.title = p.name;
+    const b = document.createElement("button"); b.textContent = "移除"; b.onclick = () => { removePart(i); saveHash(); };
+    li.append(s, b);
+    return li;
+  }));
+}
+
+function status(t: string) {
+  msg.style.display = t ? "flex" : "none";
+  msg.textContent = t;
+}
+
+function saveHash() {
+  const h = new URLSearchParams();
+  if (main) h.set("m", main.name);
+  if (parts.length) h.set("p", parts.map((p) => p.name).join(","));
+  const c = currentClip();
+  if (c) h.set("c", c.name);
+  history.replaceState(null, "", `#${h.toString()}`);
+}
+
+// ---------------------------------------------------------------------------
+// boot
+
+await setCartoon(cartoonName);
+const h = new URLSearchParams(location.hash.slice(1));
+q.value = h.get("m") ? "" : "motion elsword";
+void runSearch();
+if (h.get("m")) {
+  await setMain(h.get("m")!);
+  for (const p of (h.get("p") ?? "").split(",").filter(Boolean)) await addPart(p);
+} else {
+  await setMain("Motion_Elsword_SwordMan.x");
+  saveHash();
+}
+requestAnimationFrame(frame);

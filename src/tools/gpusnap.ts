@@ -1,0 +1,41 @@
+/**
+ * Render a mesh with the WebGPU XRenderer port (headless Dawn) to PNG.
+ *   bun src/tools/gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]
+ */
+import { writeFileSync } from "node:fs";
+import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
+import { KomAssets } from "../node/komassets.ts";
+import { encodePng } from "../node/png.ts";
+import { decodeImage } from "../shared/formats/image.ts";
+import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type RenderType } from "../shared/render/gpu.ts";
+import { clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder } from "../shared/render/model.ts";
+
+const args = process.argv.slice(2);
+const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
+const name = args.find((a, i) => !a.startsWith("--") && (i === 0 || !args[i - 1]!.startsWith("--")));
+if (!name) { console.error("usage: gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]"); process.exit(1); }
+const device = await headlessDevice();
+if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
+device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
+const assets = new KomAssets();
+const model = await loadModel(assets.read(name) ?? (console.error(`not found: ${name}`), process.exit(1)));
+const clipArg = opt("--clip");
+const clipIdx = clipArg === undefined ? 0 : /^\d+$/.test(clipArg) ? +clipArg : model.clips.findIndex((c) => c.name.toLowerCase() === clipArg.toLowerCase());
+const clip = model.clips[clipIdx];
+const [w, h] = (opt("--size") ?? "512x512").split("x").map(Number) as [number, number];
+const r = new XRenderer(device, "rgba8unorm");
+r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+const param = { ...unitViewerRenderParam(), renderType: (opt("--type") ?? "CARTOON_BLACK_EDGE") as RenderType };
+const g = r.upload(model, (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, param);
+const world = combine(model, sampleLocal(model, clip, clip ? clipTicks(clip, Number(opt("--t") ?? 0)) : 0));
+const order = skinMeshDrawOrder(model);
+r.pose(g, world);
+const b = poseBounds(model, world, deform, order);
+const fov = Math.PI / 4;
+const vp = orbitViewProj(b.center, (b.radius / Math.sin(fov / 2)) * 1.05, (Number(opt("--yaw") ?? 0) * Math.PI) / 180, 0.15, w / h, fov);
+const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => r.draw(pass, g, vp, order));
+const out = opt("--out") ?? `${name.replace(/\.[^.]+$/, "")}.gpu.png`;
+writeFileSync(out, encodePng(w, h, px));
+console.log(`${out}: ${param.renderType}, meshes ${order.length}/${model.meshes.length}`);
+device.destroy();
+process.exit(0);

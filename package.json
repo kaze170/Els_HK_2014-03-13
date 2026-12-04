@@ -16,11 +16,13 @@
     "lua:run": "bun src/tools/runscripts.ts",
     "lua:scan": "bun src/tools/luascan.ts",
     "dev": "bun run src/server/main.ts",
-    "snapshot": "bun src/tools/snapshot.ts"
+    "snapshot": "bun src/tools/snapshot.ts",
+    "gpusnap": "bun src/tools/gpusnap.ts"
   },
   "devDependencies": {
-    "typescript": "7.1.0-beta",
+    "@types/bun": "latest",
     "@webgpu/types": "latest",
-    "@types/bun": "latest"
+    "typescript": "7.1.0-beta",
+    "webgpu": "0.6.2"
   }
 }
