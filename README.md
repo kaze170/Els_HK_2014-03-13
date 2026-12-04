@@ -1,0 +1,24 @@
+# Elsword HK 2014‑03‑13: TypeScript / Bun / WebGPU
+
+A faithful rewrite of the Elsword Hong Kong client (build V4.0313.7). It reads the original
+`data/*.kom` archives directly. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design
+and the verification strategy.
+
+```sh
+bun install
+bun run dev          # model viewer on http://0.0.0.0:3000 (WebGPU browser required)
+bun test             # unit and fixture tests (GPU tests need a WebGPU adapter, see tools/gpu/README.md)
+bun run typecheck
+```
+
+Useful tools:
+
+```sh
+bun src/tools/gpusnap.ts Motion_Elsword_SwordMan.x --clip Wait --items 1,2,3,4,5,6,128000 --out elsword.png
+bun src/tools/imagesweep.ts                      # decode every texture straight from the archives
+bun src/tools/extract.ts --ext lua,tet,xet --out assets/raw
+bun src/tools/runscripts.ts                      # run every client script on the Lua VM
+bun test/kac/compare.ts                          # _OptimizeKeys vs x2.exe (needs: pip install unicorn pefile capstone)
+```
+
+Viewer URLs keep their state in the hash: `#m=<main model>&p=<part>,…&i=<item id>,…&c=<clip>`.
