@@ -6,6 +6,7 @@
  *   decl g_pMain, StringID_def.lua.
  */
 import { bindings, EngineObject, LuaHost, type AssetSource, type LuaHostOptions } from "./luahost.ts";
+import { MassFileMapping } from "./massfile.ts";
 
 /** Globals that are bound to a specific dialog/world/game instance rather than a singleton. */
 const CONTEXT_GLOBALS = new Set([
@@ -16,6 +17,8 @@ const CONTEXT_GLOBALS = new Set([
 export interface ClientLua {
   host: LuaHost;
   objects: Map<string, EngineObject>;
+  /** KGCMassFileManager mapping registered by MassFileMappingList_HK.lua (apply with mappedAssets). */
+  mapping: MassFileMapping;
 }
 
 export function createClientLua(assets: AssetSource, options: LuaHostOptions = {}, declareContext = false): ClientLua {
@@ -31,10 +34,11 @@ export function createClientLua(assets: AssetSource, options: LuaHostOptions = {
     objects.set(name, obj);
     host.decl(name, obj);
   }
+  const mapping = new MassFileMapping(host);
   // CX2Main::LoadLuaEnum
   host.loadLuaTinker("Enum.lua");
   host.loadLuaTinker("DungeonEnum.lua");
   host.loadLuaTinker("MassFileMappingList_HK.lua");
   host.loadLuaTinker("StringID_def.lua");
-  return { host, objects };
+  return { host, objects, mapping };
 }

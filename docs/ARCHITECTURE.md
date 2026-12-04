@@ -31,11 +31,11 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access) and `unitmanager` (CX2UnitManager data loaders). |
-| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), and `raster` (CPU reference rasterizer). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
-| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>`, `/api/search`, `/api/items`, and `/api/item/<id>`. |
-| `src/client/` | WebGPU model viewer (search, equipment, items, clips, XRenderer techniques). State lives in the URL hash. |
+| `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, and `/api/world/<id>`. |
+| `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, and whole worlds. State lives in the URL hash. |
 | `src/tools/` | CLIs: `extract`, `inventory`, `imagesweep`, `gpusnap`, `snapshot`, `runscripts`, `luascan`, and `bindings`. |
 | `tools/` | Python oracles that run the original DLLs and `x2.exe` code under Unicorn (see *Verification*). |
 | `test/` | `bun test` suites (no network or oracles needed), plus `test/x` and `test/kac` differential drivers that do need the oracles. |
@@ -73,6 +73,19 @@ the stack is the last argument; numeric strings count as numbers, `true` is not 
 - **NPC models.** The templet's `MOTION` key is only read by X2TOOL builds (it differs from the
   real model for 181 NPCs). `npcMotion()` runs the NPC's own script and reads `INIT_MOTION`, as
   `CX2GUNPC::InitMotion` does. The model gets `{AniXET, ChangeTexXET}` and no anim XET.
+- **Worlds (`world.ts`, `linemap.ts`).** `WorldManager.load()` runs `WorldData.lua`
+  (`AddWorldData_LUA`; the first entry with an ID wins). `openWorld()` runs the world script on
+  the shared state with `g_pWorld` bound, as `CX2World::OpenScriptFile` does. It records every
+  `CreateObject*` result (mesh, skin mesh, sky dome, world layer, particle, light flow, lens
+  flare) with its RenderParam, plus light, fog, projection, BGM, and the line map
+  (`CKTDGLineMap::LoadLineMap`). HK lacks `LINKED_LINE`, so a line with `LINE_DEPTH` ≠ 0 is
+  rejected. Walls take a line index (`FIX_LINE_TYPE_WALL`): the tool-written `LINE_NUM` equals
+  the index on every shipped map. `drawState()` folds world colour, fog, and UV scroll into the
+  per-object draw constants.
+- **Mass-file mapping (`massfile.ts`).** `MassFileMappingList_HK.lua` registers time-windowed
+  renames (`KGCMassFileManager`), mostly HK advert boards. `resolve()` applies the windows active
+  at the build date (2014-03-13). A later index wins, and targets must exist. `mappedAssets()`
+  wraps an asset source with the result. `createClientLua` returns the mapping.
 - **Strings.** `formats/ess.ts` reads `General.ess` (UTF-16LE, XOR 16 per line,
   `CKTDXStringTable::LoadStringTable`) for `GET_STRING`.
 
@@ -115,11 +128,32 @@ WGSL port of `XRenderer.fx`:
 - Skinning: four-weight skinning from a storage-buffer palette.
 - Cartoon ramp: u = v = `dot(N, normalize(L))`, sampled with a POINT, U-clamped sampler.
 - Outline: extruded back faces (N·width, CW cull).
-- D3D9 defaults: CCW cull, LESSEQUAL depth, and a NULL texture reads white.
+- D3D9 defaults: CCW cull and LESSEQUAL depth.
+- A NULL stage-0 texture (no file name, or a file that did not load) skips `SetTexture`, so the
+  subset samples whatever stage 0 still holds, normally the previous subset's texture. Several
+  village meshes depend on this: their second, untextured subset repeats the first. The renderer
+  tracks the last bound texture; with nothing bound yet it reads white.
 - Stage 0 can be redirected per draw (XET); bind groups are cached per resolved texture.
+- Fog (`SetFog` constants: distance and height terms, density, F.w negated for skinned
+  meshes), D3DBLEND factors, alpha test, z flags, and the stage-0 UV offset come from RenderParam.
+- `instance()` shares one upload between placements, each with its own constants and palette.
 
 D3DX row-major matrices upload unchanged, because the same memory read as column-major is the
-column-vector form. Fog is not ported yet.
+column-vector form.
+
+### World scene (`render/world.ts`)
+- Object matrix: `S · RotationYawPitchRoll(r.y, r.x, r.z) · T`. Skin meshes play `anims[0]` at
+  `fAnimSpeed`.
+- Order (`CKTDGManager`): objects in `MapLayerGroup(layer)`. The non-alpha set (not alpha, or
+  force-layer such as sky domes) is drawn first, sorted by layer, then the `RENDER_HINT`
+  ordering (XMESH before XSKINMESH, render type, no fog before fog), then camera distance
+  ascending. The alpha set follows, sorted by layer and distance descending. Distance is
+  measured to the bounding-sphere centre.
+- Sky domes drop the view translation (`SetViewTrace`), or only x/z, and rotate at
+  `rotationSpeed` °/s.
+- Projection: FovLH(π / perspective) with the world's near and far. The default camera is the
+  start line's absolute line-map camera, or `NomalTrackingCamera` at zoom 0 (distance 1200,
+  height 200) on the line closest to the map centre.
 
 ## Verification
 
@@ -134,6 +168,7 @@ column-vector form. Fog is not ported yet.
 | Textures | — | 55,385 / 55,387 decode. The two failures are 0-byte files in the shipped data. |
 | Item.kim | Struct layout from `X2Item_Preprocessing.inl` | 57,106 items consistent: sorted IDs, in-range offsets, and set → item references |
 | Unit / NPC scripts | `CX2UnitManager` source | 55 unit templets, 1,847 NPCs (3 duplicate IDs rejected), 1,743 stats, 8 extra abilities, no script errors. 1,751 NPC scripts give an `INIT_MOTION`; 20 scripts are not shipped and 6 PvP bots have none. |
+| World scripts | `CX2World` / `CKTDGLineMap` source | 539 / 550 WorldData entries open (11 scripts not shipped); 17,507 objects, 18,457 lines, no unbound engine calls; tool `LINE_NUM` = line index on every map (`test/engine/world.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -157,9 +192,10 @@ Oracle notes (Unicorn, 32-bit):
   - There is no coroutine or io library.
 - **Bindings:** 5 of about 125 global `def`s are recovered and 436 methods are stubs. `XUF_*`
   is not located yet.
-- **Render:** Fog, the particle and effect systems (TET is parsed, not played), XET multi-texture
+- **Render:** The particle and effect systems (TET is parsed, not played), XET multi-texture
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`), and NPC scale / `ADD_ROTATE_*` are
-  not done.
-- **Data managers:** Items, units and NPCs are done. Skill, dungeon and quest templets still load
+  not done. Worlds lack world layers (2D overlays), billboards, particles, light flows, and lens
+  flares: these are loaded but not drawn. No frustum culling.
+- **Data managers:** Items, units, NPCs and worlds are done. Skill, dungeon and quest templets still load
   only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`
   are not implemented.

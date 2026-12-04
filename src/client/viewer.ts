@@ -2,12 +2,15 @@
  * Browser model viewer: KSM / KME / .x meshes from data/*.kom, rendered with the XRenderer port.
  * A "main" model supplies the skeleton + animation sets (usually Motion_*.x); "parts" are equipment
  * meshes bound to that skeleton by client frame index (CKTDGXSkinAnim::CopyModelFrameStructure).
- * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>.
+ * State lives in the URL hash: #m=<main>&p=<part>,<part>&c=<clip>, #n=<npc id>, or #w=<world id>.
+ * World mode (地圖 tab) draws a CX2World from /api/world/<id> with render/world.ts.
  */
 import { decodeImage } from "../shared/formats/image.ts";
 import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from "../shared/formats/xet.ts";
 import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
+import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
+import type { World, WorldData } from "../shared/engine/world.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -131,6 +134,7 @@ async function rebuildAll() {
 
 async function setMain(name: string, xet?: XetNames, npc?: Loaded["npc"]) {
   status(`載入 ${name} …`);
+  leaveWorld();
   const l = await build(name, xet);
   l.npc = npc;
   if (main) renderer.destroy(main.gpu);
@@ -147,7 +151,7 @@ async function setMain(name: string, xet?: XetNames, npc?: Loaded["npc"]) {
 }
 
 async function addPart(name: string, opts: { item?: number; xet?: XetNames; attach?: Omit<Attach, "clip"> & { aniName?: string } } = {}) {
-  if (!main) return setMain(name);
+  if (!main || world) return setMain(name);
   status(`載入部件 ${name} …`);
   const l = await build(name, opts.xet);
   l.item = opts.item;
@@ -250,22 +254,90 @@ function frame(now: number) {
     depth?.destroy();
     depth = device.createTexture({ size: [w, h], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
   }
-  pose();
+  if (!world) pose();
   const vp = orbitViewProj(cam.center, cam.distance, cam.yaw, cam.pitch, w / h);
+  if (world && playing) worldTime += dt * speed;
   const enc = device.createCommandEncoder();
   const pass = enc.beginRenderPass({
     colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 40 / 255, g: 44 / 255, b: 52 / 255, a: 1 } }],
     depthStencilAttachment: { view: depth.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1 },
   });
-  const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
-  renderer.drawScene(pass, items, vp);
+  let drawn = 0;
+  if (world) {
+    world.scene.update(worldTime);
+    const wc = orbitWorldCamera(world.scene.world, w / h, cam.center, cam.distance, cam.yaw, cam.pitch);
+    drawn = drawWorld(pass, renderer, world.scene, wc).drawn;
+  } else {
+    const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
+    renderer.drawScene(pass, items, vp);
+  }
   pass.end();
   device.queue.submit([enc.finish()]);
+  if (world) {
+    tlabel.textContent = `${worldTime.toFixed(1)}s`;
+    const sk = Object.entries(world.scene.skipped).map(([k, v]) => `${k} ${v}`).join(" · ");
+    hud.textContent = `${world.data.worldName} · ${world.data.dataFileName} (#${world.data.worldID})\n物件 ${world.scene.items.length} · 繪製 ${drawn} · 線段 ${world.scene.world.lineMap?.lines.length ?? 0} · ${fps.toFixed(0)} fps`
+      + (sk ? `\n未繪製：${sk}` : "") + (world.scene.missing.length ? `\n缺少：${world.scene.missing.join(", ")}` : "")
+      + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`;
+    requestAnimationFrame(frame);
+    return;
+  }
   updateTimeUi();
   hud.textContent = main
     ? `${main.name}${parts.length ? ` + ${parts.length} 部件` : ""}\n骨架 ${main.model.frames.length} · 網格 ${main.order.length}/${main.model.meshes.length} · ${param.renderType} · ${fps.toFixed(0)} fps`
     : "從左側選擇模型";
   requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------------------
+// world mode
+
+let world: { data: WorldData; scene: WorldScene } | undefined;
+let worldTime = 0;
+
+function resetWorldCamera() {
+  if (!world) return;
+  const c = worldCamera(world.scene.world, canvas.clientWidth / Math.max(1, canvas.clientHeight));
+  Object.assign(cam, orbitFromEye(c.eye, c.lookAt));
+}
+
+function leaveWorld() {
+  world?.scene.destroy();
+  world = undefined;
+}
+
+/** CX2WorldManager::CreateWorld(id), run on the server; meshes and textures streamed from /asset. */
+async function loadWorld(id: number) {
+  status(`載入地圖 #${id} …`);
+  const r = await fetch(`/api/world/${id}`);
+  if (!r.ok) return status(`地圖 #${id} 載入失敗 (${r.status})`);
+  const w = JSON.parse(await r.text(), (_k, v) => (v && typeof v === "object" && "$map" in v ? new Map(v.$map) : v)) as World;
+  if (!w.ok) return status(`地圖腳本 ${w.data.dataFileName} 執行失敗`);
+  const scene = await buildWorldScene(renderer, w,
+    async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
+    (n) => loadTexture(n));
+  leaveWorld();
+  world = { data: w.data, scene };
+  worldTime = 0;
+  resetWorldCamera();
+  $<HTMLSpanElement>("mainName").textContent = `地圖 · ${w.data.worldName}`;
+  saveHash();
+  status("");
+}
+
+async function runWorldSearch() {
+  const r = await fetch(`/api/worlds?q=${encodeURIComponent(q.value)}&limit=600`);
+  const list = (await r.json()) as WorldData[];
+  results.replaceChildren(...list.map((w) => {
+    const li = document.createElement("li");
+    li.title = `#${w.worldID} ${w.worldName}\n${w.dataFileName}\n點擊：載入地圖（拖曳旋轉、右鍵/Shift 平移、滾輪縮放）`;
+    if (world?.data.worldID === w.worldID) li.className = "active";
+    const a = document.createElement("span"); a.className = "n"; a.textContent = w.dataFileName.replace(/\.lua$/i, "");
+    const b = document.createElement("span"); b.className = "s"; b.textContent = String(w.worldID);
+    li.append(a, b);
+    li.onclick = () => void loadWorld(w.worldID).then(() => { for (const x of results.children) x.classList.toggle("active", x === li); });
+    return li;
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +422,7 @@ async function runNpcSearch() {
 async function runSearch() {
   if (kind === "item") return runItemSearch();
   if (kind === "npc") return runNpcSearch();
+  if (kind === "world") return runWorldSearch();
   const r = await fetch(`/api/search?q=${encodeURIComponent(q.value)}&kind=${kind}&limit=400`);
   const list = (await r.json()) as { name: string; size: number }[];
   results.replaceChildren(...list.map((e) => {
@@ -419,7 +492,7 @@ $<HTMLSelectElement>("ctex").addEventListener("change", async (e) => {
   await rebuildAll(); // material bind groups capture the stage-1 texture
   refreshScene();
 });
-$<HTMLButtonElement>("reset").onclick = fitCamera;
+$<HTMLButtonElement>("reset").onclick = () => (world ? resetWorldCamera() : fitCamera());
 
 function refreshScene() {
   $<HTMLSpanElement>("mainName").textContent = main ? (main.npc ? `${main.npc.name} · ${main.name}` : main.name) : "—";
@@ -440,6 +513,11 @@ function status(t: string) {
 
 function saveHash() {
   const h = new URLSearchParams();
+  if (world) {
+    h.set("w", String(world.data.worldID));
+    history.replaceState(null, "", `#${h.toString()}`);
+    return;
+  }
   if (main?.npc) h.set("n", String(main.npc.id));
   else if (main) h.set("m", main.name);
   const plain = parts.filter((p) => p.item === undefined);
@@ -458,7 +536,12 @@ await setCartoon(cartoonName);
 const h = new URLSearchParams(location.hash.slice(1));
 q.value = h.get("m") || h.get("n") ? "" : "motion elsword";
 void runSearch();
-if (h.get("m") || h.get("n")) {
+if (h.get("w")) {
+  for (const b of document.querySelectorAll<HTMLButtonElement>("#kinds button")) b.classList.toggle("on", b.dataset.kind === "world");
+  kind = "world";
+  void runSearch();
+  await loadWorld(Number(h.get("w")));
+} else if (h.get("m") || h.get("n")) {
   if (h.get("n")) await loadNpc(Number(h.get("n")));
   else await setMain(h.get("m")!);
   for (const p of (h.get("p") ?? "").split(",").filter(Boolean)) await addPart(p);

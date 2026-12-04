@@ -15,7 +15,11 @@
  *    cartoon lookup but NOT for the outline offset.
  *  - stage 0: LINEAR min/mag (KTDGManager akStates), WRAP; textures are loaded with MipLevels = 1.
  *    stage 1 (cartoon ramp): POINT (state-manager default), AddressU CLAMP, AddressV WRAP.
- *  - a NULL stage-0 texture reads as opaque white.
+ *  - a NULL stage-0 texture (no TextureFilename, or a file that failed to load) does not call
+ *    SetDeviceTexture (CKTDXDeviceXMesh::Render, CKTDGXRenderer::DrawFrame, CKTDXDeviceTexture::
+ *    SetDeviceTexture with m_pTexture NULL), so the subset samples whatever texture stage 0 still
+ *    holds: usually the previous subset's. `lastBind` models that device state across draws;
+ *    before any texture was bound it reads as opaque white.
  *  - RenderParam defaults: cull CCW (front faces are clockwise), z test LESSEQUAL + write, no blend,
  *    alpha test off; ADD_ALPHATESTENABLE: alpha test = alpha > 0x88.
  *  - material colours are not used by the effect (Diffuse = g_Color).
@@ -53,7 +57,37 @@ export interface RenderParam {
   alphaTest: boolean;
   zEnable: boolean;
   zWrite: boolean;
+  /** D3DRS_SRCBLEND / DESTBLEND (D3DBLEND values) when alphaBlend; default SRCALPHA / INVSRCALPHA. */
+  srcBlend?: number;
+  destBlend?: number;
+  /** texOffsetStage0 (g_TexOffSet01.xy). */
+  texOffset0?: [number, number];
+  /** FOG_WORLD vertex fog (bFog && bFogShow), see fogConstants(). */
+  fog?: FogConstants;
 }
+
+/** g_fFog, g_fEye, g_fColor, g_fDensity as CKTDGXRenderer::BeginRender sets them. */
+export interface FogConstants { fog: [number, number, number, number]; eye: Vec3; color: [number, number, number, number]; density: number }
+
+/**
+ * BeginRender (FOG_WORLD): radial term x/y from fogNearX/FarX, height term z/w from fogNearY/FarY
+ * (0 when near == far); w is negated when no world matrix is passed (skinned draws).
+ * VS_Fog: f = max(x + |wPos - eye| * y, z + wPos.y * w) - density; D3D clamps f to [0, 1] and
+ * blends rgb = f * colour + (1 - f) * fogColour.
+ */
+export function fogConstants(f: { nearX: number; farX: number; nearY: number; farY: number; color: ArrayLike<number>; density: number }, eye: Vec3, skinned: boolean): FogConstants {
+  const v: [number, number, number, number] = [0, 0, 0, 0];
+  const dx = Math.fround(f.farX - f.nearX), dy = Math.fround(f.farY - f.nearY);
+  if (dx !== 0) { v[0] = Math.fround(f.farX / dx); v[1] = Math.fround(-1 / dx); }
+  if (dy !== 0) { v[2] = Math.fround(f.farY / dy); v[3] = Math.fround(-1 / dy); if (skinned) v[3] = -v[3]; }
+  return { fog: v, eye, color: [f.color[0] ?? 0, f.color[1] ?? 0, f.color[2] ?? 0, f.color[3] ?? 1], density: f.density };
+}
+
+/** D3DBLEND -> WebGPU blend factor. */
+const BLEND: Record<number, GPUBlendFactor> = {
+  1: "zero", 2: "one", 3: "src", 4: "one-minus-src", 5: "src-alpha", 6: "one-minus-src-alpha",
+  7: "dst-alpha", 8: "one-minus-dst-alpha", 9: "dst", 10: "one-minus-dst", 11: "src-alpha-saturated",
+};
 
 /** RenderParam::Init(). */
 export function defaultRenderParam(): RenderParam {
@@ -99,6 +133,10 @@ struct Draw {
   color: vec4f,      // g_Color
   outline: vec4f,    // outline colour for this pass
   params: vec4f,     // x: g_fOutLineWide, y: alpha test, z: add mode
+  fog: vec4f,        // g_fFog
+  eye: vec4f,        // xyz: g_fEye, w: g_fDensity
+  fogColor: vec4f,   // rgb: g_fColor, a: g_bFog
+  uvOffset: vec4f,   // xy: g_TexOffSet01.xy
 };
 @group(0) @binding(0) var<uniform> D: Draw;
 @group(1) @binding(0) var<storage, read> palette: array<mat4x4f>;
@@ -133,14 +171,28 @@ struct VOut {
   @builtin(position) pos: vec4f,
   @location(0) uv: vec2f,
   @location(1) ramp: f32,
+  @location(2) fog: f32,
 };
+
+// VS_Fog (oFog; FogVertexMode = Linear takes it as the fog factor, clamped by the rasteriser)
+fn vsFog(wPos: vec3f) -> f32 {
+  if (D.fogColor.a < 0.5) { return 1.0; }
+  let xfog = D.fog.x + length(wPos - D.eye.xyz) * D.fog.y;
+  let yfog = D.fog.z + wPos.y * D.fog.w;
+  return clamp(max(xfog, yfog) - D.eye.w, 0.0, 1.0);
+}
+fn applyFog(c: vec4f, f: f32) -> vec4f {
+  if (D.fogColor.a < 0.5) { return c; }
+  return vec4f(mix(D.fogColor.rgb, c.rgb, f), c.a);
+}
 
 @vertex fn vsMain(v: VIn) -> VOut {
   let s = skin(v);
   var o: VOut;
   o.pos = D.viewProj * vec4f(s.pos, 1.0);
-  o.uv = v.uv;
+  o.uv = v.uv + D.uvOffset.xy;
   o.ramp = dot(normalize(s.nor), D.light.xyz);
+  o.fog = vsFog(s.pos);
   return o;
 }
 
@@ -151,7 +203,7 @@ fn alphaTest(a: f32) {
 @fragment fn fsReal(i: VOut) -> @location(0) vec4f {
   let c = textureSample(tex0, samp0, i.uv) * D.color;
   alphaTest(c.a);
-  return c;
+  return applyFog(c, i.fog);
 }
 
 @fragment fn fsCartoon(i: VOut) -> @location(0) vec4f {
@@ -160,20 +212,28 @@ fn alphaTest(a: f32) {
   alphaTest(c.a);
   var rgb: vec3f;
   if (D.params.z > 0.5) { rgb = min(c.rgb + r.rgb, vec3f(1.0)); } else { rgb = c.rgb * r.rgb; }
-  return vec4f(rgb, c.a);
+  return applyFog(vec4f(rgb, c.a), i.fog);
 }
 
-@vertex fn vsOutline(v: VIn) -> @builtin(position) vec4f {
+struct OOut {
+  @builtin(position) pos: vec4f,
+  @location(0) fog: f32,
+};
+
+@vertex fn vsOutline(v: VIn) -> OOut {
   let s = skin(v);
-  return D.viewProj * vec4f(s.pos + s.nor * D.params.x, 1.0);
+  var o: OOut;
+  o.pos = D.viewProj * vec4f(s.pos + s.nor * D.params.x, 1.0);
+  o.fog = vsFog(s.pos);
+  return o;
 }
 
-@fragment fn fsOutline() -> @location(0) vec4f {
-  return D.outline;
+@fragment fn fsOutline(i: OOut) -> @location(0) vec4f {
+  return applyFog(D.outline, i.fog);
 }
 `;
 
-const DRAW_SIZE = 64 + 16 * 4;
+const DRAW_SIZE = 64 + 16 * 8;
 
 interface GpuMesh {
   mesh: ModelMesh;
@@ -182,7 +242,7 @@ interface GpuMesh {
   palette: GPUBuffer;
   paletteGroup: GPUBindGroup;
   /** One per material group; `binds` caches a bind group per resolved stage-0 texture name. */
-  groups: { org: string | undefined; binds: Map<string, GPUBindGroup>; start: number; count: number }[];
+  groups: { org: string | undefined; binds: Map<string, GPUBindGroup | null>; start: number; count: number }[];
   bones: number;
 }
 
@@ -201,6 +261,8 @@ export interface GpuModel {
   stage0?: (org: string) => string;
   /** Texture for a name, via the upload-time resolver (undefined when it does not load). */
   textureFor(name: string): GPUTexture | undefined;
+  /** Set on instance(): geometry and textures belong to the source model. */
+  shared?: boolean;
 }
 
 export type TextureSource = DecodedImage | { width: number; height: number; data: Uint8Array } | GPUTexture;
@@ -258,11 +320,13 @@ export class XRenderer {
   /** Cartoon ramp texture for stage 1 (CartoonNormal.bmp etc.). */
   setCartoonTexture(img: TextureSource): void {
     this.cartoon = this.texture(img);
+    this.whiteBind = this.lastBind = undefined;
   }
 
   private pipeline(kind: PassKind, cull: CullMode, p: RenderParam): GPURenderPipeline {
     const blend = p.alphaBlend && kind !== "outline";
-    const key = `${kind}|${cull}|${blend}|${p.zEnable}|${p.zWrite}`;
+    const src = BLEND[p.srcBlend ?? 5] ?? "src-alpha", dst = BLEND[p.destBlend ?? 6] ?? "one-minus-src-alpha";
+    const key = `${kind}|${cull}|${blend}|${p.zEnable}|${p.zWrite}|${blend ? `${src}|${dst}` : ""}`;
     let pl = this.pipelines.get(key);
     if (pl) return pl;
     const vb = (loc: number, format: GPUVertexFormat, stride: number): GPUVertexBufferLayout => ({ arrayStride: stride, attributes: [{ shaderLocation: loc, offset: 0, format }] });
@@ -278,7 +342,7 @@ export class XRenderer {
         entryPoint: kind === "outline" ? "fsOutline" : kind === "real" ? "fsReal" : "fsCartoon",
         targets: [{
           format: this.format,
-          blend: blend ? { color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" } } : undefined,
+          blend: blend ? { color: { srcFactor: src, dstFactor: dst }, alpha: { srcFactor: src, dstFactor: dst } } : undefined,
         }],
       },
       // D3D culls the named winding; WebGPU culls front/back relative to frontFace.
@@ -323,7 +387,7 @@ export class XRenderer {
       const V = GPUBufferUsage.VERTEX;
       const bones = mesh.skin ? mesh.skin.bones.length : 1;
       const palette = d.createBuffer({ size: Math.max(1, bones) * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const groups = mesh.groups.map((g) => ({ start: g.start, count: g.count, org: mesh.materials[g.material]?.texture, binds: new Map<string, GPUBindGroup>() }));
+      const groups = mesh.groups.map((g) => ({ start: g.start, count: g.count, org: mesh.materials[g.material]?.texture, binds: new Map<string, GPUBindGroup | null>() }));
       return {
         mesh,
         buffers: [buf(mesh.positions, V), buf(mesh.normals, V), buf(mesh.uvs, V), buf(joints, V), buf(weights, V)],
@@ -340,6 +404,23 @@ export class XRenderer {
     for (const m of meshes) for (const grp of m.groups) this.groupBind(g, grp); // build the default binds up front
     this.prepare(g);
     return g;
+  }
+
+  /**
+   * Another placement of an uploaded model: shares vertex/index buffers, textures and bind groups,
+   * owns its palettes, uniform blocks and RenderParam (each world object draws with its own).
+   */
+  instance(g: GpuModel, param: RenderParam = g.param): GpuModel {
+    const d = this.device;
+    const meshes = g.meshes.map((m) => {
+      const palette = d.createBuffer({ size: Math.max(1, m.bones) * 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      return { ...m, palette, paletteGroup: d.createBindGroup({ layout: this.layouts[1]!, entries: [{ binding: 0, resource: { buffer: palette } }] }) };
+    });
+    const draws = [0, 1].map(() => d.createBuffer({ size: DRAW_SIZE, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    const drawGroups = draws.map((b) => d.createBindGroup({ layout: this.layouts[0]!, entries: [{ binding: 0, resource: { buffer: b } }] }));
+    const inst: GpuModel = { model: g.model, meshes, draws, drawGroups, param, textures: [], textureFor: g.textureFor, stage0: g.stage0, shared: true };
+    this.prepare(inst);
+    return inst;
   }
 
   /** Create the pipelines a model's RenderParam needs (call again after changing `param`). */
@@ -362,13 +443,26 @@ export class XRenderer {
   }
 
   /** Record one model (see drawScene). */
-  /** Bind group for a material group with its stage-0 texture resolved for this draw (NULL → white). */
+  /** Stage-0 bind group currently set on the "device" (see the NULL texture note above). */
+  private lastBind: GPUBindGroup | undefined;
+  private whiteBind: GPUBindGroup | undefined;
+
+  /** Bind group for a material group with its stage-0 texture resolved for this draw (NULL → keep the bound one). */
   private groupBind(g: GpuModel, grp: GpuMesh["groups"][number]): GPUBindGroup {
     const name = grp.org ? (g.stage0 ? g.stage0(grp.org) : grp.org) : "";
     let b = grp.binds.get(name);
-    if (!b) {
-      const t = (name && g.textureFor(name)) || this.white;
-      b = this.device.createBindGroup({
+    if (b === undefined) {
+      const t = name ? g.textureFor(name) : undefined;
+      if (t) b = this.makeBind(t);
+      grp.binds.set(name, b ?? null as never);
+    }
+    if (b) this.lastBind = b;
+    return b ?? this.lastBind ?? (this.whiteBind ??= this.makeBind(this.white));
+  }
+
+  private makeBind(t: GPUTexture): GPUBindGroup {
+    {
+      const b = this.device.createBindGroup({
         layout: this.layouts[2]!,
         entries: [
           { binding: 0, resource: t.createView() },
@@ -377,9 +471,8 @@ export class XRenderer {
           { binding: 3, resource: this.sampler1 },
         ],
       });
-      grp.binds.set(name, b);
+      return b;
     }
-    return b;
   }
 
   draw(pass: GPURenderPassEncoder, g: GpuModel, viewProj: Mat4, order?: number[]): void {
@@ -404,6 +497,12 @@ export class XRenderer {
         u.set(p.color, 20);
         u.set(ps.colorEdge ? p.outlineColor : [0, 0, 0, 1], 24);
         u.set([p.outlineWidth, p.alphaTest ? 1 : 0, ps.kind === "addCartoon" ? 1 : 0, 0], 28);
+        if (p.fog) {
+          u.set(p.fog.fog, 32);
+          u.set([p.fog.eye[0], p.fog.eye[1], p.fog.eye[2], p.fog.density], 36);
+          u.set([p.fog.color[0], p.fog.color[1], p.fog.color[2], 1], 40);
+        }
+        if (p.texOffset0) u.set(p.texOffset0, 44);
         this.device.queue.writeBuffer(g.draws[slot]!, 0, u);
       });
     }
@@ -430,7 +529,10 @@ export class XRenderer {
   }
 
   destroy(g: GpuModel): void {
-    for (const m of g.meshes) { m.buffers.forEach((b) => b.destroy()); m.index.destroy(); m.palette.destroy(); }
+    for (const m of g.meshes) {
+      m.palette.destroy();
+      if (!g.shared) { m.buffers.forEach((b) => b.destroy()); m.index.destroy(); }
+    }
     g.draws.forEach((b) => b.destroy());
     g.textures.forEach((t) => t.destroy());
   }

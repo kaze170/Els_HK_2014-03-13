@@ -47,7 +47,7 @@ describe.skipIf(!device)("XRenderer (WebGPU)", () => {
     expect(await center(tri([0, 2, 1], [0, 0, -1]), { ...p, cullMode: "none" })).toEqual([255, 255, 255]);
   });
 
-  test("stage-0 override (XET) swaps the bound texture per draw; unloaded names fall back to white", async () => {
+  test("stage-0 override (XET) swaps the bound texture per draw; unloaded names keep the bound texture", async () => {
     const r = R();
     const m = tri([0, 1, 2], [0, 0, -1]);
     m.meshes[0]!.materials = [{ texture: "A.TGA" } as never];
@@ -61,8 +61,25 @@ describe.skipIf(!device)("XRenderer (WebGPU)", () => {
     expect(await px()).toEqual([0, 255, 0]);
     expect(g.textureFor("C.TGA")).toBeUndefined();
     g.stage0 = () => "C.TGA";
-    expect(await px()).toEqual([255, 255, 255]);
+    expect(await px()).toEqual([0, 255, 0]); // CKTDXDeviceTexture::SetDeviceTexture with no texture: stage 0 unchanged
     r.destroy(g);
+    r.setCartoonTexture(r.white); // also resets the modelled device texture state
+  });
+
+  test("a subset without a texture draws with the texture the previous subset bound (CKTDXDeviceXMesh::Render)", async () => {
+    const r = R();
+    const m = tri([0, 1, 2, 0, 1, 2], [0, 0, -1]);
+    const mesh = m.meshes[0]!;
+    mesh.groups = [{ material: 0, start: 0, count: 3 }, { material: 1, start: 3, count: 3 }];
+    mesh.materials = [{ texture: "A.TGA" } as never, {} as never];
+    const g = r.upload(m, () => ({ width: 1, height: 1, data: new Uint8Array([0, 0, 255, 255]) }), { ...defaultRenderParam(), zEnable: false });
+    r.pose(g, identity());
+    const px = await renderOffscreen(d, 32, 32, "rgba8unorm", (pass) => r.draw(pass, g, identity()));
+    expect([...px.subarray((16 * 32 + 16) * 4, (16 * 32 + 16) * 4 + 3)]).toEqual([0, 0, 255]);
+    r.destroy(g);
+    r.setCartoonTexture(r.white);
+    // nothing bound yet: white
+    expect(await center(tri([0, 1, 2], [0, 0, -1]), defaultRenderParam())).toEqual([255, 255, 255]);
   });
 
   test.skipIf(!existsSync("data"))("cartoon ramp: u = dot(N, normalize(L, 1)), U clamped, point sampled", async () => {

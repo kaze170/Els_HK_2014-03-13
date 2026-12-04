@@ -3,6 +3,8 @@
  *   bun src/tools/gpusnap.ts NAME [--out f.png] [--clip N|NAME] [--t s] [--yaw deg] [--size WxH] [--type RENDER_TYPE]
  *                            [--items ID,ID,...]   equip Item.kim items (SKIN: frame copy; ATTACH_*: hung on the attach frame)
  *   bun src/tools/gpusnap.ts --npc ID [...]        an NPC: model and XETs from its script's INIT_MOTION (CX2GUNPC::InitMotion)
+ *   bun src/tools/gpusnap.ts --world ID|FILE.lua [--start N] [--eye x,y,z --at x,y,z] [--distance D] [--t s] [--size WxH]
+ *                                                  a world (CX2WorldManager::CreateWorld) from a field camera on start position N
  */
 import { writeFileSync } from "node:fs";
 import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
@@ -16,7 +18,11 @@ import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleL
 
 const args = process.argv.slice(2);
 const opt = (k: string) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
-const assets = new KomAssets();
+let assets = new KomAssets();
+if (opt("--world")) {
+  await snapWorld(opt("--world")!);
+  process.exit(0);
+}
 let mainXet: { aniXet?: string; texChange?: string } = {};
 let name = args.find((a, i) => !a.startsWith("--") && (i === 0 || !args[i - 1]!.startsWith("--")));
 if (opt("--npc")) {
@@ -101,3 +107,40 @@ console.log(`${out}: ${param.renderType}, meshes ${order.length}/${model.meshes.
 for (const sw of swaps) console.log(`  XET ${sw}`);
 device.destroy();
 process.exit(0);
+
+async function snapWorld(which: string): Promise<void> {
+  const { createClientLua } = await import("../shared/engine/startup.ts");
+  const { WorldManager } = await import("../shared/engine/world.ts");
+  const { mappedAssets } = await import("../shared/engine/massfile.ts");
+  const { buildWorldScene, drawWorld, worldCamera } = await import("../shared/render/world.ts");
+  const { host, mapping } = createClientLua(assets, { record: false });
+  // CX2Main: MassFileMapping() after LoadLuaEnum (at the build date, see engine/massfile.ts)
+  assets = mappedAssets(assets, mapping.resolve((n) => assets.read(n) !== undefined));
+  const wm = new WorldManager(host);
+  wm.load();
+  const data = /^\d+$/.test(which) ? wm.worldData(+which) : wm.worlds.find((w) => w.dataFileName.toLowerCase() === which.toLowerCase()) ?? { worldID: -1, worldName: "", dataFileName: which };
+  if (!data) { console.error(`no world ${which}`); process.exit(1); }
+  const world = wm.openWorld(data);
+  if (!world.ok) { console.error(`world script failed: ${host.errors.slice(-3).join("; ")}`); process.exit(1); }
+  const device = await headlessDevice();
+  if (!device) { console.error("no WebGPU adapter (set VK_ICD_FILENAMES, see tools/gpu/README.md)"); process.exit(2); }
+  device.addEventListener("uncapturederror", (e) => console.error("GPU error:", (e as GPUUncapturedErrorEvent).error.message));
+  const [w, h] = (opt("--size") ?? "1024x768").split("x").map(Number) as [number, number];
+  const r = new XRenderer(device, "rgba8unorm");
+  r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+  const t = Number(opt("--t") ?? 0);
+  const scene = await buildWorldScene(r, world, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+    (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } }, { time: t });
+  const v3 = (s?: string) => (s ? (s.split(",").map(Number) as [number, number, number]) : undefined);
+  const cam = worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
+  let drawn = 0;
+  const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { drawn = drawWorld(pass, r, scene, cam).drawn; });
+  const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;
+  writeFileSync(out, encodePng(w, h, px));
+  console.log(`${out}: world ${data.worldID} ${data.worldName} (${data.dataFileName}), ${scene.items.length} objects, ${drawn} draws`);
+  console.log(`  eye ${cam.eye.map((x) => x.toFixed(0)).join(",")} lookAt ${cam.lookAt.map((x) => x.toFixed(0)).join(",")} fov ${(cam.fovy * 180 / Math.PI).toFixed(1)} near ${cam.near} far ${cam.far}`);
+  if (scene.missing.length) console.log(`  missing meshes: ${scene.missing.join(", ")}`);
+  if (Object.keys(scene.skipped).length) console.log(`  not drawn: ${JSON.stringify(scene.skipped)}`);
+  scene.destroy();
+  device.destroy();
+}

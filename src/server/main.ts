@@ -9,7 +9,11 @@
  *   GET /api/item/<id>         one item templet, all fields
  *   GET /api/npcs?q=           NPC search over NPCTemplet.lua (name, NUI_ enum, model or ID)
  *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
- *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup)
+ *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
+ *   GET /api/world/<id>        CX2World built by running the world script (objects, sky domes, fog, line map);
+ *                              Map values are sent as { "$map": [[k, v], ...] }
+ *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
+ *                              KGCMassFileManager mapping (MassFileMappingList_HK.lua at the build date)
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -18,10 +22,13 @@ import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shar
 import { StringTable } from "../shared/formats/ess.ts";
 import { createClientLua } from "../shared/engine/startup.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
+import { WorldManager } from "../shared/engine/world.ts";
+import { mappedAssets } from "../shared/engine/massfile.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
-const assets = new KomAssets(join(ROOT, "data"));
+const rawAssets = new KomAssets(join(ROOT, "data"));
+let assets = rawAssets;
 const entries = assets.entries().sort((a, b) => a.name.localeCompare(b.name));
 const meshes = entries.filter((e) => /\.(x|y)$/i.test(e.name));
 console.log(`[server] ${entries.length} KOM members, ${meshes.length} meshes`);
@@ -35,9 +42,10 @@ const essPath = join(ROOT, "data/general.ess");
 const strings = existsSync(essPath) ? StringTable.parse(new Uint8Array(readFileSync(essPath))) : undefined;
 const units = (() => {
   const t0 = performance.now();
-  const { host } = createClientLua(assets, { record: false });
+  const { host, mapping } = createClientLua(rawAssets, { record: false });
   const um = new UnitManager(host, strings);
   um.load();
+  assets = mappedAssets(rawAssets, mapping.resolve((n) => rawAssets.read(n) !== undefined));
   const motions = new Map<number, NPCMotion | undefined>();
   for (const id of um.npcs.keys()) motions.set(id, um.npcMotion(id));
   console.log(`[server] units: ${um.unitTemplets.size} unit templets, ${um.npcs.size} NPCs (${[...motions.values()].filter(Boolean).length} with INIT_MOTION) in ${(performance.now() - t0).toFixed(0)} ms`);
@@ -64,6 +72,35 @@ function searchNpcs(q: string, limit: number) {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+// CX2WorldManager on its own client Lua state (each world script runs on the shared globals)
+const worlds = (() => {
+  const { host } = createClientLua(assets, { record: false });
+  const wm = new WorldManager(host);
+  wm.load();
+  console.log(`[server] worlds: ${wm.worlds.length} WorldData entries`);
+  return { wm, cache: new Map<number, string>() };
+})();
+function searchWorlds(q: string, limit: number) {
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const w of worlds.wm.worlds) {
+    if (terms.every((t) => `${w.worldID} ${w.worldName} ${w.dataFileName}`.toLowerCase().includes(t))) out.push(w);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+function worldJson(id: number): string | undefined {
+  let s = worlds.cache.get(id);
+  if (s === undefined) {
+    const data = worlds.wm.worldData(id); // first entry with the id wins (CX2WorldManager::AddWorldData_LUA)
+    if (!data) return undefined;
+    const w = worlds.wm.openWorld(data);
+    s = JSON.stringify(w, (_k, v) => (v instanceof Map ? { $map: [...v] } : v));
+    worlds.cache.set(id, s);
+  }
+  return s;
 }
 
 const UNIT_TYPES = ["NONE", "ELSWORD", "ARME", "LIRE", "RAVEN", "EVE", "CHUNG", "ARA", "ELESIS", "ADD"];
@@ -172,6 +209,13 @@ const server = Bun.serve({
         const n = units.um.npcs.get(id);
         if (!n) return new Response("not found", { status: 404 });
         return Response.json({ ...npcSummary(id), templet: n.templet, stat: n.stat, motion: units.motions.get(id) });
+      }
+      if (path === "/api/worlds") {
+        return Response.json(searchWorlds(url.searchParams.get("q") ?? "", Math.min(1000, Number(url.searchParams.get("limit") ?? 600))));
+      }
+      if (path.startsWith("/api/world/")) {
+        const s = worldJson(Number(path.slice(11)));
+        return s ? new Response(s, { headers: { "content-type": "application/json" } }) : new Response("not found", { status: 404 });
       }
       if (path.startsWith("/asset/")) {
         const bytes = assets.read(path.slice(7));
