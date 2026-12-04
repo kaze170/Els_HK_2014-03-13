@@ -59,6 +59,8 @@ export interface WorldScene {
   particles?: WorldParticles;
   /** units added with addSceneUnit (their GPU models are destroyed with the scene) */
   units: SceneUnit[];
+  /** more draw entries sorted with the scene's (e.g. the NPCs' effects, render/npceffects.ts) */
+  extra?: ((pass: GPURenderPassEncoder, cam: WorldCamera, count: { particles: number }) => DrawEntry[])[];
   /** advance every object to world time `t` seconds */
   update(t: number): void;
   destroy(): void;
@@ -502,6 +504,7 @@ export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: World
   }
   const count = { particles: 0 };
   if (scene.particles) entries.push(...particleDrawEntries(pass, scene.particles, cam, count));
+  for (const x of scene.extra ?? []) entries.push(...x(pass, cam, count));
   const drawn = drawSorted(entries);
   return { drawn, particles: count.particles };
 }

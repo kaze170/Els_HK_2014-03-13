@@ -11,6 +11,8 @@
  *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
  *   GET /api/npcscript/<id>    the NPC script's state machine data (npcstates.ts readNPCScript: INIT_STATE,
  *                              state tables, INIT_PHYSIC, INIT_AI), for the client-side CX2GUNPC sim (npcsim.ts)
+ *   GET /api/npceffects?ids=1,2  the effect sets / mesh-player / particle / damage-effect templets those NPCs
+ *                              can create (npceffects.ts npcEffectRefs: state EFFECT_SETs + script string constants)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
  *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
@@ -48,6 +50,7 @@ import { classFamily, effectSetFamily, pickEffectSetMotion } from "../shared/eng
 import { effectTarget } from "../shared/engine/effectsetsim.ts";
 import { loadModel } from "../shared/render/model.ts";
 import { readNPCScript, type NPCScript } from "../shared/engine/npcstates.ts";
+import { bytecodeStrings, npcEffectBundle, npcEffectRefs, type NPCEffectBundle, type NPCEffectRefs } from "../shared/engine/npceffects.ts";
 
 const ROOT = join(import.meta.dir, "../..");
 const PORT = Number(process.env.PORT ?? 3000);
@@ -88,6 +91,24 @@ function npcScript(id: number): NPCScript | undefined {
     units.scripts.set(key, s);
   }
   return s ?? undefined;
+}
+/** the effect templets the given NPCs can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
+function npcEffects(ids: number[]): NPCEffectBundle {
+  const src = { sets: effectSets(), systems: particles(), players: xmeshes(), damage: damageEffects().templets };
+  const refs: NPCEffectRefs = { sets: [], meshes: [], particles: [], damage: [] };
+  const seen = new Set<string>();
+  for (const id of ids) {
+    const sc = npcScript(id);
+    if (!sc || seen.has(sc.file.toLowerCase())) continue;
+    seen.add(sc.file.toLowerCase());
+    const b = assets.read(sc.file);
+    const r = npcEffectRefs(src, sc, b ? bytecodeStrings(b) : []);
+    refs.sets.push(...r.sets);
+    refs.meshes.push(...r.meshes);
+    refs.particles.push(...r.particles);
+    refs.damage.push(...r.damage);
+  }
+  return npcEffectBundle(src, refs);
 }
 function npcSummary(id: number) {
   const { um, motions } = units;
@@ -414,6 +435,10 @@ const server = Bun.serve({
         const n = units.um.npcs.get(id);
         if (!n) return new Response("not found", { status: 404 });
         return Response.json({ ...npcSummary(id), templet: n.templet, stat: n.stat, motion: units.motions.get(id) });
+      }
+      if (path === "/api/npceffects") {
+        const ids = (url.searchParams.get("ids") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
+        return Response.json(npcEffects(ids));
       }
       if (path.startsWith("/api/npcscript/")) {
         const s = npcScript(Number(path.slice(15)));

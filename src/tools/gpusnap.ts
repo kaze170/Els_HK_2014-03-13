@@ -220,16 +220,57 @@ async function snapWorld(which: string): Promise<void> {
       const { NPCLua } = await import("../shared/engine/npclua.ts");
       const nl = !args.includes("--nolua") ? new NPCLua(host, sim.luaWorld) : undefined;
       if (nl) sim.lua = (sc) => { const env = envs.get(sc.file.toLowerCase()); return env && nl.hooks(env); };
-      for (const p of placed) {
+      const scripts = placed.map((p) => {
         const file = um.npcs.get(p.unit.npcID)?.templet.luaFileName;
         const env = file ? host.loadManager(file) : undefined;
         if (env && file) envs.set(file.toLowerCase(), env);
-        const sc = env && file ? readNPCScript(host.vm, env, file) : undefined;
-        if (sc) sim.add(p, sc);
+        return env && file ? readNPCScript(host.vm, env, file) : undefined;
+      });
+      // the NPCs' effect sets / particles / mesh players / damage effects (engine/npceffects.ts) unless --noeffects
+      let se: import("../shared/render/npceffects.ts").StageEffects | undefined;
+      if (!args.includes("--noeffects")) {
+        const { loadEffectSets } = await import("../shared/engine/effectsets.ts");
+        const { loadParticleSystems } = await import("../shared/engine/particles.ts");
+        const { loadXMeshPlayers } = await import("../shared/engine/xmeshplayers.ts");
+        const { loadDamageEffects } = await import("../shared/engine/damageeffects.ts");
+        const { npcEffectRefs, bytecodeStrings } = await import("../shared/engine/npceffects.ts");
+        const { buildStageEffects, attachStageEffects } = await import("../shared/render/npceffects.ts");
+        const { msvcRand } = await import("../shared/engine/particlesim.ts");
+        const src = {
+          sets: loadEffectSets(createClientLua(assets, { record: false }).host),
+          systems: particles?.systems ?? loadParticleSystems((n) => assets.read(n)),
+          players: loadXMeshPlayers((n) => assets.read(n)),
+          damage: loadDamageEffects(createClientLua(assets, { record: false }).host).templets,
+        };
+        const refs = { sets: new Set<string>(), meshes: new Map<string, { player: import("../shared/engine/xmeshplayers.ts").XMeshPlayerId; name: string }>(), particles: new Map<string, { system: import("../shared/engine/particles.ts").ParticleSystemId; sequence: string }>(), damage: new Set<string>() };
+        for (const sc of scripts) {
+          if (!sc) continue;
+          const b = assets.read(sc.file);
+          const r1 = npcEffectRefs(src, sc, b ? bytecodeStrings(b) : []);
+          for (const n of r1.sets) refs.sets.add(n);
+          for (const m of r1.meshes) refs.meshes.set(`${m.player}:${m.name}`, m);
+          for (const q of r1.particles) refs.particles.set(`${q.system}:${q.sequence}`, q);
+          for (const n of r1.damage) refs.damage.add(n);
+        }
+        const lq = sim.lq;
+        se = await buildStageEffects(r, src, { sets: [...refs.sets], meshes: [...refs.meshes.values()], particles: [...refs.particles.values()], damage: [...refs.damage] },
+          async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+          (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } },
+          async (n) => { const b = assets.read(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+          { rand: msvcRand(Number(opt("--seed") ?? 1) + 1000), land: (p, rad) => { const l = lq.landPosition(p, rad); return { pos: l.pos, lineIndex: l.line }; }, myUnitPos: () => sim.target.pos });
+        sim.effects = se.fx;
+        attachStageEffects(scene, se);
+        console.log(`  npcsim effects: ${refs.sets.size} effect sets, ${refs.meshes.size} mesh templets, ${refs.particles.size} particles, ${refs.damage.size} damage effects referenced${se.missing.length ? `; missing ${se.missing.length} resources` : ""}`);
       }
+      placed.forEach((p, i) => { const sc = scripts[i]; if (sc) sim.add(p, sc); });
       const secs = Number(opt("--npcsim"));
       for (let k = 0; k < Math.round(secs * 60); k++) sim.step(1 / 60);
       for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);
+      if (se) {
+        const st = se.fx.stats;
+        console.log(`  npcsim effects created: ${st.sets} sets, ${st.particles} particles, ${st.meshes} meshes, ${st.damage} damage effects (set effects: ${se.fx.sets.stats.created}, failed ${se.fx.sets.stats.failed})`
+          + `${st.setsMissing.size ? `; unknown sets ${[...st.setsMissing].join(", ")}` : ""}${st.particlesMissing.size ? `; unknown particles ${[...st.particlesMissing].join(", ")}` : ""}${st.meshesMissing.size ? `; unknown meshes ${[...st.meshesMissing].join(", ")}` : ""}${st.damageMissing.size ? `; unknown damage ${[...st.damageMissing].join(", ")}` : ""}`);
+      }
       if (nl) {
         console.log(`  npcsim Lua: ${[...nl.calls.values()].reduce((x, y) => x + y, 0)} hook calls (${[...nl.calls.keys()].join(", ") || "-"}), ${[...nl.errors.values()].reduce((x, y) => x + y, 0)} errors`);
         for (const [m, n] of nl.errors) console.log(`  npcsim Lua error x${n}: ${m}`);

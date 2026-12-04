@@ -30,6 +30,9 @@ import type { LineMap, Vec3 } from "./linemap.ts";
 import { LINE_RADIUS, LineQuery } from "./linequery.ts";
 import type { NPCLuaHooks, NPCSim, NPCTargetUnit } from "./npcsim.ts";
 import { getRandomInt } from "./randomtable.ts";
+import type { DamageEffect } from "./damageeffectsim.ts";
+import type { SequenceInstance } from "./particlesim.ts";
+import type { XMeshInstance } from "./xmeshsim.ts";
 import { LuaClosure, LuaError, LuaNative, LuaTable, type LuaValue } from "../lua/types.ts";
 
 /** what the NPCs' world provides; the render-side callbacks are optional */
@@ -42,17 +45,32 @@ export interface NPCLuaWorld {
   time(): number;
   /** CX2GameUnit::GetBonePos (world space); default: the unit position */
   bonePos?(npc: NPCSim, bone: string): Vec3 | undefined;
-  /** CX2EffectSet::PlayEffectSet for `unit` (the NPC or undefined); returns a handle */
-  playEffectSet?(name: string, npc: NPCSim | undefined, pos?: Vec3): unknown;
-  stopEffectSet?(handle: unknown): void;
-  /** CKTDGParticleSystem::CreateSequence (major / minor system) */
-  createParticle?(name: string, pos: Vec3, major: boolean, npc?: NPCSim): unknown;
-  /** CKTDGXMeshPlayer::CreateInstance */
-  createXMesh?(name: string, pos: Vec3, rot: Vec3, scale: Vec3, major: boolean): unknown;
-  /** CX2DamageEffect::CreateInstance */
-  createDamageEffect?(name: string, npc: NPCSim | undefined, pos: Vec3, power: number): unknown;
+  /**
+   * g_pX2Game's effect set / particle systems / mesh players / damage effect (engine/npceffects.ts).
+   * Without it the calls only return opaque handles that stay "alive".
+   */
+  effects?: NPCLuaEffects;
   /** sounds and other cues the bindings only report */
   note?(npc: NPCSim | undefined, kind: string, text: string): void;
+}
+
+/** The game's effect managers as the bindings use them; instances are the engine's own objects. */
+export interface NPCLuaEffects {
+  /** CX2EffectSet::PlayEffectSet (custom position when `pos` is given); undefined: no such templet */
+  playEffectSet(name: string, npc: NPCSim | undefined, pos?: Vec3): object | undefined;
+  stopEffectSet(h: object): void;
+  /** CKTDGParticleSystem::CreateSequence( owner, name, pos, emitRate.x, emitRate.y, -1, trigger.x, trigger.y ) */
+  createParticle(name: string, pos: Vec3, major: boolean, o: { minEmitRate: number; maxEmitRate: number; triggerCount: number; triggerTime: number }, npc?: NPCSim): SequenceInstance | undefined;
+  destroyParticle(s: SequenceInstance): void;
+  isLiveParticle(s: SequenceInstance): boolean;
+  /** CKTDGXMeshPlayer::CreateInstance( NULL, name, pos, angleDegree, moveAxisDegree, layer ) */
+  createXMesh(name: string, pos: Vec3, angleDegree: Vec3, moveAxisDegree: Vec3, layer: number, major: boolean): XMeshInstance | undefined;
+  destroyXMesh(m: XMeshInstance): void;
+  isLiveXMesh(m: XMeshInstance): boolean;
+  /** CX2DamageEffect::CreateInstance( unit, name, powerRate, pos, rot, rot, landPos ) */
+  createDamageEffect(name: string, npc: NPCSim | undefined, pos: Vec3, landPos: number, rotateDegree?: Vec3): DamageEffect | undefined;
+  destroyDamageEffect(e: DamageEffect): void;
+  isLiveDamageEffect(e: DamageEffect): boolean;
 }
 
 const EFFECT_SET_HANDLE = "KHandleType<int,CX2EffectSet_EffectSetInstance_TAG>";
@@ -266,18 +284,16 @@ export class NPCLua {
       },
       SetEffectSet_LUA: (s, [i, h]) => { setSlot(N(s), "es", i as number, h); },
       GetEffectSet_LUA: (s, [i]) => slot(N(s), "es", i as number) ?? this.handle(EFFECT_SET_HANDLE, 0),
-      ClearEffectSet_LUA: (s, [i]) => {
-        const h = slot(N(s), "es", i as number);
-        if (h instanceof EngineObject) this.world.stopEffectSet?.((h.impl as Impl).h);
-        N(s).luaSlots.delete(`es${i}`);
-      },
+      // m_hEffectSetHandle[i] = INVALID_EFFECTSET_HANDLE (the set keeps playing)
+      ClearEffectSet_LUA: (s, [i]) => { N(s).luaSlots.delete(`es${i}`); },
       SetDamageEffect_LUA: (s, [i, e]) => { setSlot(N(s), "de", i as number, e); },
       GetDamageEffect_LUA: (s, [i]) => slot(N(s), "de", i as number),
       ClearDamageEffect_LUA: (s, [i]) => { N(s).luaSlots.delete(`de${i}`); },
       SetMajorParticle_LUA: (s, [i, h]) => { setSlot(N(s), "mp", i as number, h); },
       SetMinorParticle_LUA: (s, [i, h]) => { setSlot(N(s), "np", i as number, h); },
-      GetMajorParticle_LUA: (s, [i]) => seqOf(slot(N(s), "mp", i as number)),
-      GetMinorParticle_LUA: (s, [i]) => seqOf(slot(N(s), "np", i as number)),
+      // GetInstanceSequence( m_hMajorSeqList[i] ): NULL once the sequence is gone
+      GetMajorParticle_LUA: (s, [i]) => this.liveSeq(seqOf(slot(N(s), "mp", i as number))),
+      GetMinorParticle_LUA: (s, [i]) => this.liveSeq(seqOf(slot(N(s), "np", i as number))),
       ClearMajorParticle_LUA: (s, [i]) => { N(s).luaSlots.delete(`mp${i}`); },
       ClearMinorParticle_LUA: (s, [i]) => { N(s).luaSlots.delete(`np${i}`); },
       GetLineGroupStartPos: (s) => vec3Object(lineGroupEnds(this.lq, N(s).lastTouchLine)?.[0] ?? [0, 0, 0]),
@@ -327,8 +343,9 @@ export class NPCLua {
       SetDamageData_LUA: (s, [name]) => { this.note(sim(s), "damage", String(name ?? "")); },
       SetMajorMeshPlayer_LUA: (s, [i, m]) => { slot(s, "")?.set(`mm${i}`, m); },
       SetMinorMeshPlayer_LUA: (s, [i, m]) => { slot(s, "")?.set(`nm${i}`, m); },
-      GetMajorMeshPlayer_LUA: (s, [i]) => slot(s, "")?.get(`mm${i}`),
-      GetMinorMeshPlayer_LUA: (s, [i]) => slot(s, "")?.get(`nm${i}`),
+      // GetMeshInstance( m_hMajorMeshPlayer[i] ): NULL once the instance is gone
+      GetMajorMeshPlayer_LUA: (s, [i]) => this.liveMesh(slot(s, "")?.get(`mm${i}`)),
+      GetMinorMeshPlayer_LUA: (s, [i]) => this.liveMesh(slot(s, "")?.get(`nm${i}`)),
       GetMajorMeshPlayerHandle: (s, [i]) => meshHandleOf(slot(s, "")?.get(`mm${i}`)),
       GetMinorMeshPlayerHandle: (s, [i]) => meshHandleOf(slot(s, "")?.get(`nm${i}`)),
       ClearMajorMeshPlayer_LUA: (s, [i]) => { slot(s, "")?.delete(`mm${i}`); },
@@ -458,55 +475,118 @@ export class NPCLua {
   // -------------------------------------------------------------------------
   // CX2EffectSet / CKTDGParticleSystem / CKTDGXMeshPlayer / CX2DamageEffect
 
+  /** a particle-sequence object whose sequence is still alive (else undefined = NULL) */
+  private liveSeq(o: EngineObject | undefined): EngineObject | undefined {
+    const fx = this.world.effects, seq = (o?.impl as Impl | undefined)?.seq as SequenceInstance | undefined;
+    if (!o || !fx || !seq) return o;
+    return fx.isLiveParticle(seq) ? o : undefined;
+  }
+  private liveMesh(o: unknown): EngineObject | undefined {
+    if (!(o instanceof EngineObject)) return undefined;
+    const fx = this.world.effects, m = (o.impl as Impl).mesh as XMeshInstance | undefined;
+    if (!fx || !m) return o;
+    return fx.isLiveXMesh(m) ? o : undefined;
+  }
+
   private bindEffects(): void {
     const unitSim = (u: unknown) => (u instanceof EngineObject ? (u.impl as { sim?: NPCSim }).sim : undefined);
     const str = (x: unknown) => String(x ?? "");
+    const v2 = (o: unknown): [number, number] => objectVec(o, 2) as [number, number];
+    const fx = () => this.world.effects;
+    const seqOfObj = (o: unknown) => (o instanceof EngineObject ? (o.impl as Impl).seq as SequenceInstance | undefined : undefined);
+    const meshOfObj = (o: unknown) => (o instanceof EngineObject ? (o.impl as Impl).mesh as XMeshInstance | undefined : undefined);
+    const dmgOfObj = (o: unknown) => (o instanceof EngineObject ? (o.impl as Impl).effect as DamageEffect | undefined : undefined);
+    // a created instance: NULL (nil) when the effects are simulated and the templet / mesh is missing
+    const made = <T extends object>(cls: string, name: string, key: string, inst: T | undefined): EngineObject | undefined => {
+      if (fx() && !inst) return undefined;
+      return new EngineObject(cls, { name, h: inst ?? this.nextHandle++, [key]: inst });
+    };
+    const playSet = (name: string, n: NPCSim | undefined, p?: Vec3) => {
+      this.note(n, "effectset", name);
+      const f = fx();
+      if (!f) return this.handle(EFFECT_SET_HANDLE, undefined);
+      // an unknown templet gives INVALID_EFFECTSET_HANDLE (0)
+      return this.handle(EFFECT_SET_HANDLE, f.playEffectSet(name, n, p) ?? 0);
+    };
     this.host.implement("CX2EffectSet", {
-      PlayEffectSet_LUA: (_s, [name, unit]) => {
-        const n = unitSim(unit);
-        this.note(n, "effectset", str(name));
-        return this.handle(EFFECT_SET_HANDLE, this.world.playEffectSet?.(str(name), n));
+      PlayEffectSet_LUA: (_s, [name, unit]) => playSet(str(name), unitSim(unit)),
+      PlayEffectSetWithCustomPos_LUA: (_s, [name, unit, p]) => playSet(str(name), unitSim(unit), v3(p)),
+      StopEffectSet_LUA: (_s, [h]) => {
+        const x = h instanceof EngineObject ? (h.impl as Impl).h : undefined;
+        if (x && typeof x === "object") fx()?.stopEffectSet(x);
       },
-      PlayEffectSetWithCustomPos_LUA: (_s, [name, unit, p]) => {
-        const n = unitSim(unit);
-        this.note(n, "effectset", str(name));
-        return this.handle(EFFECT_SET_HANDLE, this.world.playEffectSet?.(str(name), n, v3(p)));
-      },
-      StopEffectSet_LUA: (_s, [h]) => { if (h instanceof EngineObject) this.world.stopEffectSet?.((h.impl as Impl).h); },
     });
+    const createSeq = (s: EngineObject, unit: unknown, name: unknown, p: unknown, rate: unknown, trig: unknown) => {
+      const major = !!(s.impl as Impl).major, n = unitSim(unit);
+      if (n) this.note(n, "particle", str(name));
+      const [r0, r1] = rate === undefined ? [-1, -1] : v2(rate);
+      const [t0, t1] = trig === undefined ? [-1, -1] : v2(trig);
+      const seq = fx()?.createParticle(str(name), v3(p), major, { minEmitRate: r0, maxEmitRate: r1, triggerCount: Math.trunc(t0), triggerTime: t1 }, n);
+      return made(SEQ, str(name), "seq", seq);
+    };
     this.host.implement("CKTDGParticleSystem", {
-      CreateSequence_LUA: (s, [name, p]) => {
-        const major = !!(s.impl as Impl).major;
-        return new EngineObject(SEQ, { name: str(name), h: this.world.createParticle?.(str(name), v3(p), major) ?? this.nextHandle++ });
+      CreateSequence_LUA: (s, [name, p, rate, trig]) => createSeq(s, undefined, name, p, rate, trig),
+      GameUnitCreateSequence_LUA: (s, [unit, name, p, rate, trig]) => createSeq(s, unit, name, p, rate, trig),
+      IsLiveInstance: (_s, [o]) => {
+        const seq = seqOfObj(o), f = fx();
+        if (!f || !seq) return o instanceof EngineObject && o.cls === SEQ;
+        return f.isLiveParticle(seq);
       },
-      GameUnitCreateSequence_LUA: (s, [unit, name, p]) => {
-        const major = !!(s.impl as Impl).major, n = unitSim(unit);
-        this.note(n, "particle", str(name));
-        return new EngineObject(SEQ, { name: str(name), h: this.world.createParticle?.(str(name), v3(p), major, n) ?? this.nextHandle++ });
-      },
+      DestroyInstance: (_s, [o]) => { const seq = seqOfObj(o); if (seq) fx()?.destroyParticle(seq); },
+    });
+    this.host.implement(SEQ, {
+      SetPosition: (o, [p, updateOld, updateParticles]) => { seqOfObj(o)?.setPosition(v3(p), !!updateOld, !!updateParticles); },
+      GetPosition: (o) => vec3Object(seqOfObj(o)?.position ?? [0, 0, 0]),
+      SetAddRotate: (o, [r]) => { const q = seqOfObj(o); if (q) q.addRotate = v3(r); },
+      SetAxisAngle: (o, [r]) => { const q = seqOfObj(o); if (q) q.axisAngleDegree = v3(r); },
+      SetLandPosition: (o, [y]) => { const q = seqOfObj(o); if (q) q.landPosition = y as number; },
+      SetScaleFactor: (o, [v]) => { const q = seqOfObj(o); if (q) q.scaleFactor = v3(v); },
+      SetDrawCount: (o, [n]) => { const q = seqOfObj(o); if (q) q.drawCount = n as number; },
+      SetAutoDie: (o) => { seqOfObj(o)?.setAutoDie(); },
+      GetHandle: (o) => new EngineObject("KHandleType<int,CKTDGParticleSystem_CParticleEventSequence_TAG>", { h: (o.impl as Impl).h }),
     });
     this.host.implement("CKTDGXMeshPlayer", {
-      CreateInstance_LUA: (s, [name, p, rot, scale]) => new EngineObject(MESH_INST, {
-        name: str(name),
-        h: this.world.createXMesh?.(str(name), v3(p), v3(rot), v3(scale), !!(s.impl as Impl).major) ?? this.nextHandle++,
-      }),
+      CreateInstance_LUA: (s, [name, p, angle, moveAxis, layer]) => {
+        const m = fx()?.createXMesh(str(name), v3(p), v3(angle), v3(moveAxis), layer === undefined ? -1 : (layer as number), !!(s.impl as Impl).major);
+        return made(MESH_INST, str(name), "mesh", m);
+      },
+      IsLiveInstance: (_s, [o]) => {
+        const m = meshOfObj(o), f = fx();
+        if (!f || !m) return o instanceof EngineObject && o.cls === MESH_INST;
+        return f.isLiveXMesh(m);
+      },
+      DestroyInstance: (_s, [o]) => { const m = meshOfObj(o); if (m) fx()?.destroyXMesh(m); },
     });
-    const createDamage = (unit: unknown, name: unknown, p: unknown, power: unknown) => {
+    this.host.implement(MESH_INST, {
+      SetPos: (o, [p]) => { const m = meshOfObj(o); if (m) m.pos = v3(p); },
+      SetRotateDegree: (o, [r]) => { const m = meshOfObj(o); if (m) m.rotate = v3(r); },
+      SetMoveAxisAngleDegree: (o, [r]) => { const m = meshOfObj(o); if (m) m.moveAxisDegree = v3(r); },
+      SetScale_LUA: (o, [x, y, z]) => { const m = meshOfObj(o); if (m) m.scale = [x as number, y as number, z as number]; },
+    });
+    const createDamage = (unit: unknown, name: unknown, p: unknown, land: unknown, rot?: unknown) => {
       const n = unitSim(unit);
       this.note(n, "damageeffect", str(name));
-      return new EngineObject(DMG_EFFECT, { name: str(name), h: this.world.createDamageEffect?.(str(name), n, v3(p), power as number) ?? this.nextHandle++ });
+      const e = fx()?.createDamageEffect(str(name), n, v3(p), (land as number) ?? 0, rot === undefined ? undefined : v3(rot));
+      return made(DMG_EFFECT, str(name), "effect", e);
     };
     this.host.implement("CX2DamageEffect", {
-      CreateInstance_LUA: (_s, [u, name, p, power]) => createDamage(u, name, p, power),
-      CreateInstance_LUA2: (_s, [u, name, p, power]) => createDamage(u, name, p, power),
-      // instances are not simulated: one that was created stays alive
-      IsLiveInstance: (_s, [e]) => e instanceof EngineObject && e.cls === DMG_EFFECT,
+      CreateInstance_LUA: (_s, [u, name, p, land]) => createDamage(u, name, p, land),
+      CreateInstance_LUA2: (_s, [u, name, p, land, rot]) => createDamage(u, name, p, land, rot),
+      IsLiveInstance: (_s, [e]) => {
+        const d = dmgOfObj(e), f = fx();
+        if (!f || !d) return e instanceof EngineObject && e.cls === DMG_EFFECT;
+        return f.isLiveDamageEffect(d);
+      },
+      DestroyInstance: (_s, [e]) => { const d = dmgOfObj(e); if (d) fx()?.destroyDamageEffect(d); },
     });
     this.host.implement("CX2DamageEffect::CEffect", {
-      GetMainEffect: (e) => new EngineObject(MESH_INST, { name: (e.impl as Impl).name, h: (e.impl as Impl).h }),
-    });
-    this.host.implement("CKTDGXMeshPlayer", {
-      IsLiveInstance: (_s, [m]) => m instanceof EngineObject && m.cls === MESH_INST,
+      GetPos: (e) => vec3Object(dmgOfObj(e)?.pos ?? [0, 0, 0]),
+      SetPos: (e, [p]) => { const d = dmgOfObj(e); if (d) d.pos = v3(p); },
+      GetMainEffect: (e) => {
+        const d = dmgOfObj(e);
+        if (fx() && d) return d.mesh ? new EngineObject(MESH_INST, { name: d.name, h: d.mesh, mesh: d.mesh }) : undefined;
+        return new EngineObject(MESH_INST, { name: (e.impl as Impl).name, h: (e.impl as Impl).h });
+      },
     });
     // KHandleType<...>::IsEqual
     for (const cls of [EFFECT_SET_HANDLE, MESH_HANDLE, "KHandleType<int,CKTDGParticleSystem_CParticleEventSequence_TAG>", "KHandleType<int,CX2DamageEffect_CEffect_TAG>"]) {

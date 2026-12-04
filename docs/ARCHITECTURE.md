@@ -31,7 +31,7 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI), `npclua` (the NPC scripts' Lua hooks against engine bindings backed by the sim), `randomtable` (CKTDXRandomNumbers' table) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI), `npclua` (the NPC scripts' Lua hooks against engine bindings backed by the sim), `randomtable` (CKTDXRandomNumbers' table), `npceffects` (g_pX2Game's effect set / particle / mesh-player / damage-effect managers for the NPCs) and `massfile` (KGCMassFileManager name mapping). |
 | `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
@@ -408,7 +408,7 @@ column-vector form.
   - Group AI, AI_FLY, escape / flee, target priorities other than TP_RANDOM, and the remaining
     condition-table fields (HP / MP, flags, commands, user counts, timers).
   - Line-map rects, bungee lines, extra damage (frozen / shock / slow) and triggers.
-  - Effect sets and sounds are reported as hooks / HUD log but not drawn in the stage view.
+  - Sounds are reported in the HUD log only.
   - FollowTargetPath's jump / down probes are an approximation of the client's.
 
 ### NPC script Lua hooks (`engine/npclua.ts`, `engine/randomtable.ts`)
@@ -443,10 +443,46 @@ column-vector form.
   stayed in WAIT_IDLE without them; with CF_WILLIAM_PPORU_HAS_TARGET it walks to the player and
   runs its attacks. 65 of the 2,653 placed (NPC, world) pairs reach states in 15 s that they never
   reach without Lua.
-- **Not done:** coroutines (none in the VM), sounds, world colour, camera effects and the visual
-  side of the effect-set / particle / mesh calls in the stage view; other units' damage / HP, so
-  hooks that check them see full health; the stubs listed by call count in the sweep (particle
-  SetPosition, XMeshInstance SetPos / SetRotateDegree, GetDirVecToDegree, ...).
+- **Not done:** coroutines (none in the VM), sounds, world colour and camera effects; other
+  units' damage / HP, so hooks that check them see full health; the remaining stubs by call count
+  (GetNearNPCUnitUIDInStart_LUA, GetDirVecToDegree, IsChangedGameUnitScaleByBuff,
+  SetWorldColor_LUA, ...).
+
+### NPC effects (`engine/npceffects.ts`, `render/npceffects.ts`)
+- **Managers:** `NPCEffects` is g_pX2Game's CX2EffectSet, game major / minor CKTDGParticleSystem,
+  game major / minor CKTDGXMeshPlayer and CX2DamageEffect, on the same engines as the effect-set
+  preview. It is stepped once per sim frame after the units (sets, damage effects, mesh players,
+  particles). Damage effects land on the stage's line map (GetLandPosition).
+- **What creates effects:**
+  - the states' EFFECT_SET entries (CommonFrameMove_EffectSet, by animation time, with
+    EFFECT_SET_LIFE_TIME, HYPER and DELETE_EFFECT_SET_ON_STATE_END) through NPCSimHooks;
+  - the Lua bindings (`NPCLuaEffects`): PlayEffectSet_LUA (custom position), StopEffectSet_LUA,
+    CreateSequence_LUA / GameUnitCreateSequence_LUA (name, pos, emit rate, trigger count / time),
+    CreateInstance_LUA for meshes (pos, angle, move axis, layer) and damage effects (unit, name,
+    pos, land height; power rate = GetPowerRate() + 1; rotation = the unit's or vRot), with the
+    instance setters (sequence SetPosition / SetAddRotate / SetAxisAngle / SetLandPosition /
+    SetScaleFactor / SetDrawCount / SetAutoDie, mesh SetPos / SetRotateDegree /
+    SetMoveAxisAngleDegree / SetScale_LUA, damage effect Get/SetPos / GetMainEffect),
+    IsLiveInstance / DestroyInstance, and GetMajorParticle_LUA / GetMajorMeshPlayer_LUA returning
+    NULL once the instance is gone. A missing templet gives NULL (nil) and an unknown set gives
+    INVALID_EFFECTSET_HANDLE, as in the client. ClearEffectSet_LUA only forgets the handle.
+- **Units:** `NPCEffectUnit` is the CX2GUNPC an effect set / damage effect reads: position, land
+  position, facing, dir vector, rotation, UNIT_SCALE, animation time and bones. Bones come from
+  `NPCPose` (render/npcsim.ts), a CPU pose of the sim's clip / time with the unit matrix, cached
+  per frame; GetBonePos_LUA reads it too.
+- **Resources:** CreateInstance opens meshes synchronously, so what an NPC can create is listed
+  ahead of time (`npcEffectRefs`): its states' effect sets plus every string constant of its
+  script's bytecode (`bytecodeStrings`) that names a game effect set, game particle, game
+  mesh-player templet or damage effect, closed over the sets' entries and the damage effects'
+  children. The server sends the templets as one bundle (`GET /api/npceffects?ids=…`,
+  `npcEffectBundle`); `buildStageEffects` loads their meshes / textures / XETs and adds the
+  instances to the scene's draw sort (`scene.extra` in drawWorld). 514 of the 666 placed scripts
+  reference at least one templet; 116 have state EFFECT_SETs.
+- **Preview:** the 副本 tab and `gpusnap --npcsim S` (`--noeffects` turns them off) draw the
+  effects; the HUD / log shows the live set / particle / mesh / damage-effect counts.
+- **Not done:** sounds, camera shakes (simulated, not applied to the view), screen clears,
+  damage checks and hit effects, slash traces, weapon particles (AttachWeaponParticle_LUA) and the
+  NPCs' native C++ effects (X2GUNPCFunc.cpp StepSmoke / DownSmoke ...).
 
 ## Verification
 
@@ -469,6 +505,7 @@ column-vector form.
 | Damage effects | `CX2DamageEffect` source | 3,240 templets load with no script error; every one names a main mesh. With damage effects on, all 3,025 sets play for 20 s at 60 Hz: no exception and no non-finite values. 1,279 sets contain damage effects, and 1,186 of them end by themselves. The sets create 2,138 damage effects; the engine creates 2,853 in total (715 children), plus 5,410 particles and 225 camera shakes. 60 creates fail, on 46 distinct resources (templets or meshes that are not shipped) (`test/engine/damageeffect.test.ts`) |
 | NPC state machine | `CX2GUNPC` / `CX2GUNPCAI` / `CKTDGLineMap` source | Bee.lua parses (23 states, no missing table or unknown next state). In El_Forest_West_Stage3 it runs deterministically (MSVC rand() seed 1): START → WAIT → WALK → WAIT → ATTACK, then the 10 s random jump (JUMP_UP → JUMP_DOWN → LANDING), never below its line. Every (NPC, world) pair placed by the 229 dungeons (2,653 pairs, 666 scripts) runs 5 s at 60 Hz: no exception and no non-finite position or rotation. 27 states name a clip their model lacks (`test/engine/npc.test.ts`) |
 | NPC Lua hooks | `CX2GUNPC` / `CX2Game` / lua_tinker source | The 2,653 pairs run 20 s at 60 Hz with their Lua hooks (about 1.37 M hook calls): 0 Lua errors, no exception, no non-finite value. 4 pairs leave the line map, the same ones as with the hooks off. In stage 10 of dungeon 32200, WilliamPporu_Hard attacks only with its condition functions (`test/engine/npclua.test.ts`) |
+| NPC effects | `CX2EffectSet` / `CKTDGParticleSystem` / `CKTDGXMeshPlayer` / `CX2DamageEffect` Lua bindings | The 2,653 pairs run 20 s with hooks and effects: 355 effect sets (1,423 set effects; 3 entries name templets that are not shipped), 7,864 particle sequences, 204 mesh instances and 700 damage effects created, no exception, no non-finite particle, 0 Lua errors, no created name missing from the refs. Karuso_Battle_Master's MAGIC_ATTACK_C plays its sets and Lua damage effects deterministically (`test/engine/npceffects.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):

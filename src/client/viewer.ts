@@ -28,6 +28,9 @@ import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
 import { NPCLua } from "../shared/engine/npclua.ts";
 import type { LuaTable } from "../shared/lua/types.ts";
 import { browserLua } from "./npclua.ts";
+import { msvcRand } from "../shared/engine/particlesim.ts";
+import { npcEffectSourcesFromBundle, type NPCEffectBundle } from "../shared/engine/npceffects.ts";
+import { attachStageEffects, buildStageEffects } from "../shared/render/npceffects.ts";
 import type { NPCScript } from "../shared/engine/npcstates.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
@@ -454,6 +457,31 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
         npcs.lua = (sc) => { const env = envs.get(sc.file.toLowerCase()); return env && nl.hooks(env); };
       } catch (e) {
         console.warn("NPC Lua hooks unavailable", e);
+      }
+      // the NPCs' effect sets / particles / mesh players / damage effects (engine/npceffects.ts)
+      try {
+        const ids = [...new Set(placed.map((p) => p.unit.npcID))];
+        const rb = await fetch(`/api/npceffects?ids=${ids.join(",")}`);
+        if (rb.ok) {
+          const src = npcEffectSourcesFromBundle((await rb.json()) as NPCEffectBundle);
+          const refs = {
+            sets: [...src.sets.sets.game.keys()],
+            meshes: (Object.keys(src.players.players) as XMeshPlayerId[]).flatMap((player) => [...src.players.players[player].keys()].map((name) => ({ player, name }))),
+            particles: (Object.keys(src.systems.systems) as ParticleSystemId[]).flatMap((system) => [...src.systems.systems[system].keys()].map((sequence) => ({ system, sequence }))),
+            damage: [...src.damage.keys()],
+          };
+          const lq = npcs.lq, sim = npcs;
+          const se = await buildStageEffects(renderer, src, refs,
+            async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; },
+            (n) => loadTexture(n),
+            async (n) => { const b = await fetchAsset(n); try { return b ? new XetFile(b) : undefined; } catch { return undefined; } },
+            { rand: msvcRand(1001), land: (p, rad) => { const l = lq.landPosition(p, rad); return { pos: l.pos, lineIndex: l.line }; }, myUnitPos: () => sim.target.pos });
+          npcs.effects = se.fx;
+          attachStageEffects(scene, se);
+          scene.missing.push(...se.missing);
+        }
+      } catch (e) {
+        console.warn("NPC effects unavailable", e);
       }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) npcs!.add(p, sc); });
     }
