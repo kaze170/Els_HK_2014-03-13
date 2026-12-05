@@ -25,6 +25,9 @@ import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
+import { addUserUnit, ELSWORD_SWORDMAN } from "../shared/render/user.ts";
+import type { UserKey } from "../shared/engine/usersim.ts";
+import type { UserScript } from "../shared/engine/userstates.ts";
 import { attachDebugLines } from "../shared/render/debuglines.ts";
 import { NPCLua } from "../shared/engine/npclua.ts";
 import type { LuaTable } from "../shared/lua/types.ts";
@@ -281,9 +284,14 @@ function frame(now: number) {
   if (pview && playing) pview.pv.step(Math.min(dt * speed, 0.1));
   if (xview && playing) xview.step(Math.min(dt * speed, 0.1));
   if (esview && playing) esview.pv.step(Math.min(dt * speed, 0.1));
-  if (world?.npcs && heldKeys.size) world.npcs.walkTarget((heldKeys.has("ArrowRight") ? 1 : 0) - (heldKeys.has("ArrowLeft") ? 1 : 0), dt);
   if (world && playing) {
     world.npcs?.step(dt * speed);
+    // the camera follows the user unit (F toggles)
+    const up = world.npcs?.user?.sim.pos;
+    if (up && followUser) {
+      const k = 1 - Math.exp(-dt * 4);
+      cam.center = [cam.center[0] + (up[0] - cam.center[0]) * k, cam.center[1] + (up[1] + 120 - cam.center[1]) * k, cam.center[2] + (up[2] - cam.center[2]) * k];
+    }
     worldTime += dt * speed;
     // CKTDGParticleSystem::OnFrameMove with the frame's elapsed time (clamped like a hitch)
     world.scene.particles?.step(Math.min(dt * speed, 0.1));
@@ -373,6 +381,8 @@ function frame(now: number) {
 // ---------------------------------------------------------------------------
 // world mode
 
+/** the camera follows the stage's user unit (F) */
+let followUser = true;
 /** draw the units' collision / attack boxes (B) */
 let showHitBoxes = false;
 let world: { data: WorldData; scene: WorldScene; dungeon?: { info: DungeonInfo; stage: number; sub: number | "all"; units: StageUnit[] }; npcs?: StageNPCSim } | undefined;
@@ -386,20 +396,23 @@ function npcScript(id: number): Promise<NPCScript | undefined> {
   }
   return p;
 }
-/** held arrow keys walk the stage sim's stand-in target */
-const heldKeys = new Set<string>();
+/** the keyboard drives the stage's user unit (engine/usersim.ts: arrows, Z, X; double-tap an arrow to dash) */
+const USER_KEY: Record<string, UserKey> = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", z: "z", x: "x", c: "c" };
 window.addEventListener("keydown", (e: KeyboardEvent) => {
-  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { heldKeys.add(e.key); if (world?.npcs) e.preventDefault(); }
-  // hits (engine/npchit.ts): Z swings the stand-in's combo, B shows the collision boxes, X toggles auto attack
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement;
-  if (!world?.npcs || typing || e.repeat) return;
+  if (!world?.npcs || typing) return;
   const k = e.key.toLowerCase();
-  if (k === "z") world.npcs.playerAttack();
-  else if (k === "b") showHitBoxes = !showHitBoxes;
-  else if (k === "x") world.npcs.autoAttack = !world.npcs.autoAttack;
+  const uk = USER_KEY[k];
+  if (uk) { e.preventDefault(); if (!e.repeat) world.npcs.user?.sim.press(uk); return; }
+  if (e.repeat) return;
+  // B shows the collision / attack boxes, A toggles auto attack, R revives the user
+  if (k === "b") showHitBoxes = !showHitBoxes;
+  else if (k === "a") world.npcs.autoAttack = !world.npcs.autoAttack;
+  else if (k === "r") world.npcs.user?.sim.revive();
+  else if (k === "f") followUser = !followUser;
 });
-window.addEventListener("keyup", (e: KeyboardEvent) => heldKeys.delete(e.key));
-window.addEventListener("blur", () => heldKeys.clear());
+window.addEventListener("keyup", (e: KeyboardEvent) => { const uk = USER_KEY[e.key.toLowerCase()]; if (uk) world?.npcs?.user?.sim.release(uk); });
+window.addEventListener("blur", () => world?.npcs?.user?.sim.releaseAll());
 interface DungeonInfo { id: number; d: Dungeon & { worldNames: Record<string, string | null> } }
 let dungeonInfo: DungeonInfo | undefined;
 let worldTime = 0;
@@ -456,7 +469,7 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       placed);
     scene.missing.push(...missing);
     // CX2GUNPC state machines on the stage's line map (engine/npcsim.ts)
-    if (w.lineMap && placed.length) {
+    if (w.lineMap) {
       npcs = new StageNPCSim(w.lineMap);
       placed.sort((a, b) => dungeon.units.indexOf(a.unit) - dungeon.units.indexOf(b.unit));
       const scripts = await Promise.all(placed.map((p) => npcScript(p.unit.npcID)));
@@ -496,6 +509,19 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
         console.warn("NPC effects unavailable", e);
       }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) npcs!.add(p, sc); });
+      // the user unit: Elsword (CX2GUUser + CX2GUElsword_SwordMan, engine/usersim.ts) at the red team start
+      try {
+        const rs = await fetch(`/api/userscript/${ELSWORD_SWORDMAN.script}`);
+        if (rs.ok) {
+          const us = (await rs.json()) as UserScript;
+          const added = await addUserUnit(renderer, scene, ELSWORD_SWORDMAN,
+            async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; }, (n) => loadTexture(n));
+          scene.missing.push(...added.missing);
+          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel });
+        }
+      } catch (e) {
+        console.warn("user unit unavailable", e);
+      }
       const sim = npcs;
       attachDebugLines(scene, renderer.device, renderer.format, renderer.depthFormat, renderer.sampleCount, (b) => sim.debugLines(b), () => showHitBoxes);
     }

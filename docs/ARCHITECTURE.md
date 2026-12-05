@@ -535,6 +535,53 @@ column-vector form.
   reflect, DIE_FLY, damage effects as attackers, MP / soul gains, damage numbers, the 2-D
   ATTACK_TIME projectile sequence, the hit white blink, StopAllUnit lists, camera crash and the
   stand-in's own motions / reactions.
+- The stand-in described above was replaced by the user unit in the next milestone (below);
+  `STANDIN_COMBO` stays as a checked copy of Elsword's Z combo DAMAGE_DATA.
+
+### Player character (`engine/userstates.ts`, `engine/usersim.ts`, `render/user.ts`)
+- **Script:** `readUserScript` reads a class script (Elsword_SwordMan.lua) the way CX2GUUser::Init
+  / InitState do: INIT_PHYSIC (RELOAD_ACCEL 2000, G_ACCEL 4000, MAX_G_SPEED −2000, WALK 500, RUN
+  740, JUMP 1500, DASH_JUMP 2300), INIT_COMPONENT's unit size (70 × 150) and, per state table,
+  ANIM_NAME / PLAY_TYPE / TRANSITION / ANIM_SPEED, LAND_CONNECT, APPLY_MOTION_OFFSET, SPEED_X / Y,
+  PASSIVE_SPEED, SPEED_TIME%d, INVINCIBLE, SUPER_ARMOR(_TIME), ATTACK_TIME%d, DAMAGE_DATA,
+  ENABLE / DISABLE_ATTACKBOX, EVENT_PROCESS_TIME%d (key window + change time), SOUND_PLAY%d and
+  FLIP_DIR_END. `ELSWORD_SWORDMAN_STATES` lists the 58 tables the sim uses (InitStateCommon's
+  common states, the basic moves, the first-class combos).
+- **Frame** (`UserSim.step`, CX2GUUser::OnFrameMove): SetInputData, then (unless a hit stop time
+  is running) DoStateEndStartFuture → FrameMoveFuture + CommonFrameMoveFuture → EventProcess →
+  FrameMove + CommonFrameMove (physics, landing, animation, attack windows, invincibility).
+- **Input** (CKTDIDevice / InputData): per key `one` (edge), `pure` (held), `oneDouble` and
+  `pureDouble` (a re-press within 0.4 s, held). canNotAttack / canNotJump timers clear Z / X / C
+  and ↑. Combos are edge triggered: holding Z swings once.
+- **States:** WAIT (Fatal at ≤ 25 % HP) / WALK / DASH (double tap) / DASH_END, JUMP_READY → UP →
+  DOWN → LANDING (WAIT jumps straight to JUMP_UP), down-jump through CanDown lines, DASH_JUMP and
+  its landing; COMBO_Z1..Z4, X1..X3 (+ X3a), DASH_COMBO_Z1 / Z2 / X, the dash-jump combos DJ_Z1..Z3
+  (a key during Z1 / Z2 queues the next attack for the motion's end; Z3 checks damage at
+  0.26 < t < 0.37 and lands in Z3_LANDING after a hit) and DJ_X1 / X2 (X2 dives at MAX_G_SPEED
+  and lands in X2_LANDING). Physics: line following with LineQuery, gravity, reload accel to the
+  passive speed, wall / edge falls (y −45 off a ground line), anim move from the move bone.
+- **Hits:** ATTACK_TIME windows call `hooks.damageCheck` with the state's DAMAGE_DATA (hit list,
+  STOP_TIME_ATT on a hit). `damageReact` is CX2GUUser::DamageReact + DamageReactStateChange:
+  NO_DAMAGE when dead or invincible, attacker side, back speed, STOP_TIME_DEF, GetFinalDamage,
+  SMALL / BIG (FRONT / BACK, AIR_SMALL in the air), DOWN (AIR_DOWN), UP / FLY (fly count) →
+  landing → DOWN → STANDUP; HP 0 → DIE_FRONT / BACK, fade, GUSI_DIE. `revive` restores HP.
+- **Model:** the class motion (Motion_Elsword_SwordMan.x, 170 clips) is only the skeleton
+  (SetAnimXSkinMesh without AddModelXSkinMesh: `SceneUnit.skeletonOnly`); the body is the basic
+  equipment from Item.kim, drawn as `SceneUnit.items`: items 1–6 UT_SKIN
+  (Mesh_ElSword_Basic_*_Sorted.x, skinned on the motion's bones) and item 7 UT_ATTACH_ANIM
+  (Mesh_Elsword_Basic_Weapon.X on Dummy1_Rhand, clip "normal"; `itemWorld` = attachRoot +
+  combine). RT_CARTOON_BLACK_EDGE with outline 1.2. The class motion's COLLISION / ATTACK_SPHERE
+  frames have no helper meshes (radius 0), so the boxes come from Motion_Elsword.x by frame name
+  (`remapTemplates`); the weapon adds ATTACK_LINE Sword (UpdateEquipCollisionData).
+- **Stage view** (`StageNPCSim.setUser`): the user spawns at the red team start (or `--target`),
+  is the NPCs' AI target and takes their hits; its attacks hit NPCs through the same DamageCheck.
+  ←/→ walk (double tap: dash), ↑ jump, ↓ down-jump, Z / X attack, A auto attack (walks up and taps
+  Z), R revive, B boxes, F camera follow; the HUD shows the user's state, clip, HP and hits. The
+  server serves the parsed script at `GET /api/userscript/<file>`. `gpusnap --npcsim S` adds the
+  user (`--nouser`, `--userstate`, `--userkeys "t:key,t:key+,t:key-"`, `--userlog`, `--follow`).
+- **Not done:** skills (A/S/D/C specials, hyper mode), MP / soul gains, wall jump / climbing,
+  unit push, guard, buffs, other classes, slash traces, sounds (logged only), the user's effect
+  sets / damage effects.
 
 ## Verification
 
@@ -559,6 +606,7 @@ column-vector form.
 | NPC Lua hooks | `CX2GUNPC` / `CX2Game` / lua_tinker source | The 2,653 pairs run 20 s at 60 Hz with their Lua hooks (about 1.37 M hook calls): 0 Lua errors, no exception, no non-finite value. 4 pairs leave the line map, the same ones as with the hooks off. In stage 10 of dungeon 32200, WilliamPporu_Hard attacks only with its condition functions (`test/engine/npclua.test.ts`) |
 | NPC effects | `CX2EffectSet` / `CKTDGParticleSystem` / `CKTDGXMeshPlayer` / `CX2DamageEffect` Lua bindings | The 2,653 pairs run 20 s with hooks and effects: 355 effect sets (1,423 set effects; 3 entries name templets that are not shipped), 7,864 particle sequences, 204 mesh instances and 700 damage effects created, no exception, no non-finite particle, 0 Lua errors, no created name missing from the refs. Karuso_Battle_Master's MAGIC_ATTACK_C plays its sets and Lua damage effects deterministically (`test/engine/npceffects.test.ts`) |
 | Hits / damage | `KTDXCollision` / `CX2DamageManager` / `CX2GUNPC` source | Bee and Elsword box radii match AddCollisionData; Bee's DAMAGE_DATA / INVINCIBLE parse; the stand-in combo matches Elsword_SwordMan.lua; the 14 impact particles exist in game major. In El_Forest_West_Stage3 a level-10 Bee (HP 5,354) lunges, hits the stand-in once (DOWN), takes SMALL_DAMAGE from the front, dies in BEE_DYING_LAND, fades and ends in GUSI_DIE. One stage per world (345 worlds, 5,685 units, 43 models without boxes) runs 15 s with Lua, effects and the auto-attacking stand-in: no exception, no non-finite value, 4,426 player hits, 73 NPC hits, 56 kills; 26 Lua errors from script bugs reached only when states are interrupted (a nil global `pDamageEffect` in Lizardman_Older_Black, a missing `MovePos`), one unshipped particle (WALLY_9TH_Spark) (`test/engine/npchit.test.ts`) |
+| Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -586,6 +634,8 @@ Oracle notes (Unicorn, 32-bit):
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine in the world view (the 副本 tab runs it). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
+- **Player:** one class (Elsword sword man, basic equipment), no skills or special moves,
+  climbing, push, guard or MP; no other users / PvP.
 - **Damage effects:** visual side only (no damage manager, hit checks, lock-on, black holes or
   follow-line). The impact point is (0, 0, 0) and the land is flat.
 - **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load

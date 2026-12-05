@@ -197,6 +197,7 @@ async function snapWorld(which: string): Promise<void> {
   const v3 = (s?: string) => (s ? (s.split(",").map(Number) as [number, number, number]) : undefined);
   const { addStageUnits, stageCameraOrbit } = await import("../shared/render/dungeon.ts");
   const { XetFile } = await import("../shared/formats/xet.ts");
+  let followAt: [number, number, number] | undefined;
   if (units.length) {
     const placed: import("../shared/render/npcsim.ts").PlacedStageUnit[] = [];
     const miss = await addStageUnits(r, scene, units, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
@@ -264,14 +265,50 @@ async function snapWorld(which: string): Promise<void> {
         console.log(`  npcsim effects: ${refs.sets.size} effect sets, ${refs.meshes.size} mesh templets, ${refs.particles.size} particles, ${refs.damage.size} damage effects referenced${se.missing.length ? `; missing ${se.missing.length} resources` : ""}`);
       }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) sim.add(p, sc); });
-      // hits (engine/npchit.ts): --autoattack lets the stand-in swing at NPCs in reach, --boxes draws the collision boxes
+      // the user unit (engine/usersim.ts: Elsword at the target / red team start) unless --nouser
+      if (!args.includes("--nouser")) {
+        const { addUserUnit, ELSWORD_SWORDMAN } = await import("../shared/render/user.ts");
+        const { readUserScript } = await import("../shared/engine/userstates.ts");
+        const env = host.loadManager(ELSWORD_SWORDMAN.script);
+        const added = await addUserUnit(r, scene, ELSWORD_SWORDMAN, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
+          (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } });
+        if (env && added.unit) {
+          const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), { startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel });
+          console.log(`  npcsim user: ${ELSWORD_SWORDMAN.script} (${Object.keys(us.sim.script.states).length} states), ${added.unit.items?.length ?? 0} items, ${us.itemBoxes.reduce((n, x) => n + x.boxes.attack.length, 0) + us.boxes.attack.length} attack boxes${added.missing.length ? `; missing ${added.missing.join(", ")}` : ""}`);
+        }
+      }
+      // --userkeys "0.2:right+,0.9:right-,1.0:z,1.3:z": timed key presses for the user (t:key tap, t:key+ hold, t:key- release)
+      const keyEvents = (opt("--userkeys") ?? "").split(",").filter(Boolean).map((e) => {
+        const [tt, kk] = e.split(":");
+        const mode = kk!.endsWith("+") ? "press" : kk!.endsWith("-") ? "release" : "tap";
+        return { t: Number(tt), key: kk!.replace(/[+-]$/, "") as import("../shared/engine/usersim.ts").UserKey, mode, done: false };
+      });
+      // hits (engine/npchit.ts): --autoattack lets the user walk up to NPCs and press Z, --boxes draws the collision boxes
       sim.autoAttack = args.includes("--autoattack");
       if (args.includes("--boxes")) {
         const { attachDebugLines } = await import("../shared/render/debuglines.ts");
         attachDebugLines(scene, device, r.format, r.depthFormat, r.sampleCount, (b) => sim.debugLines(b));
       }
       const secs = Number(opt("--npcsim"));
-      for (let k = 0; k < Math.round(secs * 60); k++) sim.step(1 / 60);
+      const tapped: import("../shared/engine/usersim.ts").UserKey[] = [];
+      for (let k = 0; k < Math.round(secs * 60); k++) {
+        const u = sim.user?.sim;
+        if (u) {
+          for (const kk of tapped.splice(0)) u.release(kk);
+          for (const e of keyEvents) {
+            if (e.done || sim.time + 1e-9 < e.t) continue;
+            e.done = true;
+            if (e.mode === "release") u.release(e.key); else u.press(e.key);
+            if (e.mode === "tap") tapped.push(e.key);
+          }
+        }
+        sim.step(1 / 60);
+      }
+      if (args.includes("--userlog") && sim.user) for (const l of sim.user.sim.log) console.log(`  user ${l.time.toFixed(2)} ${l.kind} ${l.text}`);
+      if (args.includes("--follow") && sim.user) {
+        const p = sim.user.sim.pos;
+        followAt = [p[0], p[1] + 110, p[2]];
+      }
       for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);
       if (se) {
         const st = se.fx.stats;
@@ -287,6 +324,7 @@ async function snapWorld(which: string): Promise<void> {
     if (miss.length) console.log(`  missing NPC models: ${miss.join(", ")}`);
   }
   const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;
+  if (orbit && followAt) { orbit.center = followAt; orbit.distance = Number(opt("--distance") ?? 700); orbit.pitch = 0.12; }
   const cam = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
   let drawn = 0, nParticles = 0;
   const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { ({ drawn, particles: nParticles } = drawWorld(pass, r, scene, cam)); });

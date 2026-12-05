@@ -5,9 +5,10 @@
  * (with the move bone's x/z zeroed, m_bApplyMotionOffset) and the CX2GUNPC matrix
  * Scale(UNIT_SCALE) · RotateDegree(dirDegree + ADD_ROTATE) · Move(pos).
  *
- * The AI's target is a stand-in user unit ("player"): a point on the line map at the first
- * red-team start position (or the first start position), which the viewer can walk along the
- * lines (walkTarget).
+ * The AI's target is the user unit (`target`): before `setUser` a fixed point on the line map at
+ * the first red-team start position (or the first start position); after it, Elsword's
+ * CX2GUUser state machine (engine/usersim.ts) driven by the keyboard (`user.sim.press` /
+ * `release`), drawn as a scene unit with its equipment.
  *
  * With `lua` set (a factory giving each script's NPCLuaHooks, see engine/npclua.ts and
  * luaWorld) the scripts' Lua hooks run against these units. With `effects` set (before `add`)
@@ -15,11 +16,11 @@
  * one effect frame after each sim frame; bone positions come from a CPU pose of the unit (NPCPose).
  *
  * Hits (engine/npchit.ts, `hits`): every unit gets its model's COLLISION_* / ATTACK_* boxes,
- * posed from NPCPose each check. An NPC inside an ATTACK_TIME window runs DamageCheck against
- * the stand-in player and the other teams' units; the stand-in has Elsword's three collision
- * spheres and HP, and `playerAttack` swings Elsword's ground combo (ESSI_COMBO_Z1..Z4
- * DAMAGE_DATA, a sphere in front of the stand-in) at the NPCs, which react, die and fade out.
- * Impact particles are the client's: FireDamageImpact* (NPC attacker) / DamageImpact* (user).
+ * posed from its UnitPose each check. An NPC inside an ATTACK_TIME window runs DamageCheck against
+ * the user and the other teams' units; the user's ATTACK_TIME windows check its weapon's
+ * ATTACK_LINE ("Sword", on Dummy1_Rhand) and the motion's ATTACK_SPHERE boxes against the NPCs.
+ * Units react, die and fade out. Impact particles are the client's: FireDamageImpact* (NPC
+ * attacker) / DamageImpact* (user attacker).
  */
 import type { StageUnit } from "../engine/dungeon.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
@@ -28,13 +29,16 @@ import { findMoveBone, NPCSim, npcSimStatus, type NPCLuaHooks, type NPCTargetUni
 import type { NPCLuaWorld } from "../engine/npclua.ts";
 import type { NPCScript } from "../engine/npcstates.ts";
 import { msvcRand } from "../engine/particlesim.ts";
-import { CollisionSet, damageCheck, finalDamage, HitUnitList, modelCollisionTemplates, npcImpactParticles, ReactType, STANDIN_COMBO, userImpactParticles, type CollisionData, type CollisionTemplate, type DamageHit, type HitAttacker, type HitResult, type HitTarget, type ImpactParticle } from "../engine/npchit.ts";
+import { CollisionSet, damageCheck, modelCollisionTemplates, npcImpactParticles, ReactType, userImpactParticles, type CollisionData, type CollisionTemplate, type HitAttacker, type HitTarget, type ImpactParticle } from "../engine/npchit.ts";
 import { GUSI_DIE } from "../engine/npcstates.ts";
+import { UserSim, userSimStatus, type UserSimOptions } from "../engine/usersim.ts";
+import type { UserScript } from "../engine/userstates.ts";
+import type { XSkinAnim } from "../engine/xmeshsim.ts";
 import type { LineBatch } from "./debuglines.ts";
 import type { NPCBones, NPCEffects } from "../engine/npceffects.ts";
 import type { Mat4 } from "./math.ts";
 import { combine, sampleLocal, type Model } from "./model.ts";
-import { objectMatrix, type SceneUnit } from "./world.ts";
+import { itemWorld, objectMatrix, type SceneUnit } from "./world.ts";
 
 const DEG = Math.PI / 180;
 export const NPC_SIM_STEP = 1 / 60;
@@ -47,46 +51,53 @@ export interface StageSimUnit {
   sim: NPCSim;
   addRotate: Vec3;
   error?: string;
-  pose: NPCPose;
+  pose: UnitPose;
   /** the model's collision / attack boxes */
   boxes: CollisionSet;
   hitTarget: HitTarget;
   attacker: HitAttacker;
 }
 
-/** The stand-in user unit's combat state (Elsword-like). */
-export interface StandInPlayer {
-  team: number;
-  hp: number;
-  maxHP: number;
-  right: boolean;
-  atkPhysic: number;
-  atkMagic: number;
-  defPhysic: number;
-  defMagic: number;
-  level: number;
-  /** next ESSI_COMBO_Z index and the time of the last swing */
-  combo: number;
-  swingTime: number;
-  swingState?: string;
-  /** the last swing's attack sphere (debug view) */
-  swingBox?: CollisionData;
-  lastHit?: { time: number; react: ReactType; damage: number };
-  hits: number;
-  hitted: number;
+/** The user unit in the stage: its sim, scene unit (motion + equipment) and boxes. */
+export interface StageUser {
+  sim: UserSim;
+  scene: SceneUnit;
+  pose: UnitPose;
+  /** the motion's COLLISION_* / ATTACK_SPHERE* boxes and the attached items' ATTACK_LINE boxes */
+  boxes: CollisionSet;
+  itemBoxes: { item: NonNullable<SceneUnit["items"]>[number]; boxes: CollisionSet; world: Float32Array }[];
+  hitTarget: HitTarget;
+  attacker: HitAttacker;
+  error?: string;
 }
 
-/** Elsword's COLLISION_SPHERE1_Face / 2_Upbody / 3_Lowbody (Motion_Elsword.x, bind pose) */
-const PLAYER_BOXES: readonly { name: string; y: number; r: number }[] = [
-  { name: "Face", y: 117, r: 46.77 }, { name: "Upbody", y: 74, r: 44.17 }, { name: "Lowbody", y: 10, r: 51.96 },
-];
+/**
+ * The motion's boxes, or (when `alt` has more: the same skeleton with the box meshes) `alt`'s
+ * templates moved onto the motion's frames by name.
+ */
+export function remapTemplates(own: CollisionTemplate[], model: Model, alt?: CollisionTemplate[], altModel?: Model): CollisionTemplate[] {
+  if (!alt || !altModel || alt.length <= own.length) return own;
+  const index = new Map<string, number>();
+  model.frames.forEach((f, i) => { if (!index.has(f.name)) index.set(f.name, i); });
+  const at = (i: number | undefined) => (i === undefined ? undefined : index.get(altModel.frames[i]!.name));
+  const out: CollisionTemplate[] = [];
+  for (const t of alt) {
+    const frame = at(t.frame), endFrame = at(t.endFrame);
+    if (frame === undefined || (t.endFrame !== undefined && endFrame === undefined)) continue;
+    out.push({ ...t, frame, endFrame });
+  }
+  return out;
+}
+
+/** What a pose follows: a sim's clock and skin anim (NPCSim, UserSim). */
+export interface PoseSource { readonly time: number; readonly anim: XSkinAnim }
 
 /** The skin anim's frame matrices for the sim's current clip / time (computed on demand, cached per frame). */
-export class NPCPose implements NPCBones {
+export class UnitPose implements NPCBones {
   private readonly world: Float32Array;
   private readonly index = new Map<string, number>();
   private stamp = -1;
-  constructor(readonly model: Model, readonly sim: NPCSim, readonly matrix: () => Mat4, readonly moveBone?: number) {
+  constructor(readonly model: Model, readonly sim: PoseSource, readonly matrix: () => Mat4, readonly moveBone?: number) {
     this.world = new Float32Array(model.frames.length * 16);
     model.frames.forEach((f, i) => { if (!this.index.has(f.name)) this.index.set(f.name, i); });
   }
@@ -117,38 +128,55 @@ export class NPCPose implements NPCBones {
     return [this.world[i * 16 + 12]!, this.world[i * 16 + 13]!, this.world[i * 16 + 14]!];
   }
 }
+/** @deprecated the old name of UnitPose */
+export const NPCPose = UnitPose;
+export type NPCPose = UnitPose;
 
 export class StageNPCSim {
   readonly lq: LineQuery;
   readonly units: StageSimUnit[] = [];
+  /** the NPCs' target: the user unit once `setUser` ran, else a fixed point (`spawn`) */
   readonly target: NPCTargetUnit;
+  /** where the user starts (and the target before there is a user) */
+  readonly spawn: { pos: Vec3; lineIndex: number };
+  user?: StageUser;
   time = 0;
   private acc = 0;
   /** the first exception from the effects' step (they stop being reported after it) */
   effectError?: string;
   /** the Lua hooks for a script (undefined: the script's Lua functions are not run) */
   lua?: (script: NPCScript) => NPCLuaHooks | undefined;
-  /** the world the Lua bindings see: these units, the stand-in player, the line map */
+  /** the world the Lua bindings see: these units, the user, the line map */
   readonly luaWorld: NPCLuaWorld;
   /** the game's effect managers for these units (set before `add`) */
   get effects(): NPCEffects | undefined { return this.luaWorld.effects as NPCEffects | undefined; }
   set effects(fx: NPCEffects | undefined) { this.luaWorld.effects = fx; }
-  /** run DamageCheck for the NPCs' attacks (and let playerAttack hit them) */
+  /** run DamageCheck for the units' attacks */
   hits = true;
-  /** the stand-in swings at NPCs within reach on its own (every 0.3 s) */
+  /** the user attacks on its own: faces the nearest live NPC in reach and presses Z (gpusnap, demos) */
   autoAttack = false;
-  readonly player: StandInPlayer = {
-    team: 0, hp: 8000, maxHP: 8000, right: true, atkPhysic: 1000, atkMagic: 1000, defPhysic: 300, defMagic: 300, level: 10,
-    combo: 0, swingTime: -10, hits: 0, hitted: 0,
-  };
-  private readonly playerTarget: HitTarget;
+  /** the user comes back with full HP 2 s after it died */
+  autoRevive = true;
   private readonly templates = new WeakMap<Model, CollisionTemplate[]>();
+  private deadTime = -1;
 
   constructor(readonly lineMap: LineMap, seed = 1) {
     this.lq = new LineQuery(lineMap);
     const s = lineMap.redTeamStart[0] ?? [...lineMap.startPos.entries()].sort((a, b) => a[0] - b[0])[0]?.[1];
-    this.target = { name: "player", pos: s ? [...s.pos] : [0, 0, 0], lineIndex: s?.lineIndex ?? 0 };
+    this.spawn = { pos: s ? [...s.pos] : [0, 0, 0], lineIndex: s?.lineIndex ?? 0 };
     this.seed = seed;
+    const self = this;
+    this.target = {
+      name: "player",
+      get pos() { return self.user?.sim.pos ?? self.spawn.pos; },
+      set pos(p: Vec3) {
+        if (self.user) self.user.sim.teleport(p);
+        else { self.spawn.pos = [...p]; const n = self.lq.nearestLine(p); if (n.line >= 0) self.spawn.lineIndex = n.line; }
+      },
+      get lineIndex() { return self.user?.sim.lineIndex ?? self.spawn.lineIndex; },
+      set lineIndex(i: number) { if (self.user) self.user.sim.lineIndex = i; else self.spawn.lineIndex = i; },
+      get dead() { return !!self.user?.sim.dead; },
+    };
     this.luaWorld = {
       lineMap, lq: this.lq,
       npcs: () => this.units.map((u) => u.sim),
@@ -156,16 +184,14 @@ export class StageNPCSim {
       time: () => this.time,
       bonePos: (npc, bone) => this.units.find((u) => u.sim === npc)?.pose.bonePos(bone),
     };
-    const self = this;
-    this.playerTarget = {
-      get team() { return self.player.team; },
-      get dead() { return !!self.target.dead; },
-      get pos() { return self.target.pos; },
-      collisionBoxes: () => this.playerBoxes(),
-      damageReact: (h) => this.playerDamageReact(h),
-    };
   }
   private seed: number;
+
+  private templatesOf(m: Model): CollisionTemplate[] {
+    let tpl = this.templates.get(m);
+    if (!tpl) { tpl = modelCollisionTemplates(m); this.templates.set(m, tpl); }
+    return tpl;
+  }
 
   /** attach a sim to a placed unit (its scene unit becomes driven) */
   add(placed: PlacedStageUnit, script: NPCScript): StageSimUnit {
@@ -187,11 +213,9 @@ export class StageNPCSim {
       },
     });
     self = sim;
-    const pose = new NPCPose(placed.model, sim, () => placed.scene.matrix, mb?.frame);
+    const pose = new UnitPose(placed.model, sim, () => placed.scene.matrix, mb?.frame);
     fx?.addUnit(sim, pose, u.scale);
-    let tpl = this.templates.get(placed.model);
-    if (!tpl) { tpl = modelCollisionTemplates(placed.model); this.templates.set(placed.model, tpl); }
-    const boxes = new CollisionSet(tpl);
+    const boxes = new CollisionSet(this.templatesOf(placed.model));
     const posed = () => { boxes.update(pose.frames()); return boxes; };
     su = {
       placed, sim, pose, boxes, addRotate: [u.rotateDegree[0] - u.dirDegree[0], u.rotateDegree[1] - u.dirDegree[1], u.rotateDegree[2] - u.dirDegree[2]],
@@ -226,6 +250,66 @@ export class StageNPCSim {
     return su;
   }
 
+  /**
+   * Put the user unit in: a CX2GUUser sim over `script` at `spawn`, driving `scene` (its motion
+   * model, with the equipment in `scene.items`; attached items' ATTACK_LINEs become attack boxes).
+   */
+  setUser(scene: SceneUnit, script: UserScript, opt: Partial<UserSimOptions> & { boxModel?: Model } = {}): StageUser {
+    const model = scene.model;
+    const mb = findMoveBone(model.frames);
+    let su: StageUser | undefined;
+    const sim = new UserSim(script, this.lq, model.clips, {
+      pos: this.spawn.pos, lineIndex: this.spawn.lineIndex, moveBone: mb, rand: msvcRand(this.seed + 777), ...opt,
+      hooks: {
+        damageCheck: (_u, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.units.filter((u) => !u.error).map((u) => u.hitTarget)) : []),
+        attackResult: (_u, h) => this.impact(userImpactParticles(h.react), h.impact),
+        ...opt.hooks,
+      },
+    });
+    const pose = new UnitPose(model, sim, () => scene.matrix, mb?.frame);
+    const boxes = new CollisionSet(remapTemplates(this.templatesOf(model), model, opt.boxModel && this.templatesOf(opt.boxModel), opt.boxModel));
+    const itemBoxes = (scene.items ?? []).filter((it) => it.attach).map((item) => ({ item, boxes: new CollisionSet(this.templatesOf(item.model)), world: new Float32Array(item.model.frames.length * 16) }))
+      .filter((x) => x.boxes.templates.length);
+    const posed = () => {
+      const w = pose.frames();
+      boxes.update(w);
+      for (const x of itemBoxes) if (itemWorld(x.item, model, w, x.world)) x.boxes.update(x.world);
+      return boxes;
+    };
+    su = {
+      sim, scene, pose, boxes, itemBoxes,
+      hitTarget: {
+        get team() { return sim.team; },
+        get dead() { return sim.dead; },
+        get pos() { return sim.pos; },
+        collisionBoxes: () => posed().collision,
+        damageReact: (h) => sim.damageReact(h),
+      },
+      attacker: {
+        get team() { return sim.team; },
+        get pos() { return sim.pos; },
+        get right() { return sim.right; },
+        get atkPhysic() { return sim.stat.atkPhysic; },
+        get atkMagic() { return sim.stat.atkMagic; },
+        get level() { return sim.level; },
+        attackBoxes: () => {
+          posed();
+          const b = [...boxes.attack, ...itemBoxes.flatMap((x) => x.boxes.attack)];
+          for (const d of b) d.enable = sim.attackBoxEnabled.get(d.name) ?? true;
+          return b;
+        },
+      },
+    };
+    scene.drive = () => ({
+      clip: sim.anim.clip, seconds: sim.anim.currTime,
+      zeroMoveBone: mb && sim.anim.applyMoveBone && sim.anim.applyMotionOffset ? mb.frame : undefined,
+      show: sim.show && sim.gameState !== GUSI_DIE, alpha: sim.alpha,
+    });
+    this.user = su;
+    this.placeUser();
+    return su;
+  }
+
   private place(su: StageSimUnit): void {
     const s = su.sim, sc = su.placed.unit.scale;
     const a = s.addRotateDegree;
@@ -234,13 +318,31 @@ export class StageNPCSim {
     su.pose.invalidate();
   }
 
+  /** the user's matrix: RotateDegree(dirDegree) · Move(pos) (unit scale 1) */
+  private placeUser(): void {
+    const u = this.user;
+    if (!u) return;
+    const s = u.sim;
+    u.scene.matrix.set(objectMatrix(s.pos, [s.dirDegree[0] * DEG, s.dirDegree[1] * DEG, s.dirDegree[2] * DEG], [1, 1, 1]));
+    u.pose.invalidate();
+  }
+
   /** advance the sims by `dt` seconds of game time (fixed 60 Hz steps, at most 0.25 s per call) */
   step(dt: number): void {
     this.acc += Math.min(dt, 0.25);
     while (this.acc >= NPC_SIM_STEP) {
       this.acc -= NPC_SIM_STEP;
       this.time += NPC_SIM_STEP;
-      if (this.autoAttack) this.autoSwing();
+      const u = this.user;
+      if (u && !u.error) {
+        if (this.autoAttack) this.autoInput(u.sim);
+        try { u.sim.step(NPC_SIM_STEP); } catch (e) { u.error = String(e); }
+        this.placeUser();
+        if (u.sim.gameState === GUSI_DIE && this.autoRevive) {
+          if (this.deadTime < 0) this.deadTime = this.time;
+          else if (this.time - this.deadTime > 2) { u.sim.revive(); this.deadTime = -1; }
+        }
+      }
       for (const su of this.units) {
         if (su.error || su.sim.gameState === GUSI_DIE) continue;
         try { su.sim.step(NPC_SIM_STEP); } catch (e) { su.error = String(e); }
@@ -249,13 +351,14 @@ export class StageNPCSim {
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
     }
     for (const su of this.units) this.place(su);
+    this.placeUser();
   }
 
   // --- hits -------------------------------------------------------------------
 
-  /** everything an attack can hit: the stand-in player and the NPCs */
+  /** everything an attack can hit: the user and the NPCs */
   hitTargets(): HitTarget[] {
-    return [this.playerTarget, ...this.units.filter((u) => !u.error).map((u) => u.hitTarget)];
+    return [...(this.user && !this.user.error ? [this.user.hitTarget] : []), ...this.units.filter((u) => !u.error).map((u) => u.hitTarget)];
   }
 
   private impact(list: ImpactParticle[], pos: Vec3, npc?: NPCSim): void {
@@ -264,74 +367,26 @@ export class StageNPCSim {
     for (const p of list) fx.createParticle(p.name, pos, true, { minEmitRate: p.minEmitRate, maxEmitRate: p.maxEmitRate, triggerCount: p.triggerCount, triggerTime: -1, drawCount: p.drawCount }, npc);
   }
 
-  private playerBoxes(): CollisionData[] {
-    const p = this.target.pos;
-    return PLAYER_BOXES.map((b) => ({ shape: "sphere", guard: false, name: b.name, enable: true, radius: b.r, start: [p[0], p[1] + b.y, p[2]] }));
-  }
-
-  /** the stand-in's facing direction on its line */
-  private playerDir(): Vec3 {
-    const d = this.lq.line(this.target.lineIndex)?.dirVector ?? [1, 0, 0];
-    const s = this.player.right ? 1 : -1;
-    return [d[0]! * s, d[1]! * s, d[2]! * s];
-  }
-
-  /** the stand-in takes a hit (no reaction states: knock-back along the line, HP refills at 0) */
-  private playerDamageReact(h: DamageHit): ReactType {
-    const p = this.player, d = h.data;
-    if (d.reactType === ReactType.NO_DAMAGE) return ReactType.NO_DAMAGE;
-    const dmg = d.noDamage ? 0 : finalDamage(d, { physic: h.attacker.atkPhysic, magic: h.attacker.atkMagic, level: h.attacker.level }, { physic: p.defPhysic, magic: p.defMagic });
-    p.hp -= dmg;
-    if (p.hp <= 0) p.hp = p.maxHP;
-    p.hitted++;
-    p.lastHit = { time: this.time, react: d.reactType, damage: dmg };
-    const dir = this.lq.line(this.target.lineIndex)?.dirVector ?? [1, 0, 0];
-    const t = this.target.pos, a = h.attacker.pos;
-    const away = Math.sign((t[0] - a[0]) * dir[0]! + (t[2] - a[2]) * dir[2]!) || (h.attacker.right ? 1 : -1);
-    if (d.backSpeed.x > 0) this.walkTarget(away, 0.12, d.backSpeed.x, false);
-    return d.reactType;
-  }
-
-  /**
-   * One swing of the stand-in's ground combo (ESSI_COMBO_Z1..Z4, the next one within 0.8 s of
-   * the last): DamageCheck of a sphere in front of it against the NPCs. Returns the hits.
-   */
-  playerAttack(): HitResult[] {
-    const p = this.player, t = this.target;
-    if (this.time - p.swingTime > 0.8) p.combo = 0;
-    const c = STANDIN_COMBO[p.combo]!;
-    p.combo = (p.combo + 1) % STANDIN_COMBO.length;
-    p.swingTime = this.time;
-    p.swingState = c.state;
-    const dir = this.playerDir();
-    const box: CollisionData = { shape: "sphere", guard: false, name: "Sword", enable: true, radius: 70, start: [t.pos[0] + dir[0] * 90, t.pos[1] + 80, t.pos[2] + dir[2] * 90] };
-    p.swingBox = box;
-    if (!this.hits) return [];
-    const attacker: HitAttacker = { team: p.team, pos: t.pos, right: p.right, atkPhysic: p.atkPhysic, atkMagic: p.atkMagic, level: p.level, attackBoxes: () => [box] };
-    const res = damageCheck(attacker, c.data, new HitUnitList(), this.units.filter((u) => !u.error).map((u) => u.hitTarget));
-    for (const h of res) {
-      p.hits++;
-      this.impact(userImpactParticles(h.react), h.impact);
-    }
-    return res;
-  }
-
-  private autoSwing(): void {
-    if (this.time - this.player.swingTime < 0.3) return;
-    const t = this.target.pos;
-    let best: StageSimUnit | undefined, bd = 220;
+  /** autoAttack: walk toward the nearest live NPC on reach, face it and tap Z */
+  private autoTap = false;
+  private autoInput(s: UserSim): void {
+    for (const k of ["left", "right", "z"] as const) s.release(k);
+    if (s.dead) return;
+    let best: StageSimUnit | undefined, bd = 1200;
     for (const u of this.units) {
       if (u.error || u.hitTarget.dead) continue;
-      const d = Math.hypot(u.sim.pos[0] - t[0], u.sim.pos[2] - t[2]);
-      if (Math.abs(u.sim.pos[1] - t[1]) < 200 && d < bd) { bd = d; best = u; }
+      const d = Math.hypot(u.sim.pos[0] - s.pos[0], u.sim.pos[2] - s.pos[2]);
+      if (Math.abs(u.sim.pos[1] - s.pos[1]) < 250 && d < bd) { bd = d; best = u; }
     }
     if (!best) return;
-    const dir = this.lq.line(this.target.lineIndex)?.dirVector ?? [1, 0, 0];
-    this.player.right = (best.sim.pos[0] - t[0]) * dir[0]! + (best.sim.pos[2] - t[2]) * dir[2]! >= 0;
-    this.playerAttack();
+    const dir = s.dirVector;
+    const onRight = (best.sim.pos[0] - s.pos[0]) * dir[0] + (best.sim.pos[2] - s.pos[2]) * dir[2] >= 0;
+    if (bd > 160 || onRight !== s.right) { if (s.nowState === "ESSI_WAIT" || s.nowState === "ESSI_WALK") s.press(onRight ? "right" : "left"); return; }
+    this.autoTap = !this.autoTap;
+    if (this.autoTap) s.press("z");
   }
 
-  /** the collision (green / player blue), attack (red; grey when disabled) and swing (orange) boxes */
+  /** the collision (green / user blue), attack (red; grey when disabled) boxes */
   debugLines(b: LineBatch): void {
     const draw = (d: CollisionData, col: [number, number, number, number]) => {
       if (d.shape === "line" && d.end) b.capsule(d.start, d.end, d.radius, col); else b.sphere(d.start, d.radius, col);
@@ -343,48 +398,31 @@ export class StageNPCSim {
       const live = !!st?.attackTimes.some((w) => at > w.start && at < w.end);
       for (const d of u.attacker.attackBoxes()) draw(d, !d.enable ? [0.5, 0.5, 0.5, 0.5] : live ? [1, 0.1, 0.1, 1] : [1, 0.4, 0.4, 0.55]);
     }
-    for (const d of this.playerBoxes()) draw(d, [0.3, 0.6, 1, 0.8]);
-    const p = this.player;
-    if (p.swingBox && this.time - p.swingTime < 0.2) draw(p.swingBox, [1, 0.6, 0.1, 1]);
-  }
-
-  /** walk the stand-in target along the line map (`dir` -1 / +1, world units per second) */
-  walkTarget(dir: number, dt: number, speed = 400, face = true): void {
-    const t = this.target, lq = this.lq;
-    if (face && dir) this.player.right = dir > 0;
-    let li = t.lineIndex;
-    let line = lq.line(li);
-    if (!line) return;
-    let move = dir * speed * dt;
-    const p: Vec3 = [...t.pos];
-    for (let guard = 0; guard < 8 && Math.abs(move) > 1e-6 && line; guard++) {
-      const d = line.dirVector;
-      const end = move > 0 ? line.endPos : line.startPos;
-      const left = Math.hypot(end[0] - p[0], end[1] - p[1], end[2] - p[2]);
-      if (Math.abs(move) <= left) {
-        for (let k = 0; k < 3; k++) p[k]! += d[k]! * move;
-        move = 0;
-        break;
-      }
-      for (let k = 0; k < 3; k++) p[k] = end[k]!;
-      move -= Math.sign(move) * left;
-      const next = move > 0 ? line.nextLine : line.beforeLine;
-      const nl = lq.line(next);
-      if (!nl || !nl.enable) break;
-      li = next;
-      line = nl;
+    const us = this.user;
+    if (us && us.sim.show && us.sim.gameState !== GUSI_DIE) {
+      for (const d of us.hitTarget.collisionBoxes()) draw(d, [0.3, 0.6, 1, 0.8]);
+      const st = us.sim.state, at = us.sim.anim.currTime;
+      const live = !!st?.attackTimes.some((w) => at > w.start && at < w.end);
+      for (const d of us.attacker.attackBoxes()) draw(d, !d.enable ? [0.5, 0.5, 0.5, 0.4] : live ? [1, 0.6, 0.1, 1] : [1, 0.8, 0.4, 0.5]);
     }
-    t.pos = p;
-    t.lineIndex = li;
   }
 
   /** HUD lines */
   statusLines(max = 8): string[] {
-    const t = this.target;
-    const p = this.player;
-    const out = [`目標（玩家替身）${t.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${t.lineIndex} · ${p.right ? "→" : "←"} · HP ${p.hp.toFixed(0)}/${p.maxHP}`
-      + ` · 命中 ${p.hits} · 被擊 ${p.hitted}${p.lastHit && this.time - p.lastHit.time < 1 ? ` · 受到 ${ReactType[p.lastHit.react]} ${p.lastHit.damage.toFixed(0)}` : ""}`
-      + `${p.swingState && this.time - p.swingTime < 0.5 ? ` · ${p.swingState}` : ""} · ←/→ 移動 · Z 攻擊 · X 自動攻擊${this.autoAttack ? "（開）" : ""} · B 碰撞框`];
+    const out: string[] = [];
+    const us = this.user;
+    if (us) {
+      const s = userSimStatus(us.sim), u = us.sim;
+      out.push(`玩家（艾索德）${s.state.replace(/^ESSI_/, "")} ${s.stateTime.toFixed(1)}s · ${s.anim} ${s.animTime.toFixed(2)}`
+        + ` · ${s.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${s.line}${s.foot ? "" : " 空中"} · ${s.right ? "→" : "←"}`
+        + ` · HP ${s.hp.toFixed(0)}/${s.maxHP}${s.invincible ? " · 無敵" : ""} · 命中 ${u.hitCount} · 被擊 ${u.hittedCount}`
+        + (u.lastDamage && u.time - u.lastDamage.time < 1 ? ` · 受到 ${ReactType[u.lastDamage.react]} ${u.lastDamage.damage.toFixed(0)}` : "")
+        + (us.error ? ` · 錯誤 ${us.error}` : "")
+        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨`);
+    } else {
+      const t = this.target;
+      out.push(`目標 ${t.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${t.lineIndex}（玩家角色未載入）`);
+    }
     for (const su of this.units.slice(0, max)) {
       const s = npcSimStatus(su.sim);
       out.push(`${su.placed.unit.name || su.placed.unit.enumName} · ${s.state} ${s.stateTime.toFixed(1)}s · ${s.anim}`

@@ -11,6 +11,8 @@
  *   GET /api/npc/<id>          NPC templet + NPCStat + INIT_MOTION from the NPC's script
  *   GET /api/npcscript/<id>    the NPC script's state machine data (npcstates.ts readNPCScript: INIT_STATE,
  *                              state tables, INIT_PHYSIC, INIT_AI), for the client-side CX2GUNPC sim (npcsim.ts)
+ *   GET /api/userscript/<file> a user class script's state tables (userstates.ts readUserScript: INIT_PHYSIC,
+ *                              ESSI_* states), for the client-side CX2GUUser sim (usersim.ts)
  *   GET /api/npceffects?ids=1,2  the effect sets / mesh-player / particle / damage-effect templets those NPCs
  *                              can create (npceffects.ts npcEffectRefs: state EFFECT_SETs + script string constants)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
@@ -50,6 +52,7 @@ import { classFamily, effectSetFamily, pickEffectSetMotion } from "../shared/eng
 import { effectTarget } from "../shared/engine/effectsetsim.ts";
 import { loadModel } from "../shared/render/model.ts";
 import { readNPCScript, type NPCScript } from "../shared/engine/npcstates.ts";
+import { readUserScript, type UserScript } from "../shared/engine/userstates.ts";
 import { bytecodeStrings, npcEffectBundle, npcEffectRefs, type NPCEffectBundle, type NPCEffectRefs } from "../shared/engine/npceffects.ts";
 
 const ROOT = join(import.meta.dir, "../..");
@@ -89,6 +92,19 @@ function npcScript(id: number): NPCScript | undefined {
     const env = units.host.loadManager(file);
     s = (env && readNPCScript(units.host.vm, env, file)) ?? null;
     units.scripts.set(key, s);
+  }
+  return s ?? undefined;
+}
+/** CX2GUUser::InitState* on the units' Lua state (user class scripts, e.g. Elsword_SwordMan.lua) */
+const userScripts = new Map<string, UserScript | null>();
+function userScript(file: string): UserScript | undefined {
+  if (!/^[A-Za-z0-9_]+\.lua$/.test(file)) return undefined;
+  const key = file.toLowerCase();
+  let s = userScripts.get(key);
+  if (s === undefined) {
+    const env = units.host.loadManager(file);
+    s = (env && readUserScript(units.host.vm, env, file)) ?? null;
+    userScripts.set(key, s);
   }
   return s ?? undefined;
 }
@@ -439,6 +455,10 @@ const server = Bun.serve({
       if (path === "/api/npceffects") {
         const ids = (url.searchParams.get("ids") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
         return Response.json(npcEffects(ids));
+      }
+      if (path.startsWith("/api/userscript/")) {
+        const s = userScript(decodeURIComponent(path.slice(16)));
+        return s ? Response.json(s) : new Response("not found", { status: 404 });
       }
       if (path.startsWith("/api/npcscript/")) {
         const s = npcScript(Number(path.slice(15)));

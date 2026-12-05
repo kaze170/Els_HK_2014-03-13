@@ -22,7 +22,7 @@ import {
 import type { LineMap } from "../engine/linemap.ts";
 import { fogConstants, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource, type XRenderer } from "./gpu.ts";
 import { compose, lookAtLH, mul, perspectiveFovLH, rotationYawPitchRoll, transformPoint, type Mat4, type Vec3 } from "./math.ts";
-import { attachWorld, clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
+import { attachRoot, attachWorld, clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
 import type { ParticleSystemId, ParticleSystems } from "../engine/particles.ts";
 import { buildParticleBatches, defaultRand, ParticleEngine, WorldParticleObject, type Rand } from "../engine/particlesim.ts";
 import { ParticleType, type ParticleSequence } from "../formats/particle.ts";
@@ -345,6 +345,29 @@ export interface SceneUnit {
    * the world clock; `matrix` may be rewritten in place between updates.
    */
   drive?: () => { clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number; show?: boolean; alpha?: number };
+  /** equipment (CX2Eqip) drawn with the unit: skin parts follow the skeleton, attached parts a frame */
+  items?: SceneUnitItem[];
+  /** the motion model is only a skeleton (CX2GUUser: SetAnimXSkinMesh without AddModelXSkinMesh): its meshes are not drawn */
+  skeletonOnly?: boolean;
+}
+
+/**
+ * A CX2Eqip model: UT_SKIN parts take the owner's frame matrices by frame order (attachWorld);
+ * UT_ATTACH_ANIM / _NORMAL parts are their own model posed at `clip`'s first frame under
+ * attachRoot(owner, frame, scale, rotate, offset).
+ */
+export interface SceneUnitItem {
+  model: Model;
+  g: GpuModel;
+  attach?: { frame: string; scale?: ArrayLike<number>; rotate?: ArrayLike<number>; offset?: ArrayLike<number> };
+  clip?: Model["clips"][number];
+}
+
+/** An item's frame matrices for the owner's current pose (undefined: the attach frame is missing). */
+export function itemWorld(item: SceneUnitItem, owner: Model, ownerWorld: Float32Array, out?: Float32Array): Float32Array | undefined {
+  if (!item.attach) return attachWorld(item.model, owner, ownerWorld, out);
+  const root = attachRoot(owner, ownerWorld, item.attach.frame, item.attach.scale, item.attach.rotate, item.attach.offset);
+  return root ? combine(item.model, sampleLocal(item.model, item.clip, 0), root, out) : undefined;
 }
 
 /**
@@ -355,7 +378,7 @@ export interface SceneUnit {
  */
 export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): void {
   const w = scene.world;
-  const order = skinMeshDrawOrder(u.model);
+  const order = u.skeletonOnly ? [] : skinMeshDrawOrder(u.model);
   const world = new Float32Array(u.model.frames.length * 16);
   const state: DrawState = {
     color: [w.lightColor[0], w.lightColor[1], w.lightColor[2], 1], alpha: !!u.alpha, renderType: u.renderType, lightPos: w.lightPos,
@@ -363,9 +386,23 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
   };
   u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
   const inv = combine(u.model, sampleLocal(u.model, undefined, 0));
+  const parts: SceneItem["parts"] = [{ g: u.g, model: u.model, world, order }];
+  const items = (u.items ?? []).map((item) => {
+    item.g.param = u.g.param;
+    const part = { g: item.g, model: item.model, world: new Float32Array(item.model.frames.length * 16), order: skinMeshDrawOrder(item.model) };
+    parts.push(part);
+    return { item, part };
+  });
+  // a bare motion (a user's skeleton) is centred on its equipment
+  let center = centroid(u.model, inv, order);
+  if (!order.length) {
+    const first = items.find((x) => x.part.order.length);
+    const w = first && itemWorld(first.item, u.model, inv);
+    if (first && w) center = centroid(first.item.model, w, first.part.order);
+  }
   const it: SceneItem = {
     kind: "skin", name: u.name, layer: XL_UNIT_0, forceLayer: false, hint: [2, u.renderType, 0],
-    parts: [{ g: u.g, model: u.model, world, order }], center: centroid(u.model, inv, order), matrix: u.matrix, state,
+    parts, center, matrix: u.matrix, state,
     update(t) {
       const d = u.drive?.();
       const clip = d ? d.clip : u.clip;
@@ -380,9 +417,11 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
         state.color[3] = a;
         state.alpha = !!u.alpha || a < 1;
         u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
+        for (const x of items) x.item.g.param = u.g.param;
       }
       combine(u.model, local, u.matrix, world);
       r.pose(u.g, world);
+      for (const x of items) if (itemWorld(x.item, u.model, world, x.part.world)) r.pose(x.item.g, x.part.world);
     },
   };
   it.update(0);
