@@ -58,6 +58,10 @@
 import { LineType, type LineData, type LineMap, type Vec3 } from "./linemap.ts";
 import { LineQuery } from "./linequery.ts";
 import { attackPower, defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
+import {
+  calcVigorMpUpOnAttack, calcVigorMpUpOnDamageReact, calcWayOfSwordPoint, calcWayOfSwordPointOnDamageReact, CTT_SCARLET, CTT_SKYBLUE,
+  finalDamageWayOfSword, WAY_OF_SWORD_DEFAULTS, WayOfSwordState, wayOfSwordStateOf, WOS_SKILL_VIGOR, type WayOfSwordConsts,
+} from "./wayofsword.ts";
 import { GUSI_DIE, GUSI_PLAY, XAnimPlayType } from "./npcstates.ts";
 import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, type Rand } from "./particlesim.ts";
@@ -153,6 +157,8 @@ export interface UserSimHooks {
   fadeWorldColorToOrigin?(time: number): void;
   /** CX2GameUnit::UpDownCrashCamera( gap, time ) */
   upDownCrashCamera?(gap: number, time: number): void;
+  /** g_pX2Game->GetDamageEffect()->CreateInstance( this, name, powerRate, pos, rotate, rotate, landY ) */
+  createDamageEffect?(user: UserSim, name: string, powerRate: number, pos: Vec3, rotateDegree: Vec3, landY: number): unknown;
   /** SetEmitRate / SetTrace / DestroyInstanceHandle on a particle from createParticle */
   setParticleEmitRate?(handle: unknown, min: number, max: number): void;
   setParticleTrace?(handle: unknown, trace: boolean): void;
@@ -189,6 +195,9 @@ export const USER_EFFECT_NAMES: readonly string[] = [
   // hyper mode: CX2GUUser's common minor particles, the boost trails, the _HYPER skills' particles
   "HyperModeChangeCenter", "HyperModeChangeLine", "WhiteShockWave", "ImpactTick", "HyperBoostRight", "HyperBoostLeft",
   "GroundShockWaveRed", "ImpactTickRed", "AssualtSlashRingRed",
+  // the way of the sword: Start / End_SwordmanVigor / Destruction's sets, DoStateDestructionRage's particles and damage effect
+  "EffectSet_VigorStart", "EffectSet_VigorEnd", "EffectSet_DestructionStart", "EffectSet_DestructionEnd",
+  "MonsterAngryWind", "Counter_Particle01", "ELSWORD_ANGRY_WIND",
 ];
 
 export interface UserSkillSlot { id: number; level: number; coolTimeLeft: number }
@@ -221,6 +230,12 @@ export interface UserSimOptions {
   buffs?: BuffData;
   /** the hyper orbs at the start (0..3) */
   hyperModeCount?: number;
+  /**
+   * the way of the sword (wayofsword.ts): WayOfSword.lua's constants (default: OpenWayOfSwordScript's
+   * C++ defaults; false: off) and the points at the start (±4800: vigor / destruction)
+   */
+  wayOfSword?: WayOfSwordConsts | false;
+  wayOfSwordPoint?: number;
 }
 
 export interface UserSimLogEntry { time: number; kind: "state" | "hit" | "sound" | "skill" | "effect"; text: string }
@@ -242,6 +257,7 @@ const S = {
   AIR_SMALL: "ESSI_DAMAGE_AIR_SMALL", AIR_DOWN: "ESSI_DAMAGE_AIR_DOWN", AIR_DOWN_INV: "ESSI_DAMAGE_AIR_DOWN_INVINCIBLE",
   AIR_DOWN_LANDING: "ESSI_DAMAGE_AIR_DOWN_LANDING", AIR_FALL: "ESSI_DAMAGE_AIR_FALL", AIR_UP: "ESSI_DAMAGE_AIR_UP",
   AIR_FLY_F: "ESSI_DAMAGE_AIR_FLY_FRONT", AIR_FLY_B: "ESSI_DAMAGE_AIR_FLY_BACK",
+  SWORD_WAIT: "ESSI_SWORD_WAIT", DESTRUCTION_RAGE: "ESSI_DESTRUCTION_RAGE",
   ROLL_FF: "ESSI_STANDUP_ROLLING_FRONT_FRONT", ROLL_FB: "ESSI_STANDUP_ROLLING_FRONT_BACK", ROLL_BF: "ESSI_STANDUP_ROLLING_BACK_FRONT", ROLL_BB: "ESSI_STANDUP_ROLLING_BACK_BACK",
   STANDUP_ATK_F: "ESSI_STANDUP_ATTACK_FRONT", STANDUP_ATK_B: "ESSI_STANDUP_ATTACK_BACK", DIE_F: "ESSI_DIE_FRONT", DIE_B: "ESSI_DIE_BACK",
   Z1: "ESSI_COMBO_Z1", Z2: "ESSI_COMBO_Z2", Z3: "ESSI_COMBO_Z3", Z4: "ESSI_COMBO_Z4", Z4a: "ESSI_COMBO_Z4a",
@@ -397,6 +413,20 @@ export class UserSim implements BuffUnit, HyperModeUnit {
   private upMPThisFrame = false;
   hyperModeUsedCount = 0;
 
+  // --- the way of the sword (ELSWORD_WAY_OF_SWORD; CX2ElswordGageData's point / state) ---
+  /** WayOfSword.lua's constants (undefined: off) */
+  readonly wayOfSword?: WayOfSwordConsts;
+  /** GetWayOfSwordPoint (clamped to the thresholds) */
+  wayOfSwordPoint = 0;
+  /** GetWayOfSwordState (WayOfSwordState) */
+  wayOfSwordState: WayOfSwordState = WayOfSwordState.CENTER;
+  /** m_fDestructionRageTime: the super armor after a destruction rage (6 s) */
+  destructionRageTime = 0;
+  /** m_CommonState.m_Wait: ESSI_SWORD_WAIT in vigor / destruction */
+  commonWait: string = S.WAIT;
+  private hEffectVigor: unknown;
+  private hEffectDestruction: unknown;
+
   private readonly fns: Record<string, StateFns>;
 
   constructor(readonly script: UserScript, lineMap: LineMap | LineQuery, clips: Clip[], opt: UserSimOptions) {
@@ -428,6 +458,8 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     this.maxHyperModeTime = script.maxHyperModeTime ?? 30;
     this.hyperModeCount = Math.max(0, Math.min(MAX_HYPER_MODE_COUNT, opt.hyperModeCount ?? 0));
     this.buffs = new BuffManager(opt.buffs, this);
+    if (opt.wayOfSword !== false) this.wayOfSword = opt.wayOfSword ?? WAY_OF_SWORD_DEFAULTS;
+    if (this.wayOfSword && opt.wayOfSwordPoint) this.setWayOfSwordPoint(opt.wayOfSwordPoint);
     this.fns = this.defineStates();
     this.pendingState = opt.startState ?? S.START;
   }
@@ -613,6 +645,11 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     // PlayAnimationWaitStart: WAIT plays "Fatal" at 25% HP or less
     let anim = st.animName;
     if (st.name === S.WAIT) anim = this.nowHP <= this.maxHP * 0.25 ? "Fatal" : "Wait";
+    // PlayAnimationSwordWaitStart: Fatal under 25 % HP, else Wait_W0 (vigor) / Wait_W1 (destruction) / Wait
+    if (st.name === S.SWORD_WAIT) {
+      const w = this.wayOfSwordState;
+      anim = this.maxHP * 0.25 >= this.nowHP ? "Fatal" : w === WayOfSwordState.VIGOR ? "Wait_W0" : w === WayOfSwordState.DESTRUCTION ? "Wait_W1" : "Wait";
+    }
     this.anim.changeAnimByName(anim, this.bTransitionChange && st.transition);
     this.anim.play(PLAY_TYPE[st.playType] ?? "XAP_ONE_WAIT");
     this.anim.setPlaySpeed(st.animSpeed);
@@ -688,7 +725,8 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     if (!st) return;
     const dt = this.dt;
     const at = this.anim.currTime;
-    if (st.superArmorTimes.length) this.superArmor = st.superArmor || st.superArmorTimes.some((w) => at >= w.start && at <= w.end);
+    // CommonFrameMove: bSuperArmor back to the state's (m_bStateSuperArmor), then SUPER_ARMOR_TIME's windows
+    this.superArmor = st.superArmor || st.superArmorTimes.some((w) => at >= w.start && at <= w.end);
     for (const s of st.sounds) {
       if (this.anim.eventTimerOneshot(s.time) && (s.rate >= 100 || this.rand() % 100 < s.rate)) {
         this.note("sound", s.name);
@@ -717,6 +755,138 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     else if (this.forceInvincibleTime <= 0) this.invincible = false;
     this.forceInvincibleTime = Math.max(0, this.forceInvincibleTime - dt);
     if (this.forceInvincibleTime > 0) this.invincible = true;
+    // CX2GUElsword_SwordMan::CommonFrameMove (after CX2GUUser's)
+    if (this.wayOfSword) { this.wayOfSwordStateChange(); this.destructionRageFrameMove(); }
+  }
+
+  // -------------------------------------------------------------------------
+  // the way of the sword (CX2GUElsword_SwordMan, ELSWORD_WAY_OF_SWORD)
+
+  /** SetWayOfSwordPoint: clamped to [DestStateThreshold, VigorStateThreshold] */
+  setWayOfSwordPoint(p: number): void {
+    const c = this.wayOfSword;
+    if (!c) return;
+    this.wayOfSwordPoint = Math.max(c.Const_DestStateThreshold, Math.min(c.Const_VigorStateThreshold, p));
+  }
+
+  /** WayOfSwordStateChange: the point's state; entering / leaving vigor or destruction starts / ends it */
+  private wayOfSwordStateChange(): void {
+    const c = this.wayOfSword!;
+    const next = wayOfSwordStateOf(c, this.wayOfSwordPoint);
+    const now = this.wayOfSwordState;
+    const W = WayOfSwordState;
+    if (next === W.VIGOR && now !== W.VIGOR) {
+      if (now === W.DESTRUCTION) this.endSwordmanDestruction();
+      this.startSwordmanVigor();
+      this.wayOfSwordState = W.VIGOR;
+    } else if (next === W.DESTRUCTION && now !== W.DESTRUCTION) {
+      if (now === W.VIGOR) this.endSwordmanVigor();
+      this.startSwordmanDestruction();
+      this.wayOfSwordState = W.DESTRUCTION;
+    } else if (next === W.TOWARD_VIGOR && now !== W.TOWARD_VIGOR && now !== W.VIGOR) {
+      if (now === W.DESTRUCTION) this.endSwordmanDestruction();
+      this.wayOfSwordState = W.TOWARD_VIGOR;
+    } else if (next === W.TOWARD_DESTRUCTION && now !== W.TOWARD_DESTRUCTION && now !== W.DESTRUCTION) {
+      if (now === W.VIGOR) this.endSwordmanVigor();
+      this.wayOfSwordState = W.TOWARD_DESTRUCTION;
+    } else if (next === W.CENTER && now !== W.CENTER) {
+      if (now === W.VIGOR) this.endSwordmanVigor();
+      else if (now === W.DESTRUCTION) this.endSwordmanDestruction();
+      this.wayOfSwordState = W.CENTER;
+    }
+  }
+
+  private wosSound(name: string): void {
+    this.note("sound", name);
+    this.hooks.playSound?.({ time: this.anim.currTime, name, rate: 100 });
+  }
+
+  /**
+   * Start_SwordmanVigor: EffectSet_VigorStart, the blue world flash (fading back in 4 s), the voice,
+   * wait = ESSI_SWORD_WAIT. (The anim / move speed factors it computes go to SetVecMoveSpeedFactor,
+   * whose body is commented out in this client.)
+   */
+  private startSwordmanVigor(): void {
+    this.note("effect", "EffectSet_VigorStart");
+    this.hEffectVigor = this.hooks.playEffectSet?.(this, "EffectSet_VigorStart", { hyper: false, powerRate: 1, lifeTime: -1, useAnimationTiming: false });
+    this.hooks.setWorldColor?.(0xff222255);
+    this.hooks.fadeWorldColorToOrigin?.(4);
+    this.wosSound("elsword_vitality_use_VOX.ogg");
+    this.commonWait = S.SWORD_WAIT;
+  }
+  /** End_SwordmanVigor: stop the start set, EffectSet_VigorEnd, the end sound, wait = USI_WAIT */
+  private endSwordmanVigor(): void {
+    if (this.hEffectVigor !== undefined) this.hooks.stopEffectSet?.(this.hEffectVigor);
+    this.hEffectVigor = undefined;
+    this.note("effect", "EffectSet_VigorEnd");
+    this.hooks.playEffectSet?.(this, "EffectSet_VigorEnd", { hyper: false, powerRate: 1, lifeTime: -1, useAnimationTiming: false });
+    this.wosSound("elsword_vitality_end.ogg");
+    this.commonWait = S.WAIT;
+  }
+  /** Start_SwordmanDestruction: EffectSet_DestructionStart, the red world flash (4 s), the voice */
+  private startSwordmanDestruction(): void {
+    this.note("effect", "EffectSet_DestructionStart");
+    this.hEffectDestruction = this.hooks.playEffectSet?.(this, "EffectSet_DestructionStart", { hyper: false, powerRate: 1, lifeTime: -1, useAnimationTiming: false });
+    this.hooks.setWorldColor?.(0xff552222);
+    this.hooks.fadeWorldColorToOrigin?.(4);
+    this.wosSound("elsword_demolition_use_VOX.ogg");
+    this.commonWait = S.SWORD_WAIT;
+  }
+  private endSwordmanDestruction(): void {
+    if (this.hEffectDestruction !== undefined) this.hooks.stopEffectSet?.(this.hEffectDestruction);
+    this.hEffectDestruction = undefined;
+    this.note("effect", "EffectSet_DestructionEnd");
+    this.hooks.playEffectSet?.(this, "EffectSet_DestructionEnd", { hyper: false, powerRate: 1, lifeTime: -1, useAnimationTiming: false });
+    this.wosSound("elsword_demolition_end.ogg");
+    this.commonWait = S.WAIT;
+  }
+
+  /** DestructionRageFrameMove: without the state's super armor the rage time runs down and keeps the super armor */
+  private destructionRageFrameMove(): void {
+    if (this.isSuperArmor()) return;
+    this.destructionRageTime -= this.dt;
+    if (this.destructionRageTime < 0) this.destructionRageTime = 0;
+    else this.superArmor = true;
+  }
+
+  /**
+   * DoStateDestructionRage: +DestRageWSPGain, super armor for 6 s, stopped, ESSI_DESTRUCTION_RAGE,
+   * MonsterAngryWind + Counter_Particle01 at the waist, ELSWORD_ANGRY_WIND, the camera shake.
+   * (The extra-damage cures and the groggy time are not ported.)
+   */
+  private doStateDestructionRage(): void {
+    const c = this.wayOfSword!;
+    this.setWayOfSwordPoint(this.wayOfSwordPoint + c.Const_DestRageWSPGain * c.GameModeConst_NPC_Hit);
+    this.superArmor = true;
+    this.destructionRageTime = 6;
+    this.speed.x = 0;
+    this.speed.y = 0;
+    this.stateChange(S.DESTRUCTION_RAGE);
+    const pos: Vec3 = [this.pos[0], this.pos[1] + 80, this.pos[2]];
+    for (const n of ["MonsterAngryWind", "Counter_Particle01"]) this.hooks.createParticle?.(this, n, pos, { major: true });
+    this.note("effect", "ELSWORD_ANGRY_WIND");
+    this.hooks.createDamageEffect?.(this, "ELSWORD_ANGRY_WIND", this.powerRate, pos, [...this.dirDegree], this.landPos[1]);
+    this.hooks.upDownCrashCamera?.(30, 0.4);
+  }
+
+  /** GetFinalDamage_WayOfSword (the attacker side of GetFinalDamage) */
+  finalDamageWayOfSword(type: number): number { return this.wayOfSword ? finalDamageWayOfSword(type, this.wayOfSwordState) : 1; }
+
+  /** CommonRender_Prepare: RT_CARTOON_BLACK_EDGE with CTT_SKYBLUE (vigor) / CTT_SCARLET (destruction), white outline */
+  get wayOfSwordCartoonTexType(): number {
+    return this.wayOfSwordState === WayOfSwordState.VIGOR ? CTT_SKYBLUE : this.wayOfSwordState === WayOfSwordState.DESTRUCTION ? CTT_SCARLET : 0;
+  }
+
+  /**
+   * AttackResult's once-a-frame part (IsMyUnit, !m_bUpMPThisFrame): the WSP for the attack
+   * (CalcWayOfSwordPoint with DAMAGE's rates) and the MP rate in vigor (CalcVigorMpUpOnAttack).
+   */
+  private wayOfSwordOnAttack(d: DamageData): number {
+    const c = this.wayOfSword;
+    if (!c) return 1;
+    const state = this.wayOfSwordState;
+    this.setWayOfSwordPoint(this.wayOfSwordPoint + calcWayOfSwordPoint(c, d.wayOfSwordType, d.damage.physic + d.damage.magic, state));
+    return calcVigorMpUpOnAttack(d.wayOfSwordType, state);
   }
 
   /** DamageManager::DamageCheck( &m_DamageData ) and AttackResult for what it hit */
@@ -727,12 +897,15 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     this.attackSuccess = true;
     for (const h of hits) {
       if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) continue;
-      // AttackResult (IsMyUnit, !m_bUpMPThisFrame): UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) ) under 3 orbs, not for HP / MP_PERCENT_UP
+      // AttackResult (IsMyUnit, !m_bUpMPThisFrame): the way of the sword's WSP and MP rate,
+      // UpNowMpPerHitOthers( HIT_ADD_MP, 0, rate ) (dungeon: x0.8) and UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) )
+      // under 3 orbs, not for HP / MP_PERCENT_UP — once a frame
       if (!this.upMPThisFrame) {
+        const rate = this.wayOfSwordOnAttack(this.damageData);
+        this.upNowMpPerHitOthers(this.damageData.hitAddMP, rate);
         if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(this.damageData.hpPercentUp > 0) && !(this.damageData.mpPercentUp > 0)) this.upNowSoul(1 * (1 + this.hyperChargeSpeed));
         this.upMPThisFrame = true;
       }
-      this.nowMP = Math.min(this.maxMP, this.nowMP + this.damageData.hitAddMP);
       this.stopTime = this.damageData.stopTimeAtt;
       if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
       this.note("hit", `hit ${ReactType[h.react]}`);
@@ -748,9 +921,15 @@ export class UserSim implements BuffUnit, HyperModeUnit {
    */
   effectAttackResult(data: DamageData, h: HitResult): void {
     if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) return;
-    this.nowMP = Math.min(this.maxMP, this.nowMP + data.hitAddMP);
-    // CEffect::AttackResult: the owner's UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) ) under 3 orbs
-    if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(data.hpPercentUp > 0) && !(data.mpPercentUp > 0)) this.upNowSoul(1 * (1 + this.hyperChargeSpeed));
+    // CEffect::AttackResult with the owner's !GetUpMPThisFrame(): the way of the sword's WSP / MP rate,
+    // UpNowMpPerHitOthersWithDamageEffect( HIT_ADD_MP ) and UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) ) under 3 orbs;
+    // then SetUpMPThisFrame( true )
+    if (!this.upMPThisFrame) {
+      const rate = this.wayOfSwordOnAttack(data);
+      this.upNowMpPerHitOthers(data.hitAddMP, rate);
+      if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(data.hpPercentUp > 0) && !(data.mpPercentUp > 0)) this.upNowSoul(1 * (1 + this.hyperChargeSpeed));
+      this.upMPThisFrame = true;
+    }
     this.stopTime = data.stopTimeAtt;
     if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
     this.note("hit", `effect hit ${ReactType[h.react]}`);
@@ -759,6 +938,11 @@ export class UserSim implements BuffUnit, HyperModeUnit {
   }
 
   isSuperArmor(): boolean { return this.superArmor; }
+
+  /** CX2GameUnit::UpNowMpPerHitOthers( fHitAddMp, 0, fRel ) in a dungeon: UpNowMp( HIT_ADD_MP x 0.8 x rate ) */
+  private upNowMpPerHitOthers(hitAddMP: number, rate: number): void {
+    this.nowMP = Math.max(0, Math.min(this.maxMP, this.nowMP + hitAddMP * 0.8 * rate));
+  }
 
   // -------------------------------------------------------------------------
   // DamageReact
@@ -781,23 +965,41 @@ export class UserSim implements BuffUnit, HyperModeUnit {
       this.speed.x = react === ReactType.FLIP_SAME_DIR ? -d.backSpeed.x : front ? -d.backSpeed.x : d.backSpeed.x;
       this.stopTime = d.stopTimeDef;
     }
+    // CX2GUElsword_SwordMan::DamageReact: in destruction, a valid hit on the ground without super armor
+    // (and the rage time over) is a destruction rage: +100 % damage reduction and DoStateDestructionRage
+    // instead of the react (no revenge / reflect here)
+    const validReact = react !== ReactType.NO_DAMAGE && react !== ReactType.DUMMY_DAMAGE && react !== ReactType.SENSOR;
+    const rage = !!this.wayOfSword && this.wayOfSwordState === WayOfSwordState.DESTRUCTION && !sa && this.destructionRageTime <= 0
+      && validReact && !this.invincible && this.nowHP > 0 && this.footOnLine;
     let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
-      damage = finalDamage(d, attackPower(hit), { physic: this.stat.defPhysic, magic: this.stat.defMagic, finalDefenceMultiplier: this.combat.finalDefenceMultiplierValue });
+      damage = finalDamage(d, attackPower(hit), {
+        physic: this.stat.defPhysic, magic: this.stat.defMagic, finalDefenceMultiplier: this.combat.finalDefenceMultiplierValue, damageReducePercent: rage ? 100 : 0,
+      });
       hit.baseDamage = damage;
       if (hit.attacker.combat) {
         const c = rollCritical(d, hit.attacker.combat, this);
         if (c.critical) { critical = true; damage *= c.multiplier; }
       }
       this.nowHP = Math.max(0, this.nowHP - damage);
-      this.nowMP = Math.min(this.maxMP, this.nowMP + 1);
-      // DamageReact: UpNowSoul( 2 * (1 + GetHyperChargeSpeed()) ) under 3 orbs (not for HP_PERCENT_UP)
-      if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(d.hpPercentUp > 0)) this.upNowSoul(2 * (1 + this.hyperChargeSpeed));
+      // DamageReact (IsMyUnit, !m_bUpMPThisFrame): UpNowMp( GetChargeMpHitted() ) = 3 x 0.8 (dungeon) x the
+      // vigor rate (CalcVigorMpUpOnDamageReact), UpNowSoul( 2 * (1 + GetHyperChargeSpeed()) ) under 3 orbs (not for HP_PERCENT_UP)
+      if (!this.upMPThisFrame) {
+        const rate = this.wayOfSword ? calcVigorMpUpOnDamageReact(this.wayOfSwordState) : 1;
+        this.nowMP = Math.min(this.maxMP, this.nowMP + 3 * 0.8 * rate);
+        if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(d.hpPercentUp > 0)) this.upNowSoul(2 * (1 + this.hyperChargeSpeed));
+        this.upMPThisFrame = true;
+      }
       this.hittedCount++;
       this.lastDamage = { time: this.time, react, damage };
       hit.finalDamage = damage;
     }
-    if (!sa) this.damageReactStateChange(d, react, front);
+    if (rage) this.doStateDestructionRage();
+    else if (!sa) this.damageReactStateChange(d, react, front);
+    // the WSP for being hit (IsMyUnit, valid react, not invincible, alive): CalcWayOfSwordPointOnDamageReact
+    if (this.wayOfSword && validReact && !this.invincible && this.nowHP > 0) {
+      this.setWayOfSwordPoint(this.wayOfSwordPoint + calcWayOfSwordPointOnDamageReact(this.wayOfSword, this.wayOfSwordState));
+    }
     if (!sa && react !== ReactType.NO_DAMAGE && react !== ReactType.DUMMY_DAMAGE && react !== ReactType.SENSOR) {
       const name = this.nowState, flag = !!this.state?.deleteEffectSetOnDamageReact;
       this.deleteEffectSets((e) => flag && e.state === name, UserEffectSetDelete.ESDC_DAMAGE_REACT);
@@ -991,6 +1193,7 @@ export class UserSim implements BuffUnit, HyperModeUnit {
   }
   /** ELSE_IF_CAN_HYPER_MODE_THEN_STATE_CHANGE( USI_HYPER_MODE ) (no black holes here; Elsword cannot re-awaken in hyper) */
   canHyperMode(): boolean { return this.i.ctrl.one && this.hyperModeCount > 0 && this.remainHyperModeTime <= 0 && !!this.script.states[S.HYPER]; }
+  private inVigorOrDestruction(): boolean { return this.wayOfSwordState === WayOfSwordState.VIGOR || this.wayOfSwordState === WayOfSwordState.DESTRUCTION; }
   private hyperIfPossible(): boolean {
     if (!this.canHyperMode()) return false;
     this.stateChange(S.HYPER);
@@ -1193,7 +1396,27 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     });
     const fns: Record<string, StateFns> = {
       [S.START]: { eventProcess: () => { if (this.stateTime >= 4.5) this.stateChange(S.WAIT); ce(); } },
-      [S.WAIT]: { eventProcess: () => { if (!this.fall()) this.groundInput({ dash: true }); ce(); } },
+      // WaitEventProcess: ... else in vigor / destruction after 0.1 s ESSI_SWORD_WAIT
+      [S.WAIT]: {
+        eventProcess: () => {
+          if (!this.fall() && !this.groundInput({ dash: true }) && this.inVigorOrDestruction() && this.stateTime >= 0.1) this.stateChange(S.SWORD_WAIT);
+          ce();
+        },
+      },
+      // SwordWaitEventProcess: the wait's inputs, else back to USI_WAIT out of vigor / destruction
+      [S.SWORD_WAIT]: {
+        eventProcess: () => {
+          if (!this.fall() && !this.groundInput({ dash: true }) && !this.inVigorOrDestruction()) this.stateChange(S.WAIT);
+          ce();
+        },
+      },
+      // DestructionRageStateEventProcess: off the line -> JUMP_DOWN, else USI_WAIT at the motion's end (no skill cancel)
+      [S.DESTRUCTION_RAGE]: {
+        eventProcess: () => {
+          if (!this.fall() && this.animEnd) this.stateChange(S.WAIT);
+          ce();
+        },
+      },
       [S.WALK]: {
         frameMoveFuture: () => this.arrowMove(true),
         eventProcess: () => { if (!this.fall()) this.groundInput({ dash: false, walkStop: true }); ce(); },
@@ -1578,6 +1801,11 @@ export class UserSim implements BuffUnit, HyperModeUnit {
   }
 
   private dieStart(): void {
+    // CX2GUElsword_SwordMan::DieFront / DieBackStart: End_SwordmanVigor / Destruction
+    if (this.wayOfSword) {
+      if (this.wayOfSwordState === WayOfSwordState.VIGOR) this.endSwordmanVigor();
+      else if (this.wayOfSwordState === WayOfSwordState.DESTRUCTION) this.endSwordmanDestruction();
+    }
     this.anim.setPlaySpeed(0.5);
     this.deleteEffectSets((e) => !!this.script.states[e.state]?.deleteEffectSetOnDie, UserEffectSetDelete.ESDC_DIE);
   }
@@ -1630,7 +1858,8 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     if (!state || !this.script.states[state] || !this.fns[state]) return false;
     if (!checkSkillUseCondition(use, t)) { this.lastSkillFail = { time: this.time, slot: k, reason: "condition" }; return false; }
     const lvl = Math.max(1, slot.level);
-    const mp = skillMP(t, lvl);
+    // GetActualMPConsume; in vigor, vigor skills (m_iWOSType 2) x0.7
+    const mp = skillMP(t, lvl) * (this.wayOfSword && this.wayOfSwordState === WayOfSwordState.VIGOR && t.wosType === WOS_SKILL_VIGOR ? 0.7 : 1);
     if (slot.coolTimeLeft > 0) { this.lastSkillFail = { time: this.time, slot: k, reason: "cool" }; return false; }
     if (this.nowMP < mp) { this.lastSkillFail = { time: this.time, slot: k, reason: "mp" }; return false; }
     this.nowMP -= mp;
@@ -1727,5 +1956,7 @@ export function userSimStatus(u: UserSim) {
     state: u.nowState, stateTime: u.stateTime, anim: u.anim.clip?.name ?? "", animTime: u.anim.currTime,
     pos: u.pos, line: u.lastTouchLine, right: u.right, foot: u.footOnLine, speed: { ...u.speed },
     hp: u.nowHP, maxHP: u.maxHP, invincible: u.invincible, hit: u.attackSuccess,
+    wsp: u.wayOfSword ? u.wayOfSwordPoint : undefined, wss: u.wayOfSword ? u.wayOfSwordState : undefined,
+    rage: u.destructionRageTime,
   };
 }

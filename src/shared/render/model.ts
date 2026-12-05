@@ -461,3 +461,29 @@ export async function loadModel(bytes: Uint8Array, opts: { optimizeKeys?: boolea
   const { buildScene } = await import("../formats/xmesh.ts");
   return modelFromX(buildScene(parseXFile(bytes)));
 }
+
+/**
+ * CKTDGXSkinAnim::MixAnim( other ): register `other`'s animation sets on `model`'s controller
+ * (SEPARATION_MOTION: the unit templet's m_GameMotion0 / 1 / 2 under the class motion). D3DX binds
+ * an animation to frames by name, so the tracks move onto `model`'s frames by name (frames it lacks
+ * drop out); a name `model` already has keeps its own clip (GetAnimationSetByName finds the first).
+ * Returns the clip names added.
+ */
+export function mixClips(model: Model, other: Model): string[] {
+  const index = new Map<string, number>();
+  model.frames.forEach((f, i) => { if (!index.has(f.name)) index.set(f.name, i); });
+  const have = new Set(model.clips.map((c) => c.name));
+  const added: string[] = [];
+  for (const c of other.clips) {
+    if (have.has(c.name)) continue;
+    const tracks: Track[] = [];
+    for (const t of c.tracks) {
+      const f = index.get(other.frames[t.frame]?.name ?? "");
+      if (f !== undefined) tracks.push({ ...t, frame: f });
+    }
+    model.clips.push({ ...c, tracks });
+    have.add(c.name);
+    added.push(c.name);
+  }
+  return added;
+}

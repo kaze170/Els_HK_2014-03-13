@@ -9,7 +9,7 @@
  */
 import { decodeImage } from "../shared/formats/image.ts";
 import { resolveStage0Texture, xetTextureNames, XetFile, type XetBinding } from "../shared/formats/xet.ts";
-import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
+import { CARTOON_TEX_FILES, XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type CullMode, type GpuModel, type RenderParam, type RenderType, type TextureSource } from "../shared/render/gpu.ts";
 import type { Vec3 } from "../shared/render/math.ts";
 import { particleSystemsFromSubset } from "../shared/engine/particles.ts";
 import { buildParticlePreview, drawParticlePreview, particleTypeName, previewCamera, type ParticlePreview } from "../shared/render/particleview.ts";
@@ -40,6 +40,7 @@ import { npcEffectSourcesFromBundle, type NPCEffectBundle } from "../shared/engi
 import { attachStageEffects, buildStageEffects } from "../shared/render/npceffects.ts";
 import type { NPCScript } from "../shared/engine/npcstates.ts";
 import type { BuffData } from "../shared/engine/buffs.ts";
+import { WAY_OF_SWORD_STATE_NAMES, wayOfSwordGauge, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -384,7 +385,9 @@ function frame(now: number) {
       + (world.npcs?.user ? (() => {
         const u = world.npcs!.user!.sim;
         return `\n覺醒 ${"●".repeat(u.hyperModeCount)}${"○".repeat(3 - u.hyperModeCount)} · 氣 ${u.nowSoul.toFixed(0)}/100`
-          + (u.remainHyperModeTime > 0 ? ` · 覺醒中 ${u.remainHyperModeTime.toFixed(1)}s` : u.hyperModeCount > 0 ? " · 左 Ctrl 覺醒" : "");
+          + (u.remainHyperModeTime > 0 ? ` · 覺醒中 ${u.remainHyperModeTime.toFixed(1)}s` : u.hyperModeCount > 0 ? " · 左 Ctrl 覺醒" : "")
+          + (u.wayOfSword ? `\n劍之道 ${wayOfSwordGauge(u.wayOfSwordPoint, u.wayOfSword.Const_VigorStateThreshold)} ${u.wayOfSwordPoint.toFixed(0)} · ${WAY_OF_SWORD_STATE_NAMES[u.wayOfSwordState] ?? ""}`
+            + (u.destructionRageTime > 0 ? ` · 破壞之怒 ${u.destructionRageTime.toFixed(1)}s` : "") : "");
       })() : "")
       + (world.npcs?.units.length ? `\nNPC 狀態機 ${world.npcs.units.length} 隻 · ${world.npcs.time.toFixed(1)}s\n` + world.npcs.statusLines().join("\n") : "");
     requestAnimationFrame(frame);
@@ -443,6 +446,8 @@ let worldShakeDt = 0;
 const userSocketHash = new URLSearchParams(location.hash.slice(1)).get("sock") ?? "";
 /** #hyper=3 — the hyper orbs the user starts with (Left Ctrl awakens) */
 const userHyperHash = Math.max(0, Math.min(3, Number(new URLSearchParams(location.hash.slice(1)).get("hyper") ?? 0) || 0));
+/** #wsp=N: the way of the sword's points at the start (4800 vigor, -4800 destruction) */
+const userWspHash = Math.max(-4800, Math.min(4800, Number(new URLSearchParams(location.hash.slice(1)).get("wsp") ?? 0) || 0));
 
 function resetWorldCamera() {
   if (!world) return;
@@ -552,7 +557,9 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
           const socket = Object.fromEntries(userSocketHash.split(",").filter(Boolean).map((kv) => { const [k, v] = kv.split(":"); return [k!, Number(v)]; }));
           // the hyper mode's buff (GET /api/buffs: factor 1 and templet 5, engine/buffs.ts)
           const buffs = await fetch("/api/buffs?factors=1").then((r) => (r.ok ? (r.json() as Promise<BuffData>) : undefined)).catch(() => undefined);
-          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket, buffs, hyperModeCount: userHyperHash });
+          // the way of the sword's constants (GET /api/wayofsword: WayOfSword.lua, engine/wayofsword.ts); #wsp=N: the points to start with
+          const wayOfSword = await fetch("/api/wayofsword").then((r) => (r.ok ? (r.json() as Promise<WayOfSwordConsts>) : undefined)).catch(() => undefined);
+          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket, buffs, hyperModeCount: userHyperHash, wayOfSword, wayOfSwordPoint: userWspHash });
         }
       } catch (e) {
         console.warn("user unit unavailable", e);
@@ -1012,6 +1019,7 @@ function saveHash() {
     h.set("ss", String(world.dungeon.sub));
     if (userSocketHash) h.set("sock", userSocketHash);
     if (userHyperHash) h.set("hyper", String(userHyperHash));
+    if (userWspHash) h.set("wsp", String(userWspHash));
     history.replaceState(null, "", `#${h.toString()}`);
     return;
   }
@@ -1035,8 +1043,8 @@ function saveHash() {
 // boot
 
 await setCartoon(cartoonName);
-// CKTDGXRenderer's CTT_RED ramp (the hyper mode's buff render param)
-{ const t = await loadTexture("CartoonFire.BMP"); if (t) renderer.setCartoonTextureByType(1, t); }
+// CKTDGXRenderer's CARTOON_TEX_TYPE ramps (the hyper buff's CTT_RED, the way of the sword's CTT_SKYBLUE / CTT_SCARLET, ...)
+await Promise.all(Object.entries(CARTOON_TEX_FILES).map(async ([k, n]) => { const t = await loadTexture(n); if (t) renderer.setCartoonTextureByType(Number(k), t); }));
 const h = new URLSearchParams(location.hash.slice(1));
 q.value = h.get("m") || h.get("n") ? "" : "motion elsword";
 void runSearch();

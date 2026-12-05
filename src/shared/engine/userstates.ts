@@ -126,6 +126,8 @@ export const ELSWORD_SWORDMAN_STATES: readonly string[] = [
   // hyper mode (USI_HYPER_MODE) and the skills' _HYPER tables (KICK / SWORD_WAVE's hyper states reuse the normal tables)
   "ESSI_HYPER_MODE",
   "ESSI_SI2_ES_FATAL_FURY_HYPER", "ESSI_SI2_ES_FLAME_GEYSER_HYPER", "ESSI_SI1_ES_MEGA_SLASH_HYPER", "ESSI_SI1_ES_ASSAULT_SLASH_HYPER",
+  // the way of the sword (ELSWORD_WAY_OF_SWORD): the vigor / destruction wait and the destruction rage
+  "ESSI_SWORD_WAIT", "ESSI_DESTRUCTION_RAGE",
 ];
 
 function names(L: KLuaManager, key: string): string[] {

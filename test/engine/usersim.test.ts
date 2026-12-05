@@ -12,9 +12,13 @@ import { ELSWORD_SWORDMAN_STATES, readUserScript } from "../../src/shared/engine
 import { checkSkillUseCondition, ELSWORD_SKILL_STATES, loadSkillData, skillAbility, skillCoolTime, skillDataForClass, skillMP, skillPowerRate, SkillUseType, UC_ELSWORD_SWORDMAN } from "../../src/shared/engine/skills.ts";
 import { remapTemplates } from "../../src/shared/render/npcsim.ts";
 import { BFI_HYPER_MODE, BTI_HYPER_MODE, buffDataFor, loadBuffData } from "../../src/shared/engine/buffs.ts";
+import {
+  calcVigorMpUpOnAttack, calcVigorMpUpOnDamageReact, calcWayOfSwordPoint, calcWayOfSwordPointOnDamageReact, CTT_SCARLET, CTT_SKYBLUE,
+  finalDamageWayOfSword, loadWayOfSword, WAY_OF_SWORD_DEFAULTS, wayOfSwordGauge, WayOfSwordState, wayOfSwordStateOf, WayOfSwordType,
+} from "../../src/shared/engine/wayofsword.ts";
 import { ELSWORD_SWORDMAN } from "../../src/shared/render/user.ts";
 import { itemWorld } from "../../src/shared/render/world.ts";
-import { combine, loadModel, sampleLocal } from "../../src/shared/render/model.ts";
+import { combine, loadModel, mixClips, sampleLocal } from "../../src/shared/render/model.ts";
 
 function line(i: number, s: Vec3, e: Vec3, o: Partial<LineData> = {}): LineData {
   const L = Math.hypot(e[0] - s[0], e[1] - s[1], e[2] - s[2]);
@@ -459,13 +463,17 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
     expect(c.u.nowState).toBe("ESSI_WAIT");
   });
 
-  test("effect hits: MP per hit (HIT_ADD_MP) and the hit stop go to the user", async () => {
+  test("effect hits: MP per hit (HIT_ADD_MP x 0.8 in a dungeon, once a frame) and the hit stop go to the user", async () => {
     const { u } = await makeSkilled([], 100);
     const d = { ...u.damageData, hitAddMP: 5, stopTimeAtt: 0.05 };
-    u.effectAttackResult(d, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 0, baseDamage: 0 });
-    expect(u.nowMP).toBe(105);
+    const hit = { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0] as [number, number, number], guard: false, damage: 0, baseDamage: 0 };
+    u.effectAttackResult(d, hit);
+    expect(u.nowMP).toBeCloseTo(104);
+    // m_bUpMPThisFrame: a second hit in the same frame adds no MP
+    u.effectAttackResult(d, hit);
+    expect(u.nowMP).toBeCloseTo(104);
     expect(u.stopTime).toBeCloseTo(0.05);
-    expect(u.hitCount).toBe(1);
+    expect(u.hitCount).toBe(2);
   });
   // --- hyper mode (覺醒): soul orbs, ESSI_HYPER_MODE, the hyper buff, the _HYPER skills ---
   const buffData = buffDataFor(loadBuffData(createClientLua(assets, { record: false }).host), [BFI_HYPER_MODE]);
@@ -554,5 +562,207 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
     tap(n.u, "a", 0.2);
     expect(n.u.nowState).toBe("ESSI_SI1_ES_MEGA_SLASH");
     expect(n.rec.sets.at(-1)?.hyper).toBe(false);
+  });
+
+  // --- the way of the sword (劍之道, ELSWORD_WAY_OF_SWORD) ---
+  const wos = loadWayOfSword(createClientLua(assets, { record: false }).host)!;
+  // SEPARATION_MOTION: Motion_Elsword.x's sets (Wait_W0 / Wait_W1) mixed into the class motion
+  const mixedP = (async () => {
+    const m = await loadModel(assets.read(ELSWORD_SWORDMAN.motion)!);
+    mixClips(m, await loadModel(assets.read(ELSWORD_SWORDMAN.gameMotion!)!));
+    return m;
+  })();
+  const makeWos = async (point: number, slots: (number | undefined)[] = [1200, 1001, 1206, 1000]) => {
+    const m = await mixedP;
+    const rec = {
+      colors: [] as number[], fades: [] as number[], shakes: [] as [number, number][], particles: [] as string[], sounds: [] as string[],
+      sets: [] as string[], stopped: [] as unknown[], damage: [] as { name: string; pos: Vec3 }[],
+    };
+    let n = 0;
+    const u = new UserSim(script, lm, m.clips, {
+      pos: [2500, 0, 0], lineIndex: 0, moveBone: findMoveBone(m.frames), startState: "ESSI_WAIT", mp: 300,
+      skills: { tables: skillData, slots }, wayOfSword: wos, wayOfSwordPoint: point,
+      hooks: {
+        setWorldColor: (c) => rec.colors.push(c),
+        fadeWorldColorToOrigin: (t) => rec.fades.push(t),
+        upDownCrashCamera: (g, t) => rec.shakes.push([g, t]),
+        createParticle: (_u, name) => { rec.particles.push(name); return {}; },
+        playSound: (x) => rec.sounds.push(x.name),
+        playEffectSet: (_u, name) => { rec.sets.push(name); return { id: ++n, name }; },
+        stopEffectSet: (h) => rec.stopped.push(h),
+        createDamageEffect: (_u, name, _pr, pos) => { rec.damage.push({ name, pos }); return {}; },
+      },
+    });
+    u.step(DT);
+    return { u, rec };
+  };
+  const hitWos = (u: UserSim, react = ReactType.SMALL_DAMAGE) => {
+    const data = { ...script.states.ESSI_COMBO_Z1!.damageData!, reactType: react };
+    const front: Vec3 = [u.pos[0] + (u.right ? 100 : -100), u.pos[1], u.pos[2]];
+    return u.damageReact({ data, attacker: { team: 1, pos: front, right: !u.right, atkPhysic: 2000, atkMagic: 0, level: 10, attackBoxes: () => [] }, impact: u.pos, guard: false });
+  };
+
+  test("WayOfSword.lua: the WAY_OF_SWORD constants over OpenWayOfSwordScript's defaults; the damage data / skills carry their types", () => {
+    expect(wos.SkillTypeConst_VigorCommand).toBe(96);
+    expect(wos.SkillTypeConst_DestActive).toBe(72);
+    expect(wos.SkillTypeConst_DamageReact).toBe(36);
+    expect(wos.StateConst_VigorSkill_CenterState).toBe(-3);
+    expect(wos.StateConst_DestSkill_CenterState).toBeCloseTo(3.9);
+    expect(wos.StateConst_DamageReact_InVigorState).toBe(-2);
+    expect([wos.Const_VigorStateThreshold, wos.Const_DestStateThreshold, wos.Const_DestRageWSPGain]).toEqual([4800, -4800, 1500]);
+    expect(WAY_OF_SWORD_DEFAULTS.SkillTypeConst_VigorCommand).toBe(-96);
+    // DAMAGE_DATA's WAY_OF_SWORD_TYPE: Z vigor commands, X destruction commands, the skills' types
+    expect(script.states.ESSI_COMBO_Z1!.damageData!.wayOfSwordType).toBe(WayOfSwordType.VIGOR_NORMAL);
+    expect(script.states.ESSI_COMBO_X1!.damageData!.wayOfSwordType).toBe(WayOfSwordType.DESTRUCTION_NORMAL);
+    expect(script.states.ESSI_SI1_ES_MEGA_SLASH!.damageData!.wayOfSwordType).toBe(WayOfSwordType.DESTRUCTION_SPECIAL);
+    expect(script.states.ESSI_SI_A_ES_KICK!.damageData!.wayOfSwordType).toBe(WayOfSwordType.VIGOR_ACTIVE);
+    expect(skillData.templets[1206]!.wosType).toBe(2);
+    expect(skillData.templets[1200]!.wosType).toBe(1);
+    expect(script.states.ESSI_SWORD_WAIT).toBeDefined();
+    expect(script.states.ESSI_DESTRUCTION_RAGE!.animName).toBe("BoostPowerEnd");
+  });
+
+  test("CalcWayOfSwordPoint / OnDamageReact, the vigor MP rates, GetFinalDamage_WayOfSword, the point -> state", () => {
+    const S = WayOfSwordState, T = WayOfSwordType;
+    expect(calcWayOfSwordPoint(wos, T.VIGOR_NORMAL, 1, S.CENTER)).toBeCloseTo(-288); // Z1: 96 x -3
+    expect(calcWayOfSwordPoint(wos, T.DESTRUCTION_NORMAL, 1.6, S.CENTER)).toBeCloseTo(96 * 3.9 * 1.6, 3); // X1
+    expect(calcWayOfSwordPoint(wos, T.DESTRUCTION_SPECIAL, 2, S.TOWARD_DESTRUCTION)).toBeCloseTo(42 * 0.13 * 2, 3);
+    expect(calcWayOfSwordPoint(wos, T.NONE, 5, S.CENTER)).toBe(0);
+    expect(calcWayOfSwordPoint(wos, T.DESTRUCTION_NORMAL, 1, S.VIGOR)).toBe(0);
+    expect(calcWayOfSwordPointOnDamageReact(wos, S.TOWARD_VIGOR)).toBe(36);
+    expect(calcWayOfSwordPointOnDamageReact(wos, S.TOWARD_DESTRUCTION)).toBe(-36);
+    expect(calcWayOfSwordPointOnDamageReact(wos, S.VIGOR)).toBe(-72);
+    expect([calcVigorMpUpOnAttack(T.VIGOR_NORMAL, S.VIGOR), calcVigorMpUpOnAttack(T.VIGOR_ACTIVE, S.VIGOR), calcVigorMpUpOnAttack(T.VIGOR_NORMAL, S.TOWARD_VIGOR)]).toEqual([3, 4, 1]);
+    expect([calcVigorMpUpOnDamageReact(S.VIGOR), calcVigorMpUpOnDamageReact(S.CENTER)]).toEqual([2, 1]);
+    expect([finalDamageWayOfSword(T.DESTRUCTION_NORMAL, S.DESTRUCTION), finalDamageWayOfSword(T.DESTRUCTION_ACTIVE, S.DESTRUCTION), finalDamageWayOfSword(T.DESTRUCTION_NORMAL, S.TOWARD_DESTRUCTION), finalDamageWayOfSword(T.VIGOR_NORMAL, S.DESTRUCTION)]).toEqual([2, 1.5, 1, 1]);
+    expect([4800, 5000, 1, 0, -1, -4800].map((p) => wayOfSwordStateOf(wos, p))).toEqual([S.VIGOR, S.VIGOR, S.TOWARD_VIGOR, S.CENTER, S.TOWARD_DESTRUCTION, S.DESTRUCTION]);
+    // finalDamage: x2 for a destruction command in destruction, 100 % reduction -> 0
+    const d = { ...script.states.ESSI_COMBO_X1!.damageData! };
+    const base = finalDamage(d, { physic: 1000, magic: 0, level: 10 }, { physic: 100, magic: 100 });
+    expect(finalDamage(d, { physic: 1000, magic: 0, level: 10, wayOfSword: (t) => finalDamageWayOfSword(t, S.DESTRUCTION) }, { physic: 100, magic: 100 })).toBeCloseTo(base * 2, 3);
+    expect(finalDamage(d, { physic: 1000, magic: 0, level: 10 }, { physic: 100, magic: 100, damageReducePercent: 100 })).toBe(0);
+    expect(wayOfSwordGauge(4800, 4800, 4)).toBe("破□□□□◆■■■■活");
+    expect(wayOfSwordGauge(-2400, 4800, 4)).toBe("破□□■■◆□□□□活");
+  });
+
+  test("attacks: the WSP once a frame (CalcWayOfSwordPoint with DAMAGE's rates), clamped; X fills vigor, Z destruction (WayOfSword.lua)", async () => {
+    const { u } = await makeWos(0);
+    let hits = 0;
+    u.hooks.damageCheck = () => { hits++; return [{ target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 100, baseDamage: 100 }]; };
+    tap(u, "x", 0.6);
+    expect(hits).toBeGreaterThan(0);
+    // X1 (DESTRUCTION_NORMAL, PHYSIC 1.6) from the centre: 96 x 3.9 x 1.6, then toward vigor 96 x 1.3 x 1.6 a frame
+    expect(u.wayOfSwordPoint).toBeGreaterThan(599);
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.TOWARD_VIGOR);
+    const z = await makeWos(0);
+    z.u.hooks.damageCheck = () => [{ target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 100, baseDamage: 100 }];
+    tap(z.u, "z", 0.3);
+    expect(z.u.wayOfSwordPoint).toBeLessThan(-287);
+    expect(z.u.wayOfSwordState).toBe(WayOfSwordState.TOWARD_DESTRUCTION);
+    z.u.setWayOfSwordPoint(-99999);
+    expect(z.u.wayOfSwordPoint).toBe(-4800);
+  });
+
+  test("vigor: Start_SwordmanVigor (EffectSet_VigorStart, 0xff222255 fading 4 s, the voice), ESSI_SWORD_WAIT with Wait_W0, CTT_SKYBLUE; MP x3 / x0.7; leaving it ends it", async () => {
+    const { u, rec } = await makeWos(4800);
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.VIGOR);
+    expect(rec.sets).toContain("EffectSet_VigorStart");
+    expect(rec.colors).toContain(0xff222255);
+    expect(rec.fades).toContain(4);
+    expect(rec.sounds).toContain("elsword_vitality_use_VOX.ogg");
+    expect(u.wayOfSwordCartoonTexType).toBe(CTT_SKYBLUE);
+    run(u, 0.2);
+    expect(u.nowState).toBe("ESSI_SWORD_WAIT");
+    expect(u.anim.clip?.name).toBe("Wait_W0");
+    // vigor skills cost 70 % (SWORD_WAVE 1206: m_iWOSType 2), others the full MP
+    const mp = u.nowMP;
+    tap(u, "d", 0.1);
+    expect(u.nowState).toBe("ESSI_A_ES_SWORD_WAVE");
+    expect(mp - u.nowMP).toBeCloseTo(skillData.templets[1206]!.mp[0]! * 0.7, 3);
+    run(u, 2);
+    // the vigor MP rate on an attack: HIT_ADD_MP x 0.8 x 3 for a vigor command
+    const mp2 = u.nowMP;
+    u.effectAttackResult({ ...script.states.ESSI_COMBO_Z1!.damageData!, hitAddMP: 5 }, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 0, baseDamage: 0 });
+    expect(u.nowMP - mp2).toBeCloseTo(Math.min(300 - mp2, 12), 3);
+    // WayOfSwordStateChange keeps vigor while the point stays above 0 (TOWARD_VIGOR excludes WSS_VIGOR)
+    rec.sets.length = 0;
+    u.setWayOfSwordPoint(10);
+    run(u, 0.2);
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.VIGOR);
+    expect(rec.sets).toEqual([]);
+    // at 0 or below: End_SwordmanVigor, back to USI_WAIT
+    u.setWayOfSwordPoint(-10);
+    run(u, 0.2);
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.TOWARD_DESTRUCTION);
+    expect(rec.sets).toContain("EffectSet_VigorEnd");
+    expect(rec.stopped).toContainEqual(expect.objectContaining({ name: "EffectSet_VigorStart" }));
+    expect(rec.sounds).toContain("elsword_vitality_end.ogg");
+    expect(u.nowState).toBe("ESSI_WAIT");
+    expect(u.wayOfSwordCartoonTexType).toBe(0);
+  });
+
+  test("destruction: Start_SwordmanDestruction, Wait_W1, CTT_SCARLET, X damage x2; a hit is a destruction rage (no damage, +1500, 6 s super armor, ANGRY_WIND)", async () => {
+    const { u, rec } = await makeWos(-4800);
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.DESTRUCTION);
+    expect(rec.sets).toContain("EffectSet_DestructionStart");
+    expect(rec.colors).toContain(0xff552222);
+    expect(rec.sounds).toContain("elsword_demolition_use_VOX.ogg");
+    expect(u.wayOfSwordCartoonTexType).toBe(CTT_SCARLET);
+    expect(u.finalDamageWayOfSword(WayOfSwordType.DESTRUCTION_NORMAL)).toBe(2);
+    run(u, 0.2);
+    expect(u.anim.clip?.name).toBe("Wait_W1");
+    const hp = u.nowHP;
+    hitWos(u);
+    expect(u.nowHP).toBe(hp);
+    expect(u.wayOfSwordPoint).toBe(-4800 + 1500);
+    expect(u.destructionRageTime).toBe(6);
+    expect(u.isSuperArmor()).toBe(true);
+    expect(rec.particles).toEqual(expect.arrayContaining(["MonsterAngryWind", "Counter_Particle01"]));
+    expect(rec.damage.map((d) => d.name)).toEqual(["ELSWORD_ANGRY_WIND"]);
+    expect(rec.damage[0]!.pos[1]).toBeCloseTo(u.pos[1] + 80);
+    expect(rec.shakes).toContainEqual([30, 0.4]);
+    u.step(DT);
+    expect(u.nowState).toBe("ESSI_DESTRUCTION_RAGE");
+    // -3300: destruction lasts until the point reaches 0 (TOWARD_DESTRUCTION excludes WSS_DESTRUCTION)
+    expect(u.wayOfSwordState).toBe(WayOfSwordState.DESTRUCTION);
+    expect(rec.sets).not.toContain("EffectSet_DestructionEnd");
+    // the rage time keeps the super armor: a hit now takes damage but no react
+    run(u, 1);
+    expect(u.isSuperArmor()).toBe(true);
+    const hp2 = u.nowHP;
+    hitWos(u);
+    expect(u.nowHP).toBeLessThan(hp2);
+    run(u, 4);
+    expect(u.nowState).toBe("ESSI_SWORD_WAIT");
+    run(u, 1.2);
+    expect(u.destructionRageTime).toBe(0);
+    expect(u.isSuperArmor()).toBe(false);
+  });
+
+  test("MixAnim: m_GameMotion0's sets the class motion lacks, on its frames by name", async () => {
+    const m = await mixedP;
+    const own = await modelP;
+    expect(own.clips.some((c) => c.name === "Wait_W0")).toBe(false);
+    const w0 = m.clips.find((c) => c.name === "Wait_W0")!;
+    expect(w0.tracks.length).toBeGreaterThan(10);
+    expect(w0.tracks.every((t) => t.frame >= 0 && t.frame < m.frames.length)).toBe(true);
+    // the class motion's own Wait stays first
+    expect(m.clips.filter((c) => c.name === "Wait").length).toBe(1);
+    expect(m.clips.find((c) => c.name === "Wait")).toBe(m.clips[own.clips.findIndex((c) => c.name === "Wait")]);
+  });
+
+  test("dying in vigor ends it; wayOfSword: false turns the gauge off", async () => {
+    const { u, rec } = await makeWos(4800);
+    u.nowHP = 1;
+    hitWos(u, ReactType.DOWN);
+    run(u, 0.1);
+    expect(u.nowState === "ESSI_DIE_FRONT" || u.nowState === "ESSI_DIE_BACK").toBe(true);
+    expect(rec.sets).toContain("EffectSet_VigorEnd");
+    const m = await modelP;
+    const off = new UserSim(script, lm, m.clips, { pos: [2500, 0, 0], lineIndex: 0, startState: "ESSI_WAIT", wayOfSword: false, wayOfSwordPoint: 4800 });
+    off.step(DT);
+    expect(off.wayOfSword).toBeUndefined();
+    expect(off.wayOfSwordState).toBe(WayOfSwordState.CENTER);
+    expect(off.finalDamageWayOfSword(WayOfSwordType.DESTRUCTION_NORMAL)).toBe(1);
   });
 });

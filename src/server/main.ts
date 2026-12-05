@@ -45,6 +45,7 @@ import { StringTable } from "../shared/formats/ess.ts";
 import { createClientLua } from "../shared/engine/startup.ts";
 import { loadSkillData, skillDataForClass, type SkillData } from "../shared/engine/skills.ts";
 import { buffDataFor, loadBuffData, type BuffData } from "../shared/engine/buffs.ts";
+import { loadWayOfSword, WAY_OF_SWORD_DEFAULTS, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
 import { userEffectRefs } from "../shared/engine/usereffects.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
@@ -136,6 +137,16 @@ function buffData(): BuffData {
     console.log(`[server] buffs: ${Object.keys(d.templets).length} templets, ${Object.keys(d.factors).length} factors in ${Math.round(performance.now() - t)} ms${d.errors.length ? `, errors: ${JSON.stringify(d.errors)}` : ""}`);
   }
   return buffDataAll;
+}
+/** WayOfSword.lua's WAY_OF_SWORD constants (engine/wayofsword.ts), loaded once */
+let wayOfSwordConsts: WayOfSwordConsts | undefined;
+function wayOfSword(): WayOfSwordConsts {
+  if (!wayOfSwordConsts) {
+    const c = loadWayOfSword(createClientLua(assets, { record: false }).host);
+    if (!c) console.log("[server] WayOfSword.lua unavailable: the C++ defaults");
+    wayOfSwordConsts = c ?? { ...WAY_OF_SWORD_DEFAULTS };
+  }
+  return wayOfSwordConsts;
 }
 /** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
 function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle {
@@ -504,6 +515,7 @@ const server = Bun.serve({
         const ids = (url.searchParams.get("factors") ?? "1").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 64);
         return Response.json(buffDataFor(buffData(), ids));
       }
+      if (path === "/api/wayofsword") return Response.json(wayOfSword());
       if (path.startsWith("/api/userscript/")) {
         const s = userScript(decodeURIComponent(path.slice(16)));
         return s ? Response.json(s) : new Response("not found", { status: 404 });

@@ -875,6 +875,43 @@ and the part of the CX2BuffTemplet system it runs on.
 - **Preview:** in the viewer, `#hyper=3` starts with 3 orbs; the HUD shows 覺醒 orbs, soul and the time
   left. In gpusnap, `--userhyper 3 --userkeys "0.1:ctrl"` does the same.
 
+### Way of the Sword (`engine/wayofsword.ts`, `engine/usersim.ts`, `engine/npchit.ts`, `render/world.ts`, `render/gpu.ts`)
+
+The port of Elsword's 劍之道 (CX2GUElsword_SwordMan, ELSWORD_WAY_OF_SWORD).
+
+- **Constants:** `loadWayOfSword` runs WayOfSword.lua over OpenWayOfSwordScript's defaults
+  (`WAY_OF_SWORD_DEFAULTS`): skill type consts 96 / 72 / 42 (command / active / special) and
+  damage react 36, the per-state consts, thresholds ±4800 and a destruction rage gain of 1500. The
+  server serves them at `GET /api/wayofsword`.
+- **Types:** DAMAGE_DATA's `WAY_OF_SWORD_TYPE` (1–3 vigor, 4–6 destruction: Z is vigor, X is
+  destruction) and the skill templet's `m_iWOSType` (1 destruction, 2 vigor).
+- **The point (WSP):** AttackResult adds, once per frame that it hits (damage effects too),
+  CalcWayOfSwordPoint = (DAMAGE physic + magic) · type const · state const (the vigor table for
+  types 1–3) · game-mode const. A valid damage react adds the damage-react const · state const. The
+  point is clamped to ±4800.
+- **WayOfSwordStateChange** (CommonFrameMove): ≥ 4800 is vigor, ≤ −4800 destruction, otherwise
+  toward vigor / toward destruction / centre. Vigor and destruction only end when the point
+  reaches 0 or crosses it, because the toward branches exclude them (faithful hysteresis). Start /
+  End play EffectSet_VigorStart / End or EffectSet_DestructionStart / End, flash the world
+  (0xff222255 / 0xff552222, fading back in 4 s), play the voices and set the wait state.
+- **Vigor:** the MP on attack is HIT_ADD_MP · 0.8 · rate (type 1 × 3, 2–3 × 4), the MP on a
+  damage react is 3 · 0.8 · 2, and skills with `m_iWOSType` 2 cost 70 % MP.
+- **Destruction:** GetFinalDamage_WayOfSword multiplies destruction attacks (type 4 × 2, 5–6 × 1.5)
+  after the dungeon rate. A hit taken without super armor and with no rage time left becomes a
+  destruction rage: 100 % damage reduction, WSP + 1500, 6 s of super armor (DestructionRageFrameMove),
+  ESSI_DESTRUCTION_RAGE (BoostPowerEnd), MonsterAngryWind and Counter_Particle01, the
+  ELSWORD_ANGRY_WIND damage effect, and `UpDownCrashCamera(30, 0.4)`.
+- **ESSI_SWORD_WAIT:** WAIT goes there after 0.1 s in vigor or destruction. The animation is
+  Wait_W0 (vigor), Wait_W1 (destruction) or Fatal (HP ≤ 25 %). The clips come from the unit
+  templet's m_GameMotion0 (Motion_Elsword.x), which InitMotion mixes into the class motion under
+  SEPARATION_MOTION. `mixClips` in model.ts does the same: tracks are mapped by frame name, and
+  names the class motion already has keep its own clip.
+- **Render:** RT_CARTOON_BLACK_EDGE with CTT 8 CartoonSkyBlue.bmp (vigor) or CTT 9
+  CartoonScarlet.bmp (destruction) and a white outline. `drive().cartoonTexType` reaches
+  ApplyRenderParam.
+- **Preview:** in the viewer, `#wsp=4800` (vigor) or `#wsp=-4800` (destruction) sets the start point;
+  the HUD shows a 劍之道 gauge, the state and the rage time. gpusnap takes `--userwsp N`.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -918,6 +955,8 @@ Oracle notes (Unicorn, 32-bit):
 
 ## Known gaps
 - **Damage numbers:** there is no heal / drain text.
+- **Way of the Sword:** the rage's status cures and groggy time, the REVENGE / REFLECT exceptions
+  beyond a normal react, the PvP game-mode const (1.5) and the "+3 · adv" MP term are not ported.
 - **Combo counter:** the summon (owned NPC) path, PvP rate, the dungeon-result combo / score
   screens and the rank are not wired; NPCs keep counters but never show them.
 - **Slash traces:**

@@ -5,7 +5,7 @@
  */
 import type { XetFile } from "../formats/xet.ts";
 import type { GpuModel, XRenderer } from "./gpu.ts";
-import type { Model } from "./model.ts";
+import { mixClips, type Model } from "./model.ts";
 import { addSceneUnit, objectMatrix, type ModelLoader, type SceneUnit, type SceneUnitItem, type TextureLoader, type WorldScene } from "./world.ts";
 
 /** an equipped item: Item.kim templet id, its model and (UT_ATTACH_*) the frame it hangs on */
@@ -23,6 +23,8 @@ export interface UserClassInfo {
    * meshes: the class motion has the frames but not the meshes (radius 0), the base motion has both.
    */
   boxes?: string;
+  /** SEPARATION_MOTION: the unit templet's m_GameMotion0 (UnitTemplet.lua), mixed into the motion (MixAnim) */
+  gameMotion?: string;
 }
 
 /**
@@ -34,6 +36,8 @@ export const ELSWORD_SWORDMAN: UserClassInfo = {
   script: "Elsword_SwordMan.lua",
   motion: "Motion_Elsword_SwordMan.x",
   boxes: "Motion_Elsword.x",
+  // UC_ELSWORD_SWORDMAN's m_GameMotion0: the shared Elsword motion (Wait_W0 / Wait_W1, ...)
+  gameMotion: "Motion_Elsword.x",
   equip: [
     { id: 1, model: "Mesh_ElSword_Basic_Hair_Sorted.x" },
     { id: 2, model: "Mesh_ElSword_Basic_Face_Sorted.x" },
@@ -79,12 +83,17 @@ export async function addUserUnit(
     if (!m) { missing.push(e.model); continue; }
     items.push({ model: m, g: await upload(m), attach: e.attach ? { frame: e.attach } : undefined, clip: e.attach ? m.clips[0] : undefined });
   }
+  // InitMotion (SEPARATION_MOTION): MixAnim( m_GameMotion0 ) — its sets the class motion lacks
+  const boxModel = info.boxes ? await loadModel(info.boxes).catch(() => undefined) : undefined;
+  if (info.boxes && !boxModel) missing.push(info.boxes);
+  if (info.gameMotion) {
+    const g = info.gameMotion === info.boxes ? boxModel : await loadModel(info.gameMotion).catch(() => undefined);
+    if (g) mixClips(motion, g); else missing.push(info.gameMotion);
+  }
   const unit: SceneUnit = {
     name: info.motion, model: motion, g: await upload(motion), matrix: objectMatrix([0, 0, 0], [0, 0, 0], [1, 1, 1]),
     renderType: RT_CARTOON_BLACK_EDGE, outlineWidth: 1.2, items, skeletonOnly: true,
   };
   addSceneUnit(r, scene, unit);
-  const boxModel = info.boxes ? await loadModel(info.boxes).catch(() => undefined) : undefined;
-  if (info.boxes && !boxModel) missing.push(info.boxes);
   return { unit, boxModel, missing };
 }

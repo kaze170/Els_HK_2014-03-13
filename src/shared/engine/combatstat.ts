@@ -246,6 +246,8 @@ export interface CombatUnit {
   readonly isUser: boolean;
   /** a user's revenge / reflex-magic window with the attacker in front (CalcHitDodgePercent's 1) */
   readonly revengeWindow?: boolean;
+  /** GetFinalDamage_WayOfSword (Elsword: destruction attacks in destruction; others 1) */
+  finalDamageWayOfSword?(type: number): number;
 }
 
 /** CX2DamageManager::CalcHitDodgePercent (no blind, SMA evade-up or class passives) */

@@ -44,6 +44,8 @@ export interface SkillTemplet {
   useCondition: SkillUseCondition;
   /** SA_* abilities by level */
   abilities: Record<string, number[]>;
+  /** m_iWOSType (m_usWOSType): the way of the sword type — 1 destruction, 2 vigor (0 none) */
+  wosType: number;
 }
 
 export interface SkillTreeEntry { unitClass: number; skillId: number; row: number; column: number; masterLevel: number }
@@ -87,6 +89,7 @@ export function loadSkillData(host: LuaHost): SkillData {
           id: t.m_eID, type: (t.m_eType as number) ?? 0, name: String(t.m_wstrName ?? ""),
           coolTime: nums(t.m_SkillCoolTime), mp: nums(t.m_MPConsumption), requireLevel: nums(t.m_RequireCharacterLevel),
           powerRateType: (t.m_ePowerRate as number) ?? 0, useCondition: (t.m_eActiveSkillUseCondtion as number) ?? 0, abilities,
+          wosType: typeof t.m_usWOSType === "number" ? t.m_usWOSType : 0,
         };
         break;
       }

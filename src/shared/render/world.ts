@@ -355,6 +355,8 @@ export interface SceneUnit {
     clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number; show?: boolean; alpha?: number;
     /** CX2GameUnit::ApplyRenderParam's buff render param (buffs.ts BuffRenderParam) and its change counter */
     buffParam?: SceneUnitBuffParam; buffParamVersion?: number;
+    /** the unit's own m_RenderParam.cartoonTexType (CommonRender_Prepare: the way of the sword's CTT_SKYBLUE / CTT_SCARLET; 0 CTT_NORMAL) */
+    cartoonTexType?: number;
   };
   /** equipment (CX2Eqip) drawn with the unit: skin parts follow the skeleton, attached parts a frame */
   items?: SceneUnitItem[];
@@ -408,13 +410,15 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
   // ApplyRenderParam: the unit's own param (ApplyRenderParamOnEmptyRenderParamByBuff + ApplyWorldLightColor) or the last buff's
   let buff: SceneUnitBuffParam | undefined;
   let buffVersion = 0;
+  let ownCtt = 0;
   const applyParam = () => {
     state.renderType = buff ? buff.renderType : u.renderType;
     const a = state.color[3];
     state.color = buff ? [buff.color[0], buff.color[1], buff.color[2], a] : [w.lightColor[0], w.lightColor[1], w.lightColor[2], a];
     state.alpha = (buff ? buff.alphaBlend : !!u.alpha) || a < 1;
-    const p = toRenderParam(state, buff ? { fOutLineWide: buff.outlineWidth, outLineColor: buff.outlineColor } : { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
-    p.cartoon = buff ? r.cartoonByType(buff.cartoonTexType) : undefined;
+    const own: [number, number, number, number] = ownCtt ? [1, 1, 1, 1] : [0, 0, 0, 1];
+    const p = toRenderParam(state, buff ? { fOutLineWide: buff.outlineWidth, outLineColor: buff.outlineColor } : { fOutLineWide: u.outlineWidth, outLineColor: own }, [0, 0, 0], true);
+    p.cartoon = r.cartoonByType(buff ? buff.cartoonTexType : ownCtt);
     u.g.param = p;
     for (const item of u.items ?? []) item.g.param = p;
   };
@@ -448,9 +452,11 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
       it.hidden = d?.show === false;
       const a = Math.max(0, Math.min(1, d?.alpha ?? 1));
       const bv = d?.buffParamVersion ?? 0;
-      if (a !== state.color[3] || bv !== buffVersion) {
+      const ctt = d?.cartoonTexType ?? 0;
+      if (a !== state.color[3] || bv !== buffVersion || ctt !== ownCtt) {
         state.color[3] = a;
         buffVersion = bv;
+        ownCtt = ctt;
         buff = d?.buffParam;
         applyParam();
       }

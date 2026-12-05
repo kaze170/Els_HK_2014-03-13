@@ -34,6 +34,7 @@
  * kept in by the disabled lines); curtains, portal magic squares and the GO arrow are drawn
  * with the game's particles; the dungeon script's triggers run through DungeonFlowLua.
  */
+import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
 import { DungeonFlow, GO_ARROW, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
@@ -422,6 +423,8 @@ export class StageNPCSim {
       show: sim.show && sim.gameState !== GUSI_DIE, alpha: sim.alpha,
       // ApplyRenderParam: the last buff render param (the hyper mode's red cartoon / outline)
       buffParam: sim.buffs.renderParam, buffParamVersion: sim.buffs.renderParamVersion,
+      // CX2GUElsword_SwordMan::CommonRender_Prepare: the way of the sword's cartoon ramp
+      cartoonTexType: sim.wayOfSwordCartoonTexType,
     });
     this.user = su;
     this.placeUser();
@@ -720,6 +723,7 @@ export class StageNPCSim {
         + ` · ${s.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${s.line}${s.foot ? "" : " 空中"} · ${s.right ? "→" : "←"}`
         + ` · HP ${s.hp.toFixed(0)}/${s.maxHP}${s.invincible ? " · 無敵" : ""} · 命中 ${u.hitCount} · 被擊 ${u.hittedCount}`
         + (u.lastDamage && u.time - u.lastDamage.time < 1 ? ` · 受到 ${ReactType[u.lastDamage.react]} ${u.lastDamage.damage.toFixed(0)}` : "")
+        + (s.wsp !== undefined ? ` · 劍之道 ${s.wsp.toFixed(0)}（${WAY_OF_SWORD_STATE_NAMES[s.wss!] ?? ""}）${s.rage > 0 ? ` 破壞之怒 ${s.rage.toFixed(1)}s` : ""}` : "")
         + (us.error ? ` · 錯誤 ${us.error}` : ""));
       out.push(this.skillLine(u)
         + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨${this.flow ? " · N 全滅 · G 傳送到下一區" : ""}`);

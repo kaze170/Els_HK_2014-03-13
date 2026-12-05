@@ -91,6 +91,8 @@ export function userEffectHooks(fx: NPCEffects, unit: UserEffectUnit): UserSimHo
     setParticleEmitRate: (h, min, max) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) s.setEmitRate(min, max); },
     setParticleTrace: (h, b) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) s.traceOverride = b; },
     destroyParticle: (h) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) fx.destroyParticle(s); },
+    // CX2DamageEffect::CreateInstance( this, name, powerRate, pos, rotate, rotate, landY )
+    createDamageEffect: (_u, name, powerRate, pos, rot, landY) => fx.damage.create(unit, name, powerRate, [...pos], [...rot], [...rot], landY),
   };
 }
 

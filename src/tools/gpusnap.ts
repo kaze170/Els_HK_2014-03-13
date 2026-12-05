@@ -29,7 +29,7 @@ import { headlessDevice, renderOffscreen } from "../node/gpu.ts";
 import { KomAssets } from "../node/komassets.ts";
 import { encodePng } from "../node/png.ts";
 import { decodeImage } from "../shared/formats/image.ts";
-import { XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type RenderType } from "../shared/render/gpu.ts";
+import { CARTOON_TEX_FILES, XRenderer, orbitViewProj, poseBounds, unitViewerRenderParam, type RenderType } from "../shared/render/gpu.ts";
 import { KimFile, UseType } from "../shared/formats/kim.ts";
 import { resolveStage0Texture, XetFile, type XetBinding } from "../shared/formats/xet.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
@@ -185,7 +185,8 @@ async function snapWorld(which: string): Promise<void> {
   const [w, h] = (opt("--size") ?? "1024x768").split("x").map(Number) as [number, number];
   const r = new XRenderer(device, "rgba8unorm");
   r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
-  { const b = assets.read("CartoonFire.BMP"); if (b) r.setCartoonTextureByType(1, decodeImage(b)); }
+  // CKTDGXRenderer's CARTOON_TEX_TYPE ramps (the hyper buff's CTT_RED, the way of the sword's CTT_SKYBLUE / CTT_SCARLET, ...)
+  for (const [k, n] of Object.entries(CARTOON_TEX_FILES)) { const b = assets.read(n); if (b) r.setCartoonTextureByType(Number(k), decodeImage(b)); }
   const t = Number(opt("--t") ?? 0);
   let particles: import("../shared/render/world.ts").WorldParticleOptions | undefined;
   if (!args.includes("--no-particles")) {
@@ -313,8 +314,11 @@ async function snapWorld(which: string): Promise<void> {
           // the hyper mode's buff (engine/buffs.ts factor 1 / templet 5); --userhyper N: the orbs to start with
           const { loadBuffData, buffDataFor } = await import("../shared/engine/buffs.ts");
           const buffs = buffDataFor(loadBuffData(createClientLua(assets, { record: false }).host), [1]);
+          // the way of the sword (engine/wayofsword.ts, WayOfSword.lua); --userwsp N: the points to start with (±4800: vigor / destruction)
+          const { loadWayOfSword } = await import("../shared/engine/wayofsword.ts");
+          const wayOfSword = loadWayOfSword(createClientLua(assets, { record: false }).host);
           const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), {
-            buffs, hyperModeCount: Number(opt("--userhyper") ?? 0),
+            buffs, hyperModeCount: Number(opt("--userhyper") ?? 0), wayOfSword, wayOfSwordPoint: Number(opt("--userwsp") ?? 0),
             startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel,
             mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots }, socket,
             level: opt("--userlevel") ? Number(opt("--userlevel")) : undefined,

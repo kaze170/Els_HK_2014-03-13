@@ -272,6 +272,12 @@ export interface GpuModel {
 
 export type TextureSource = DecodedImage | { width: number; height: number; data: Uint8Array } | GPUTexture;
 
+/** CKTDGXRenderer::m_pCartoonTexList's files by CARTOON_TEX_TYPE (1 CTT_RED .. 9 CTT_SCARLET; 0 is the renderer's cartoon) */
+export const CARTOON_TEX_FILES: Readonly<Record<number, string>> = {
+  1: "CartoonFire.BMP", 2: "CartoonGreen.bmp", 3: "CartoonViolet.bmp", 4: "CartoonCounterLight.bmp", 5: "CartoonDamage.bmp",
+  6: "CartoonInvincible.bmp", 7: "CartoonPetrified.bmp", 8: "CartoonSkyBlue.bmp", 9: "CartoonScarlet.bmp",
+};
+
 export class XRenderer {
   readonly module: GPUShaderModule;
   readonly layouts: GPUBindGroupLayout[];

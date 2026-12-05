@@ -84,6 +84,8 @@ export interface DamageData {
    * says unit attack boxes are "basically" melee) — only a DAMAGE_DATA's MELEE_ATTACK does.
    */
   meleeAttack: boolean;
+  /** m_WayofSwordType (WAY_OF_SWORD_TYPE, CX2DamageManager::WAY_OF_SWORD_TYPE; 0 WST_NONE) */
+  wayOfSwordType: number;
 }
 
 export function defaultDamageData(): DamageData {
@@ -94,7 +96,7 @@ export function defaultDamageData(): DamageData {
     reAttack: false, hitGap: 0, flipDirOnHit: false, damageDistance: 99999, noDamage: false, attackAllTeam: false,
     dungeonRate: 1, techPoint: 0, enableAttackBox: [], disableAttackBox: [], createDamageEffectName: "", createEffectSetName: "",
     customHitParticles: [], criticalRate: 0, applyCriticalDamage: 0, noMiss: false, hpPercentUp: 0, mpPercentUp: 0,
-    meleeAttack: false,
+    meleeAttack: false, wayOfSwordType: 0,
   };
 }
 
@@ -151,6 +153,7 @@ export function readDamageData(L: LuaTableReader): DamageData {
   d.noMiss = b("NO_MISS", false);
   d.applyCriticalDamage = f("APPLY_CRITICAL_DAMAGE_PERCENT", 0);
   d.meleeAttack = b("MELEE_ATTACK", false);
+  d.wayOfSwordType = L.int("WAY_OF_SWORD_TYPE") ?? 0;
   return d;
 }
 
@@ -489,8 +492,8 @@ const DEF_DELTA = 62, DEF_LV1 = 410 - DEF_DELTA;
  */
 export function finalDamage(
   data: DamageData,
-  atk: { physic: number; magic: number; level: number; finalDamageMultiplier?: (melee: boolean) => number },
-  def: { physic: number; magic: number; finalDefenceMultiplier?: number },
+  atk: { physic: number; magic: number; level: number; finalDamageMultiplier?: (melee: boolean) => number; wayOfSword?: (type: number) => number },
+  def: { physic: number; magic: number; finalDefenceMultiplier?: number; damageReducePercent?: number },
 ): number {
   let power = 0, defence = 0;
   switch (data.damageType) {
@@ -502,16 +505,22 @@ export function finalDamage(
       power = atk.physic * data.damage.physic; defence = def.physic; break;
   }
   const rate = Math.max(0, 1 - defence / (DEF_LV1 + DEF_DELTA * atk.level));
-  const d = power * rate * data.dungeonRate;
+  // 2. x DUNGEON_RATE; 2.2 x GetFinalDamage_WayOfSword (Elsword's destruction attacks in destruction)
+  const d = power * rate * data.dungeonRate * (atk.wayOfSword?.(data.wayOfSwordType) ?? 1);
   const dec = d * ((def.finalDefenceMultiplier ?? 1) - 1);
   const inc = d * ((atk.finalDamageMultiplier?.(data.meleeAttack) ?? 1) - 1);
-  return d + dec + inc;
+  // 3.1 m_DamageReducePercent (at most 100)
+  const reduce = Math.min(100, Math.max(0, def.damageReducePercent ?? 0));
+  return (d + dec + inc) * ((100 - reduce) / 100);
 }
 
 /** GetFinalDamage's attacker side for a hit: its attack powers, level and final damage multipliers */
-export function attackPower(hit: DamageHit): { physic: number; magic: number; level: number; finalDamageMultiplier: (melee: boolean) => number } {
+export function attackPower(hit: DamageHit): { physic: number; magic: number; level: number; finalDamageMultiplier: (melee: boolean) => number; wayOfSword: (type: number) => number } {
   const a = hit.attacker;
-  return { physic: a.atkPhysic, magic: a.atkMagic, level: a.level, finalDamageMultiplier: (m) => a.combat?.combat.finalDamageMultiplier(m) ?? 1 };
+  return {
+    physic: a.atkPhysic, magic: a.atkMagic, level: a.level, finalDamageMultiplier: (m) => a.combat?.combat.finalDamageMultiplier(m) ?? 1,
+    wayOfSword: (t) => a.combat?.finalDamageWayOfSword?.(t) ?? 1,
+  };
 }
 
 export interface NPCLevelStat { maxHP: number; atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number }
