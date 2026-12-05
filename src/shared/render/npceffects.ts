@@ -24,6 +24,8 @@ export interface StageEffects {
   /** resources that did not load */
   missing: string[];
   entries(pass: GPURenderPassEncoder, cam: WorldCamera, count: { particles: number }): DrawEntry[];
+  /** the SetOverUI particles (drawn after the dialogs) */
+  overUIEntries(pass: GPURenderPassEncoder, cam: WorldCamera, count: { particles: number }): DrawEntry[];
   destroy(): void;
 }
 
@@ -71,9 +73,12 @@ export async function buildStageEffects(
       const c = { instances: 0 };
       return [...drawer.entries(pass, fx.xmeshes, cam, c), ...particleDrawEntries(pass, particles, cam, count)];
     },
+    overUIEntries: (pass, cam, count) => particleDrawEntries(pass, particles, cam, count, true),
     destroy() {
       drawer.destroy();
       particles.renderer.destroy();
+      particles.screenRenderer?.destroy();
+      for (const x of particles.overUIRenderers ?? []) x.destroy();
       particles.meshes.destroy();
       for (const g of owned) g.destroy();
     },
@@ -83,6 +88,7 @@ export async function buildStageEffects(
 /** draw the effects with the scene (drawWorld calls scene.extra) */
 export function attachStageEffects(scene: WorldScene, se: StageEffects): void {
   (scene.extra ??= []).push((pass, cam, count) => se.entries(pass, cam, count));
+  (scene.overUI ??= []).push((pass, cam, count) => se.overUIEntries(pass, cam, count));
   const destroy = scene.destroy.bind(scene);
   scene.destroy = () => { se.destroy(); destroy(); };
 }

@@ -322,6 +322,10 @@ export interface CreateOptions {
 /** CKTDGParticleSystem::CParticleEventSequence (an instance cloned from a templet). */
 export class SequenceInstance {
   readonly name: string;
+  /** CKTDGObject::SetOverUI: drawn after the dialogs (CKTDGManager::FrontUIRender's OverUI chain) */
+  overUI = false;
+  /** SetResolutionConvert (undefined: the templet's RESOLUTION_CONVERT) */
+  resolutionConvert?: boolean;
   particleType: ParticleType;
   /** particle type at clone time (which resources GetCloneSequence opened) */
   readonly openedAs: ParticleType;
@@ -749,7 +753,7 @@ export function buildScreenParticleBatches(s: SequenceInstance, screen: readonly
     for (const p of parts) {
       const partPos = add(p.pos, p.crash);
       p.crash = [0, 0, 0];
-      if (s.templet.resolutionConvert) { partPos[0] *= rx; partPos[1] *= ry; }
+      if (s.resolutionConvert ?? s.templet.resolutionConvert) { partPos[0] *= rx; partPos[1] *= ry; }
       const rot = add(p.rotate, p.rotateLocal);
       const R = rotationYawPitchRoll(new Float32Array(16), rot[1] * DEG, rot[0] * DEG, rot[2] * DEG);
       const M = srtMatrix([1, 1, 1], R, partPos);

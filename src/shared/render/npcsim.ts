@@ -34,6 +34,7 @@
  * kept in by the disabled lines); curtains, portal magic squares and the GO arrow are drawn
  * with the game's particles; the dungeon script's triggers run through DungeonFlowLua.
  */
+import { userGageData, type MyGageUI } from "../engine/gageui.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
@@ -190,6 +191,9 @@ export class StageNPCSim {
   }
   /** run DamageCheck for the units' attacks */
   hits = true;
+  /** the user's in-game gauge (engine/gageui.ts), stepped after the units */
+  gage?: MyGageUI;
+  gageNickname = "";
   /** the user attacks on its own: faces the nearest live NPC in reach and presses Z (gpusnap, demos) */
   autoAttack = false;
   /** the user comes back with full HP 2 s after it died */
@@ -490,6 +494,8 @@ export class StageNPCSim {
         try { su.sim.step(NPC_SIM_STEP); } catch (e) { su.error = String(e); }
         this.place(su);
       }
+      // CX2GageManager: the user's gauge (CX2MyGageUI::OnFrameMove)
+      if (this.gage && u && !u.error) this.gage.frameMove(userGageData(u.sim, this.gageNickname), NPC_SIM_STEP);
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
       // CX2World::OnFrameMove: the colour fade
       this.worldColor.frameMove(NPC_SIM_STEP);
@@ -726,7 +732,7 @@ export class StageNPCSim {
         + (s.wsp !== undefined ? ` · 劍之道 ${s.wsp.toFixed(0)}（${WAY_OF_SWORD_STATE_NAMES[s.wss!] ?? ""}）${s.rage > 0 ? ` 破壞之怒 ${s.rage.toFixed(1)}s` : ""}` : "")
         + (us.error ? ` · 錯誤 ${us.error}` : ""));
       out.push(this.skillLine(u)
-        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨${this.flow ? " · N 全滅 · G 傳送到下一區" : ""}`);
+        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨${this.gage ? " · U 介面" : ""}${this.flow ? " · N 全滅 · G 傳送到下一區" : ""}`);
     } else {
       const t = this.target;
       out.push(`目標 ${t.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${t.lineIndex}（玩家角色未載入）`);

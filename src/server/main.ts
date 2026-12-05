@@ -17,6 +17,8 @@
  *                              can create (npceffects.ts npcEffectRefs: state EFFECT_SETs + script string constants);
  *                              &user=<script> adds the user's skill effects, &flow=1 the sub-stage flow's particles
  *                              (dungeonflow.ts FLOW_PARTICLES: curtains, portal magic squares)
+ *   GET /api/dialog?scripts=a.lua,b.lua   a KTDGUI dialog built by DLG scripts (uidialog.ts loadDialog: controls,
+ *                              pictures with their points and TET pieces, strings), e.g. the user's gauge (gageui.ts)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
  *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
@@ -47,6 +49,9 @@ import { loadSkillData, skillDataForClass, type SkillData } from "../shared/engi
 import { buffDataFor, loadBuffData, type BuffData } from "../shared/engine/buffs.ts";
 import { loadWayOfSword, WAY_OF_SWORD_DEFAULTS, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
 import { userEffectRefs } from "../shared/engine/usereffects.ts";
+import { loadDialog, uiTextureResolver, type DialogData } from "../shared/engine/uidialog.ts";
+import { imageSize } from "../shared/formats/image.ts";
+import { TetFile } from "../shared/formats/tet.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
@@ -147,6 +152,20 @@ function wayOfSword(): WayOfSwordConsts {
     wayOfSwordConsts = c ?? { ...WAY_OF_SWORD_DEFAULTS };
   }
   return wayOfSwordConsts;
+}
+/** a KTDGUI dialog built from DLG scripts (engine/uidialog.ts loadDialog), cached per script list */
+const dialogCache = new Map<string, DialogData>();
+const uiTextures = uiTextureResolver((n) => assets.read(n), imageSize, (b) => new TetFile(b));
+function dialog(scripts: string[]): DialogData {
+  const k = scripts.join(",").toUpperCase();
+  let d = dialogCache.get(k);
+  if (!d) {
+    const r = loadDialog(createClientLua(assets, { record: false }).host, scripts, uiTextures);
+    if (r.errors.length) console.log(`[server] dialog ${k}: ${r.errors.join("; ")}`);
+    d = r.dialog;
+    dialogCache.set(k, d);
+  }
+  return d;
 }
 /** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
 function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle {
@@ -516,6 +535,12 @@ const server = Bun.serve({
         return Response.json(buffDataFor(buffData(), ids));
       }
       if (path === "/api/wayofsword") return Response.json(wayOfSword());
+      if (path === "/api/dialog") {
+        // DLG_*.lua scripts run in order on one dialog (CKTDGUIDialog + OpenScriptFile): its controls, pictures, atlas pieces
+        const scripts = (url.searchParams.get("scripts") ?? "").split(",").filter((n) => /^[\w.-]+\.lua$/i.test(n)).slice(0, 8);
+        if (!scripts.length) return new Response("scripts= missing", { status: 400 });
+        return Response.json(dialog(scripts));
+      }
       if (path.startsWith("/api/userscript/")) {
         const s = userScript(decodeURIComponent(path.slice(16)));
         return s ? Response.json(s) : new Response("not found", { status: 404 });

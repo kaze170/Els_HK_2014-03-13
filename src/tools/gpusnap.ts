@@ -323,6 +323,25 @@ async function snapWorld(which: string): Promise<void> {
             mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots }, socket,
             level: opt("--userlevel") ? Number(opt("--userlevel")) : undefined,
           });
+          // --gage: the user's in-game gauge (engine/gageui.ts CX2ElswordMyGageUI over DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua)
+          if (args.includes("--gage")) {
+            const { loadDialog, uiTextureResolver, UIDialog } = await import("../shared/engine/uidialog.ts");
+            const { MyGageUI, MY_GAGE_DLG, ELSWORD_WOS_DLG } = await import("../shared/engine/gageui.ts");
+            const { imageSize } = await import("../shared/formats/image.ts");
+            const { TetFile } = await import("../shared/formats/tet.ts");
+            const { UIRenderer, attachUI } = await import("../shared/render/ui.ts");
+            const { dialog, errors } = loadDialog(createClientLua(assets, { record: false }).host, [MY_GAGE_DLG, ELSWORD_WOS_DLG], uiTextureResolver((n) => assets.read(n), imageSize, (b) => new TetFile(b)));
+            const gage = new MyGageUI(new UIDialog(dialog), {
+              particles: se?.fx.particles, elsword: true,
+              vigorThreshold: wayOfSword?.Const_VigorStateThreshold, destThreshold: wayOfSword?.Const_DestStateThreshold,
+            });
+            sim.gage = gage;
+            sim.gageNickname = opt("--usernick") ?? "Elsword";
+            const ui = new UIRenderer(r, (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } });
+            await ui.preload([dialog]);
+            attachUI(scene, ui, () => [gage.dialog.data]);
+            console.log(`  gage: ${dialog.controls.length} controls, ${dialog.controls.reduce((n, c) => n + c.pictures.length, 0)} pictures, ${Object.keys(dialog.atlas).length} textures${errors.length ? `; errors ${errors.join("; ")}` : ""}${ui.missing.size ? `; missing ${[...ui.missing].join(", ")}` : ""}`);
+          }
           const c = us.sim.combat;
           console.log(`  npcsim user combat: Lv${c.level} accuracy ${c.accuracyPercent.toFixed(4)} avoidance ${c.avoidancePercent.toFixed(4)} critical ${c.criticalRatePercent.toFixed(4)} x${c.criticalAttackValue.toFixed(2)}`);
           console.log(`  npcsim user: ${ELSWORD_SWORDMAN.script} (${Object.keys(us.sim.script.states).length} states), ${added.unit.items?.length ?? 0} items, ${us.itemBoxes.reduce((n, x) => n + x.boxes.attack.length, 0) + us.boxes.attack.length} attack boxes${added.missing.length ? `; missing ${added.missing.join(", ")}` : ""}`);
@@ -414,6 +433,11 @@ async function snapWorld(which: string): Promise<void> {
         followAt = [p[0], p[1] + 110, p[2]];
       }
       for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);
+      if (sim.gage) {
+        const strs = sim.gage.dialog.controls.flatMap((c) => c.d.strings.filter((x) => x.msg).map((x) => `${c.name}="${x.msg}"`));
+        const shown = sim.gage.dialog.controls.filter((c) => c.show).flatMap((c) => c.pictures.filter((p) => p.show && p.d.point).map((p) => p.d.tex?.key ?? "?"));
+        console.log(`  gage pictures: ${shown.join(" ")}; strings ${strs.join(" ")}; created ${sim.gage.created.map((x) => x.name).join(", ") || "-"}`);
+      }
       if (se) {
         const st = se.fx.stats;
         console.log(`  npcsim effects created: ${st.sets} sets, ${st.particles} particles, ${st.meshes} meshes, ${st.damage} damage effects (set effects: ${se.fx.sets.stats.created}, failed ${se.fx.sets.stats.failed})`

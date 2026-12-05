@@ -305,3 +305,26 @@ export function toRGBA(img: DecodedImage): { width: number; height: number; data
   if (img.kind === "rgba8") return img;
   return { width: img.width, height: img.height, data: decodeBC(img.kind, img.width, img.height, img.data) };
 }
+
+/** D3DXGetImageInfoFromFileInMemory's Width / Height from the header only (undefined: unknown format) */
+export function imageSize(b: Uint8Array): { width: number; height: number } | undefined {
+  switch (sniffImage(b)) {
+    case "dds": return b.length >= 20 ? { width: u32(b, 16), height: u32(b, 12) } : undefined;
+    case "tga": return { width: u16(b, 12), height: u16(b, 14) };
+    case "bmp": {
+      const hdr = u32(b, 14);
+      return hdr === 12 ? { width: u16(b, 18), height: u16(b, 20) } : { width: u32(b, 18) | 0, height: Math.abs(u32(b, 22) | 0) };
+    }
+    case "png": return b.length >= 24 ? { width: ((b[16]! << 24) | (b[17]! << 16) | (b[18]! << 8) | b[19]!) >>> 0, height: ((b[20]! << 24) | (b[21]! << 16) | (b[22]! << 8) | b[23]!) >>> 0 } : undefined;
+    case "jpeg": {
+      for (let o = 2; o + 9 < b.length;) {
+        if (b[o] !== 0xff) return undefined;
+        const m = b[o + 1]!, len = (b[o + 2]! << 8) | b[o + 3]!;
+        if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { width: (b[o + 7]! << 8) | b[o + 8]!, height: (b[o + 5]! << 8) | b[o + 6]! };
+        o += 2 + len;
+      }
+      return undefined;
+    }
+    default: return undefined;
+  }
+}

@@ -49,6 +49,13 @@ export interface ParticleDraw {
   batches: { batch: ParticleBatch; offset: number; texture?: GPUTexture }[];
 }
 
+/** A prepared quad group with its own blend (ParticleRenderer.prepareQuads). */
+export interface QuadDraw {
+  srcBlend: number;
+  destBlend: number;
+  batches: ParticleDraw["batches"];
+}
+
 export class ParticleRenderer {
   private readonly module: GPUShaderModule;
   private readonly layout0: GPUBindGroupLayout;
@@ -121,22 +128,36 @@ export class ParticleRenderer {
    * i.e. like the C++ when SetDeviceTexture is skipped for NULL: we skip the batch instead.
    */
   prepare(items: { seq: SequenceInstance; batches: ParticleBatch[] }[], viewProj: Mat4, texture: (name: string) => GPUTexture | undefined): ParticleDraw[] {
+    const up = this.upload(items.map((it) => it.batches), viewProj, texture);
+    return items.map((it, i) => ({ seq: it.seq, batches: up[i]! }));
+  }
+
+  /**
+   * prepare() for quads that are not a sequence's (the dialogs, render/ui.ts): each group carries
+   * its own SRCBLEND / DESTBLEND; z test off.
+   */
+  prepareQuads(groups: { srcBlend: number; destBlend: number; batches: ParticleBatch[] }[], viewProj: Mat4, texture: (name: string) => GPUTexture | undefined): QuadDraw[] {
+    const up = this.upload(groups.map((g) => g.batches), viewProj, texture);
+    return groups.map((g, i) => ({ srcBlend: g.srcBlend, destBlend: g.destBlend, batches: up[i]! }));
+  }
+
+  private upload(groups: ParticleBatch[][], viewProj: Mat4, texture: (name: string) => GPUTexture | undefined): ParticleDraw["batches"][] {
     this.device.queue.writeBuffer(this.uniform, 0, viewProj as Float32Array<ArrayBuffer>);
     let size = 0;
-    for (const it of items) for (const b of it.batches) size += b.vertices.byteLength;
-    if (size === 0) return items.map((it) => ({ seq: it.seq, batches: [] }));
+    for (const g of groups) for (const b of g) size += b.vertices.byteLength;
+    if (size === 0) return groups.map(() => []);
     if (!this.vb || this.vb.size < size) {
       this.vb?.destroy();
       this.vb = this.device.createBuffer({ size: Math.max(size, 1 << 16) * 2, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     }
     const all = new Uint8Array(size);
     let off = 0;
-    const out: ParticleDraw[] = [];
-    for (const it of items) {
-      const d: ParticleDraw = { seq: it.seq, batches: [] };
-      for (const b of it.batches) {
+    const out: ParticleDraw["batches"][] = [];
+    for (const g of groups) {
+      const d: ParticleDraw["batches"] = [];
+      for (const b of g) {
         all.set(new Uint8Array(b.vertices), off);
-        d.batches.push({ batch: b, offset: off, texture: texture(b.texture) });
+        d.push({ batch: b, offset: off, texture: texture(b.texture) });
         off += b.vertices.byteLength;
       }
       out.push(d);
@@ -147,12 +168,21 @@ export class ParticleRenderer {
 
   /** Draw one prepared sequence. Returns the number of DrawPrimitive calls. */
   draw(pass: GPURenderPassEncoder, d: ParticleDraw): number {
-    if (!this.vb || !d.batches.length) return 0;
     const t = d.seq.templet;
-    pass.setPipeline(this.pipeline(t.srcBlend, t.destBlend, t.zEnable));
+    return this.drawBatches(pass, d.batches, t.srcBlend, t.destBlend, t.zEnable);
+  }
+
+  /** Draw one prepared quad group (prepareQuads). */
+  drawQuads(pass: GPURenderPassEncoder, d: QuadDraw): number {
+    return this.drawBatches(pass, d.batches, d.srcBlend, d.destBlend, false);
+  }
+
+  private drawBatches(pass: GPURenderPassEncoder, batches: ParticleDraw["batches"], src: number, dst: number, z: boolean): number {
+    if (!this.vb || !batches.length) return 0;
+    pass.setPipeline(this.pipeline(src, dst, z));
     pass.setBindGroup(0, this.bind0);
     let n = 0;
-    for (const b of d.batches) {
+    for (const b of batches) {
       if (!b.texture) continue;
       pass.setBindGroup(1, this.bindTexture(b.texture));
       pass.setVertexBuffer(0, this.vb, b.offset, b.batch.vertices.byteLength);

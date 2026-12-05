@@ -912,6 +912,51 @@ The port of Elsword's 劍之道 (CX2GUElsword_SwordMan, ELSWORD_WAY_OF_SWORD).
 - **Preview:** in the viewer, `#wsp=4800` (vigor) or `#wsp=-4800` (destruction) sets the start point;
   the HUD shows a 劍之道 gauge, the state and the rage time. gpusnap takes `--userwsp N`.
 
+### In-game gauge (`engine/uidialog.ts`, `engine/gageui.ts`, `render/ui.ts`, `client/uitext.ts`)
+
+The player's gauge: CX2MyGageUI / CX2ElswordMyGageUI (X2GageUI.cpp) on the KTDGUI dialog subset.
+
+- **Dialogs:** `loadDialog` runs DLG scripts on a LuaHost with the CKTDGUIDialog / Control /
+  Static / CPictureData / Button bindings implemented. `g_pUIDialog` is the dialog, and later
+  scripts add to it as OpenScriptFile does. A picture's `SetTex( file, key )` opens the texture
+  (size from the header) and its `.TET` (same name, last 3 characters replaced by `TET`), and takes
+  the upper-case key's piece. `SetPoint{…}` follows SetPointData_ (USE_TEXTURE_SIZE, IS_RECT,
+  ADD_SIZE, COLOR, SRC / DEST_BLEND, DRAW_COUNT) and SetAutoPointByTextureSize. LEFT_TOP / COLOR
+  arrive as `D3DXVECTOR2(...)` / `D3DXCOLOR(...)` userdata. The result (`DialogData`) is plain JSON:
+  the server sends it at `GET /api/dialog?scripts=a.lua,b.lua`.
+- **Runtime:** `UIDialog` / `UIControl` / `UIPicture` cover what CX2GageUI calls: SetShow,
+  SetOffsetPos, RemovePictureByIndex, SetSize / SetSizeX / SetSizeY( inverse ), SetString,
+  uvOrgTexture + SetTextureUV, and SetFlicker. The flicker is ping-pong alpha from min to max
+  over the time, ticked by the static's OnFrameMove.
+- **Drawing:** `dialogQuads` is CKTDGUIStatic::OnFrameRender → UpdateVertex. Each shown picture
+  with a point and a texture becomes one quad at (point + dialog pos + offset) × the resolution
+  scale (1024 × 768 base), snapped to (int) − 0.5. Its colour is point × dialog × control colour,
+  with the picture's blend, drawn DRAW_COUNT times. `UIRenderer` pushes the quads through
+  ParticleRenderer's 24-byte pipeline (`prepareQuads`, z off) with `screenViewProj`.
+  `WorldScene.ui` / `overUI` are FrontUIRender: the dialogs draw after the world, then the
+  SetOverUI particles. Over-UI particles have their own renderers (`particleDrawEntries(…, true)`).
+- **Gauge:** `MyGageUI.frameMove` is OnFrameMove on a `GageData` (`userGageData` from the user sim),
+  stepped by StageNPCSim after the units.
+  - UpdateGageForUV crops HP / MP / MP_ACTIVE by width and the soul (RAGE) by height from the
+    bottom.
+  - The 100 / 200 MP marks move when the max MP changes (W / maxMP · 100 − W / 3, W = 224).
+  - Orb i shows while i < the hyper count. A newly shown orb spawns HyperBallTick (trigger 10)
+    and HyperBallRing at its centre, over the UI.
+  - Strings: the hyper time ("N秒", `#CFF0000` under 8 s, STR_ID_180 from the HK General.ess),
+    "%d/%d" MP, and "Lv" / level / name.
+  - InitStatusUI empties the MP bars; InitWakeOrb drops the Chung / Raven / Ara orbs.
+- **劍之道:** the EL_BLUE / EL_RED statics follow UpdateUIElswordWSP. The changed flag starts
+  true and is set by a state change. Centre shows the background and the gray icon; toward shows
+  bar + normal icon; full shows bar + EL_EFFECT with Flicker(0.4, 1, 0.1) + the full icon, and
+  plays elswrod_vitality / demolition_UI_01..03 at the full icon's centre (over UI, resolution
+  converted). UIFrameMoveElswordWSP crops the bar (and the effect strip) to wsp / threshold.
+- **Text:** the viewer draws the statics' strings as spans over the canvas (`client/uitext.ts`).
+  The font is DFT_P7U.TTF ("DFPPOP1W7U-B5"). CONFIG_HK_SERVICE.LUA maps UI font 0 → 17 px and
+  1 → 13 px. FS_SHELL is an outline, SORT_FLAG is the alignment, and `#CRRGGBB` codes colour runs.
+  gpusnap does not draw text.
+- **Preview:** the viewer shows the gauge in 副本 with the user unit (U hides the UI and the WSP
+  particles). gpusnap takes `--gage` and prints the shown pictures, strings and created sequences.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -940,6 +985,7 @@ The port of Elsword's 劍之道 (CX2GUElsword_SwordMan, ELSWORD_WAY_OF_SWORD).
 | Damage numbers | `CKTDGPicChar` / `CX2Data::LoadPicChar*` / `CX2GUNPC` / `CX2GUUser::DamageReact` source | All five damage templets ship. The PC_ group opens 75 of its 93 codes (lower case through the case-insensitive KOM names). AT_LEFT / RIGHT / CENTER positions, dir.y = 0, width −1 = size.x, the red font's width 26, SetColor, gap-time drawing, and the hop / squash / fade over the 0.8 s lifetime match. The font sequences outlive their particles. In dungeon 32200 the bees' hits on Elsword and his combo hits on the bees draw their truncated damage above the heads (`test/engine/picchar.test.ts`, `npceffects.test.ts`) |
 | Hit / crit rolls | `CX2AdditionalStatByBuff` / `CX2DamageManager` / `CX2GUNPC` / `CX2GUUser::DamageReact` / `KTDGCamera` source, SocketOptionForm.lua | socketFormula matches CalculateFinalCritical / Evade / AnitEvadePercent run on the client's Lua state at 18 sample points to 1e-6 (finalCriticalPercent(100, 10) = 0.043478). The basic stats, the update formulas, the miss / critical conditions, the multiplier rules and the NO_MISS / HP_PERCENT_UP bypasses are tested with forced table indices. A miss joins the hit list without DamageReact. A Bee's CRITICAL_RATE 2 hit does ×1.5. In dungeon 32200 at Lv10 with percent critical 1000 and evade 100000, Elsword's combo lands 7 crits in 9 s (red numbers, CRITICAL burst, Critical_Hit.wav, camera crash) and 1 of the bees' 5 hits misses (「閃啊」) (`test/engine/combatstat.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
+| Gauge UI | `CKTDGUIControl` / `CKTDGUIStatic` / `CX2MyGageUI` / `CX2ElswordMyGageUI` source | DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua build 15 controls and 30 pictures over 6 textures with no script error, and the points and TET pieces match the scripts. HP / MP / soul crops, the MP guide marks, the orbs and their sparkles, the red hyper time, the 劍之道 state pictures / crop / flicker and the full-state particles follow the source (`test/engine/gageui.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):
@@ -959,10 +1005,8 @@ Oracle notes (Unicorn, 32-bit):
   beyond a normal react, the PvP game-mode const (1.5) and the "+3 · adv" MP term are not ported.
 - **Combo counter:** the summon (owned NPC) path, PvP rate, the dungeon-result combo / score
   screens and the rank are not wired; NPCs keep counters but never show them.
-- **Slash traces:**
-  - The textured trace (enchant / custom textures), DOUBLE_TIP and NPC traces (USE_SLASH_TRACE)
-    are not ported.
-  - Hyper mode colours exist but nothing turns hyper mode on.
+- **Slash traces:** the textured trace (enchant / custom textures), DOUBLE_TIP and NPC traces
+  (USE_SLASH_TRACE) are not ported.
 - **Hit / crit rolls:**
   - Buffs, passives and class skills that change the six stats are not modelled (their factors
     stay neutral).
@@ -982,7 +1026,11 @@ Oracle notes (Unicorn, 32-bit):
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine in the world view (the 副本 tab runs it). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
-- **Player:** one class (Elsword sword man, basic equipment), six skills without hyper mode; no
+- **Gauge UI:** buff icons, the boss / other units' gauges, party members, the party leader's
+  party check, CrashMyStateGageUI's shake, the right-click menu and other classes' portraits /
+  gauges are not ported. HyperBallTick's BlackHole / LookPoint are ignored, and gpusnap draws no
+  text.
+- **Player:** one class (Elsword sword man, basic equipment), the scripted skills (with their _HYPER versions); no
   climbing, push, guard; no other users / PvP.
 - **Dungeon flow:** single player only (no party timers or handshakes). There are no boss names,
   ending speech, results or secret-stage choice. Trigger-created NPCs and the GO screen particles

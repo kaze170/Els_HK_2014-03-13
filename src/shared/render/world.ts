@@ -67,6 +67,12 @@ export interface WorldScene {
   units: SceneUnit[];
   /** more draw entries sorted with the scene's (e.g. the NPCs' effects, render/npceffects.ts) */
   extra?: ((pass: GPURenderPassEncoder, cam: WorldCamera, count: { particles: number }) => DrawEntry[])[];
+  /**
+   * CKTDGManager::FrontUIRender after the world: the dialogs (`ui`, drawn in order) then the
+   * over-UI objects (`overUI`, sorted like the world's entries)
+   */
+  ui?: ((pass: GPURenderPassEncoder, cam: WorldCamera) => DrawEntry[])[];
+  overUI?: ((pass: GPURenderPassEncoder, cam: WorldCamera, count: { particles: number }) => DrawEntry[])[];
   /** advance every object to world time `t` seconds */
   update(t: number): void;
   destroy(): void;
@@ -83,6 +89,8 @@ export interface WorldParticles {
   renderer: ParticleRenderer;
   /** PT_2D_PLANE sequences (screen pixels): a second renderer with its own view-projection, made on first use */
   screenRenderer?: ParticleRenderer;
+  /** the over-UI sequences' renderers (world-space and PT_2D_PLANE), made on first use */
+  overUIRenderers?: [ParticleRenderer, ParticleRenderer];
   /** loaded particle textures by upper-case name (undefined = missing) */
   textures: Map<string, GPUTexture | undefined>;
   /** PT_MESH / PT_SKINMESH resources by particleMeshKey */
@@ -322,6 +330,7 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
     destroy() {
       particles?.renderer.destroy();
       particles?.screenRenderer?.destroy();
+      for (const x of particles?.overUIRenderers ?? []) x.destroy();
       particles?.meshes.destroy();
       for (const it of items) for (const p of it.parts) r.destroy(p.g);
       for (const p of models.values()) void p.then((b) => b && r.destroy(b.g));
@@ -522,13 +531,20 @@ export interface DrawEntry { layer: number; forceLayer: boolean; alpha: boolean;
  * Draw entries of the live particle sequences: PT_MESH / PT_SKINMESH per particle
  * (RENDER_HINT_XMESH / skin anim hints), PT_3D_PLANE as vertex batches (RENDER_HINT_DEFAULT).
  * All are alpha objects at the sequence position. `count.particles` accumulates drawn particles.
+ * `overUI` picks the SetOverUI sequences instead (FrontUIRender draws them after the dialogs; they
+ * use their own renderers: a renderer's vertex buffer holds one prepare per frame). Over-UI mesh
+ * particles are not drawn.
  */
-export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticles, cam: WorldCamera, count: { particles: number }): DrawEntry[] {
+export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticles, cam: WorldCamera, count: { particles: number }, overUI = false): DrawEntry[] {
   const entries: DrawEntry[] = [];
   const all = wp.engine.instances();
-  wp.meshes.prune(new Set(all));
-  const seqs = all.filter((s) => s.showObject && !s.deleted && layerGroup(s.layer) >= 0);
+  if (!overUI) wp.meshes.prune(new Set(all));
+  const seqs = all.filter((s) => s.showObject && !s.deleted && layerGroup(s.layer) >= 0 && s.overUI === overUI);
+  if (overUI && !seqs.length) return entries;
+  const mk = () => new ParticleRenderer(wp.renderer.device, wp.renderer.format, wp.renderer.depthFormat, wp.renderer.sampleCount);
+  const renderer = overUI ? (wp.overUIRenderers ??= [mk(), mk()])[0] : wp.renderer;
   for (const s of seqs) {
+    if (overUI) break;
     if (s.particleType !== s.openedAs || (s.particleType !== ParticleType.PT_MESH && s.particleType !== ParticleType.PT_SKINMESH)) continue;
     if (s.latency > 0 || !s.particles.length) continue;
     const asset = wp.meshAssets.get(particleMeshKey(s.templet));
@@ -544,7 +560,7 @@ export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticl
       },
     });
   }
-  const prepared = wp.renderer.prepare(seqs.map((s) => ({ seq: s, batches: buildParticleBatches(s, cam.view) })), cam.viewProj, (n) => wp.textures.get(n.toUpperCase()));
+  const prepared = renderer.prepare(seqs.map((s) => ({ seq: s, batches: buildParticleBatches(s, cam.view) })), cam.viewProj, (n) => wp.textures.get(n.toUpperCase()));
   for (const d of prepared) {
     if (!d.batches.length) continue;
     count.particles += d.seq.particles.length;
@@ -552,14 +568,14 @@ export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticl
     entries.push({
       layer: d.seq.layer, forceLayer: d.seq.forceLayer, alpha: true, hint: [0, 0, 0],
       dist: Math.hypot(p[0] - cam.eye[0], p[1] - cam.eye[1], p[2] - cam.eye[2]),
-      draw: () => wp.renderer.draw(pass, d),
+      draw: () => renderer.draw(pass, d),
     });
   }
   // PT_2D_PLANE (OnFrameRender_VERTEX_PARTICLE_RHW): screen-pixel quads, drawn in the same layer order
   const flat = seqs.filter((s) => s.particleType === ParticleType.PT_2D_PLANE && s.openedAs === ParticleType.PT_2D_PLANE && s.particles.length);
   if (flat.length) {
     const screen = cam.screen ?? [UI_WIDTH, UI_HEIGHT];
-    const sr = (wp.screenRenderer ??= new ParticleRenderer(wp.renderer.device, wp.renderer.format, wp.renderer.depthFormat, wp.renderer.sampleCount));
+    const sr = overUI ? wp.overUIRenderers![1] : (wp.screenRenderer ??= mk());
     const prepared2d = sr.prepare(flat.map((s) => ({ seq: s, batches: buildScreenParticleBatches(s, screen) })), screenViewProj(screen), (n) => wp.textures.get(n.toUpperCase()));
     for (const d of prepared2d) {
       if (!d.batches.length) continue;
@@ -607,7 +623,12 @@ export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: World
   const count = { particles: 0 };
   if (scene.particles) entries.push(...particleDrawEntries(pass, scene.particles, cam, count));
   for (const x of scene.extra ?? []) entries.push(...x(pass, cam, count));
-  const drawn = drawSorted(entries);
+  let drawn = drawSorted(entries);
+  // FrontUIRender: the dialogs, then the OverUI chain
+  for (const x of scene.ui ?? []) for (const e of x(pass, cam)) drawn += e.draw();
+  const over: DrawEntry[] = [];
+  for (const x of scene.overUI ?? []) over.push(...x(pass, cam, count));
+  if (over.length) drawn += drawSorted(over);
   return { drawn, particles: count.particles };
 }
 

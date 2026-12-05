@@ -41,11 +41,16 @@ import { attachStageEffects, buildStageEffects } from "../shared/render/npceffec
 import type { NPCScript } from "../shared/engine/npcstates.ts";
 import type { BuffData } from "../shared/engine/buffs.ts";
 import { WAY_OF_SWORD_STATE_NAMES, wayOfSwordGauge, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
+import { UIDialog, type DialogData } from "../shared/engine/uidialog.ts";
+import { ELSWORD_WOS_DLG, MY_GAGE_DLG, MyGageUI } from "../shared/engine/gageui.ts";
+import { attachUI, UIRenderer } from "../shared/render/ui.ts";
+import { drawDialogStrings } from "./uitext.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>("c");
 const hud = $<HTMLDivElement>("hud");
+const uiText = $<HTMLDivElement>("uitext");
 const msg = $<HTMLDivElement>("msg");
 
 function fail(text: string): never {
@@ -370,6 +375,10 @@ function frame(now: number) {
     requestAnimationFrame(frame);
     return;
   }
+  // the dialogs' strings (CKTDGUIStatic's UIStringData) over the canvas; the HUD moves below the gauge
+  const gage = world?.npcs?.gage;
+  drawDialogStrings(uiText, gage && gage.dialog.show ? [gage.dialog.data] : [], [canvas.clientWidth, canvas.clientHeight]);
+  hud.style.top = gage?.dialog.show ? `${Math.round(100 * canvas.clientHeight / 768) + 8}px` : "";
   if (world) {
     tlabel.textContent = `${worldTime.toFixed(1)}s`;
     const sk = Object.entries(world.scene.skipped).map(([k, v]) => `${k} ${v}`).join(" · ");
@@ -432,6 +441,7 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   else if (k === "q") world.npcs.autoAttack = !world.npcs.autoAttack;
   else if (k === "r") world.npcs.user?.sim.revive();
   else if (k === "f") followUser = !followUser;
+  else if (k === "u") { showUI = !showUI; world.npcs.gage?.setShow(showUI); }
   // sub-stage flow debug: N kills every NPC in play, G puts the user on the next sub-stage's start line set
   else if (k === "n") world.npcs.killAll();
   else if (k === "g") world.npcs.teleportToNext();
@@ -447,6 +457,8 @@ const userSocketHash = new URLSearchParams(location.hash.slice(1)).get("sock") ?
 /** #hyper=3 — the hyper orbs the user starts with (Left Ctrl awakens) */
 const userHyperHash = Math.max(0, Math.min(3, Number(new URLSearchParams(location.hash.slice(1)).get("hyper") ?? 0) || 0));
 /** #wsp=N: the way of the sword's points at the start (4800 vigor, -4800 destruction) */
+/** the dialogs show (U toggles: the dialog manager's hide toggle) */
+let showUI = true;
 const userWspHash = Math.max(-4800, Math.min(4800, Number(new URLSearchParams(location.hash.slice(1)).get("wsp") ?? 0) || 0));
 
 function resetWorldCamera() {
@@ -560,6 +572,26 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
           // the way of the sword's constants (GET /api/wayofsword: WayOfSword.lua, engine/wayofsword.ts); #wsp=N: the points to start with
           const wayOfSword = await fetch("/api/wayofsword").then((r) => (r.ok ? (r.json() as Promise<WayOfSwordConsts>) : undefined)).catch(() => undefined);
           if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket, buffs, hyperModeCount: userHyperHash, wayOfSword, wayOfSwordPoint: userWspHash });
+          // the in-game gauge (GET /api/dialog: engine/uidialog.ts, engine/gageui.ts CX2ElswordMyGageUI); U hides the UI
+          if (added.unit) {
+            try {
+              const d = await fetch(`/api/dialog?scripts=${MY_GAGE_DLG},${ELSWORD_WOS_DLG}`).then((r) => (r.ok ? (r.json() as Promise<DialogData>) : undefined));
+              if (d) {
+                const gage = new MyGageUI(new UIDialog(d), {
+                  particles: npcs.effects?.particles, elsword: true,
+                  vigorThreshold: wayOfSword?.Const_VigorStateThreshold, destThreshold: wayOfSword?.Const_DestStateThreshold,
+                });
+                gage.setShow(showUI);
+                npcs.gage = gage;
+                npcs.gageNickname = "Elsword";
+                const ui = new UIRenderer(renderer, (n) => loadTexture(n));
+                await ui.preload([d]);
+                attachUI(scene, ui, () => [gage.dialog.data]);
+              }
+            } catch (e) {
+              console.warn("gauge unavailable", e);
+            }
+          }
         }
       } catch (e) {
         console.warn("user unit unavailable", e);

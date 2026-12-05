@@ -12,6 +12,7 @@ import type { Vec3 } from "./linemap.ts";
 import type { DamageData, HitResult } from "./npchit.ts";
 import { npcEffectRefs, type NPCBones, type NPCEffectRefs, type NPCEffects, type NPCEffectSources } from "./npceffects.ts";
 import type { SequenceInstance } from "./particlesim.ts";
+import { GAGE_UI_PARTICLES } from "./gageui.ts";
 import { USER_EFFECT_NAMES, type UserSim, type UserSimHooks } from "./usersim.ts";
 import type { UserScript } from "./userstates.ts";
 import type { XMeshInstance } from "./xmeshsim.ts";
@@ -101,7 +102,8 @@ export function userEffectHooks(fx: NPCEffects, unit: UserEffectUnit): UserSimHo
  * meshes its C++ state functions name (USER_EFFECT_NAMES), closed like npcEffectRefs.
  */
 export function userEffectRefs(src: NPCEffectSources, script: UserScript): NPCEffectRefs {
-  const names = new Set<string>(USER_EFFECT_NAMES);
+  // the user's gauge (gageui.ts) creates its sequences on the same game-minor system
+  const names = new Set<string>([...USER_EFFECT_NAMES, ...GAGE_UI_PARTICLES]);
   for (const st of Object.values(script.states)) for (const e of st.effectSets) names.add(e.name);
   return npcEffectRefs(src, undefined, names);
 }
