@@ -78,6 +78,12 @@ export interface DamageData {
   /** HP_PERCENT_UP / MP_PERCENT_UP (such a damage never misses) */
   hpPercentUp: number;
   mpPercentUp: number;
+  /**
+   * m_bMeleeAttack (MELEE_ATTACK): picks the attacker's final damage multiplier (melee / range).
+   * SimpleInit sets false and nothing in the client sets it back for unit attacks (the header
+   * says unit attack boxes are "basically" melee) — only a DAMAGE_DATA's MELEE_ATTACK does.
+   */
+  meleeAttack: boolean;
 }
 
 export function defaultDamageData(): DamageData {
@@ -88,6 +94,7 @@ export function defaultDamageData(): DamageData {
     reAttack: false, hitGap: 0, flipDirOnHit: false, damageDistance: 99999, noDamage: false, attackAllTeam: false,
     dungeonRate: 1, techPoint: 0, enableAttackBox: [], disableAttackBox: [], createDamageEffectName: "", createEffectSetName: "",
     customHitParticles: [], criticalRate: 0, applyCriticalDamage: 0, noMiss: false, hpPercentUp: 0, mpPercentUp: 0,
+    meleeAttack: false,
   };
 }
 
@@ -143,6 +150,7 @@ export function readDamageData(L: LuaTableReader): DamageData {
   d.criticalRate = f("CRITICAL_RATE", 0);
   d.noMiss = b("NO_MISS", false);
   d.applyCriticalDamage = f("APPLY_CRITICAL_DAMAGE_PERCENT", 0);
+  d.meleeAttack = b("MELEE_ATTACK", false);
   return d;
 }
 
@@ -473,10 +481,17 @@ export function damageCheck(attacker: HitAttacker, data: DamageData, hitList: Hi
 const DEF_DELTA = 62, DEF_LV1 = 410 - DEF_DELTA;
 
 /**
- * GetFinalDamage's main term for a dungeon: attack power x motion rate x (1 - defence /
- * (348 + 62 x attacker level)) x DUNGEON_RATE (no buffs, enchants, criticals, level factor 1).
+ * GetFinalDamage for a dungeon: attack power x motion rate x (1 - defence / (348 + 62 x attacker
+ * level)) x DUNGEON_RATE (no enchants, criticals, way of the sword, level factor 1), then step 3:
+ * final += final x (defender GetAdditionalFinalDefenceMultiplier - 1) + final x (attacker
+ * GetAdditionalFinalDamageMultiplierMelee / RangeAttack (by m_bMeleeAttack) - 1) — the hyper
+ * mode's 1.2 (buffs.ts); both 1 without buffs.
  */
-export function finalDamage(data: DamageData, atk: { physic: number; magic: number; level: number }, def: { physic: number; magic: number }): number {
+export function finalDamage(
+  data: DamageData,
+  atk: { physic: number; magic: number; level: number; finalDamageMultiplier?: (melee: boolean) => number },
+  def: { physic: number; magic: number; finalDefenceMultiplier?: number },
+): number {
   let power = 0, defence = 0;
   switch (data.damageType) {
     case DamageType.MAGIC: case DamageType.WEAPON_MAGIC:
@@ -487,7 +502,16 @@ export function finalDamage(data: DamageData, atk: { physic: number; magic: numb
       power = atk.physic * data.damage.physic; defence = def.physic; break;
   }
   const rate = Math.max(0, 1 - defence / (DEF_LV1 + DEF_DELTA * atk.level));
-  return power * rate * data.dungeonRate;
+  const d = power * rate * data.dungeonRate;
+  const dec = d * ((def.finalDefenceMultiplier ?? 1) - 1);
+  const inc = d * ((atk.finalDamageMultiplier?.(data.meleeAttack) ?? 1) - 1);
+  return d + dec + inc;
+}
+
+/** GetFinalDamage's attacker side for a hit: its attack powers, level and final damage multipliers */
+export function attackPower(hit: DamageHit): { physic: number; magic: number; level: number; finalDamageMultiplier: (melee: boolean) => number } {
+  const a = hit.attacker;
+  return { physic: a.atkPhysic, magic: a.atkMagic, level: a.level, finalDamageMultiplier: (m) => a.combat?.combat.finalDamageMultiplier(m) ?? 1 };
 }
 
 export interface NPCLevelStat { maxHP: number; atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number }

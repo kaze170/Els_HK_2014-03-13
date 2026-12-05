@@ -59,6 +59,7 @@ import { UserEffectUnit, userEffectHooks, type UserBones } from "../engine/usere
 import type { Mat4 } from "./math.ts";
 import { combine, sampleLocal, type Model } from "./model.ts";
 import { itemWorld, objectMatrix, type SceneUnit } from "./world.ts";
+import { argbColor, WorldColorFade, type Color4, type World } from "../engine/world.ts";
 
 const DEG = Math.PI / 180;
 export const NPC_SIM_STEP = 1 / 60;
@@ -327,6 +328,14 @@ export class StageNPCSim {
         createXMesh: (u, n, p, r, m) => fxHooks?.createXMesh?.(u, n, p, r, m),
         moveXMesh: (h, p, r) => fxHooks?.moveXMesh?.(h, p, r),
         weaponBonePos: (u, n) => fxHooks?.weaponBonePos?.(u, n),
+        bonePos: (_u, n) => su?.pose.bonePos(n),
+        setParticleEmitRate: (h, a, b) => fxHooks?.setParticleEmitRate?.(h, a, b),
+        setParticleTrace: (h, b) => fxHooks?.setParticleTrace?.(h, b),
+        destroyParticle: (h) => fxHooks?.destroyParticle?.(h),
+        // CX2World's run-time colour (render/world.ts reads it through World.colorFade)
+        setWorldColor: (c) => this.worldColor.set(argbColor(c)),
+        fadeWorldColorToOrigin: (t) => this.worldColor.fadeToOrigin(t),
+        upDownCrashCamera: (gap, time) => this.cameraShake.shakeUpDown(gap, time),
         // STOP_OTHER_UNIT (CX2DungeonGame::StopOtherUnit): every other team's unit within `range`
         stopOtherUnit: (_u, time, range) => {
           for (const x of this.units) {
@@ -411,6 +420,8 @@ export class StageNPCSim {
       clip: sim.anim.clip, seconds: sim.anim.currTime,
       zeroMoveBone: mb && sim.anim.applyMoveBone && sim.anim.applyMotionOffset ? mb.frame : undefined,
       show: sim.show && sim.gameState !== GUSI_DIE, alpha: sim.alpha,
+      // ApplyRenderParam: the last buff render param (the hyper mode's red cartoon / outline)
+      buffParam: sim.buffs.renderParam, buffParamVersion: sim.buffs.renderParamVersion,
     });
     this.user = su;
     this.placeUser();
@@ -436,6 +447,7 @@ export class StageNPCSim {
     t.frameMove(dt, {
       ...f, animTime: s.anim.currTime, window: st?.slashTraces[0], tipWide: st?.slashTraceTipWide ?? 4, visible,
       lineDir: s.dirVector, spinePos: () => u.pose.bonePos("Bip01_Spine") ?? s.pos,
+      hyper: s.remainHyperModeTime > 0,
     });
   }
 
@@ -476,6 +488,8 @@ export class StageNPCSim {
         this.place(su);
       }
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
+      // CX2World::OnFrameMove: the colour fade
+      this.worldColor.frameMove(NPC_SIM_STEP);
       // CX2Game::OnFrameMove's ScoreTime list (the combo scores land 0.5 s after a combo ends)
       u?.sim.combo.gameScore.onFrameMove(NPC_SIM_STEP);
       if (this.flow) {
@@ -513,6 +527,19 @@ export class StageNPCSim {
   readonly unitSounds: string[] = [];
   /** the game camera's shakes (CKTDGCamera): the flow's UpDownCrashCameraNoReset, criticals' UpDownCrashCamera */
   readonly cameraShake = new CameraShake();
+  /**
+   * CX2World's m_NowColor / m_FadeColor as the units change them (the skills' SetWorldColor, the
+   * state ends' FadeWorldColor to the origin colour); attachWorld makes the world draw with it.
+   */
+  readonly worldColor = new WorldColorFade(() => this.worldOrigin());
+  private world?: World;
+  private worldOrigin(): Color4 { return this.world ? [...this.world.originColor] : [1, 1, 1, 1]; }
+  /** let the units' world colour changes drive `w` (World.colorFade) */
+  attachWorld(w: World): void {
+    this.world = w;
+    w.colorFade = this.worldColor;
+    this.worldColor.set(this.worldOrigin());
+  }
   /** criticals / misses so far (HUD, gpusnap) */
   readonly rollCounts = { critical: 0, miss: 0 };
   /** UpdateCameraShake: this frame's offsets for a camera at (eye, lookAt) — see render/world.ts shakenCamera */

@@ -200,6 +200,8 @@ export interface World {
   lightPos: Vec3;
   lightColor: Color4;
   originColor: Color4;
+  /** the game's m_NowColor / m_FadeColor (SetWorldColor / FadeWorldColor at run time; absent: the origin colour) */
+  colorFade?: WorldColorFade;
   lineMapFile?: string;
   lineMap?: LineMap;
   bgm?: string;
@@ -535,9 +537,40 @@ export class WorldManager {
 // ---------------------------------------------------------------------------
 // Steady-state frame (CX2World::OnFrameMove + Prepare/Draw of each object)
 
-/** CX2World::m_NowColor once fades have finished (m_bDistanceColor is never set in this build). */
+/** CX2World::m_NowColor: the run-time colour when a WorldColorFade drives it, else the origin colour (m_bDistanceColor is never set in this build). */
 export function worldNowColor(w: World): Color4 {
-  return [...w.originColor];
+  return w.colorFade ? [...w.colorFade.now] : [...w.originColor];
+}
+
+/** a D3DCOLOR (0xAARRGGBB) as D3DXCOLOR [r, g, b, a] */
+export function argbColor(c: number): Color4 {
+  return [((c >>> 16) & 255) / 255, ((c >>> 8) & 255) / 255, (c & 255) / 255, ((c >>> 24) & 255) / 255];
+}
+
+/**
+ * CX2World's world colour at run time: SetWorldColor( c ) sets m_NowColor = m_FadeColor = c and
+ * stops the fade; FadeWorldColor( c, t ) moves m_NowColor linearly to c over t seconds
+ * (OnFrameMove: now += (fade - now) / fadeTime * dt; fadeTime -= dt; at <= 0 now = fade).
+ * The units call SetWorldColor( 0xff222222 / 0xffff0000 ) in their skills and hyper mode and
+ * FadeWorldColor( GetOriginColor(), 1 ) in CommonStateEnd.
+ */
+export class WorldColorFade {
+  now: Color4;
+  fade: Color4;
+  fadeTime = 0;
+  constructor(readonly origin: () => Color4) {
+    this.now = [...origin()];
+    this.fade = [...this.now];
+  }
+  set(c: Color4): void { this.now = [...c]; this.fade = [...c]; this.fadeTime = 0; }
+  fadeTo(c: Color4, t: number): void { this.fade = [...c]; this.fadeTime = t; }
+  fadeToOrigin(t: number): void { this.fadeTo(this.origin(), t); }
+  frameMove(dt: number): void {
+    if (this.fadeTime === 0 || this.now.every((x, i) => x === this.fade[i])) return;
+    for (let i = 0; i < 4; i++) this.now[i] = this.now[i]! + ((this.fade[i]! - this.now[i]!) / this.fadeTime) * dt;
+    this.fadeTime -= dt;
+    if (this.fadeTime <= 0) this.now = [...this.fade];
+  }
 }
 
 export interface DrawState {

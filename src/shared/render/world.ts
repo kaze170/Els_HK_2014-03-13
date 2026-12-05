@@ -351,11 +351,25 @@ export interface SceneUnit {
    * A driven unit (npcsim.ts): the clip and its time come from here instead of looping `clip` on
    * the world clock; `matrix` may be rewritten in place between updates.
    */
-  drive?: () => { clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number; show?: boolean; alpha?: number };
+  drive?: () => {
+    clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number; show?: boolean; alpha?: number;
+    /** CX2GameUnit::ApplyRenderParam's buff render param (buffs.ts BuffRenderParam) and its change counter */
+    buffParam?: SceneUnitBuffParam; buffParamVersion?: number;
+  };
   /** equipment (CX2Eqip) drawn with the unit: skin parts follow the skeleton, attached parts a frame */
   items?: SceneUnitItem[];
   /** the motion model is only a skeleton (CX2GUUser: SetAnimXSkinMesh without AddModelXSkinMesh): its meshes are not drawn */
   skeletonOnly?: boolean;
+}
+
+/** StBuffRenderParam: replaces the unit's render type, cartoon texture, outline and colour (no world light colour) */
+export interface SceneUnitBuffParam {
+  renderType: number;
+  cartoonTexType: number;
+  outlineWidth: number;
+  outlineColor: [number, number, number, number];
+  alphaBlend: boolean;
+  color: [number, number, number, number];
 }
 
 /**
@@ -391,7 +405,20 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
     color: [w.lightColor[0], w.lightColor[1], w.lightColor[2], 1], alpha: !!u.alpha, renderType: u.renderType, lightPos: w.lightPos,
     zEnable: true, zWrite: true, alphaTest: false, cullMode: 3, srcBlend: 5, destBlend: 6, texOffset0: [0, 0],
   };
-  u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
+  // ApplyRenderParam: the unit's own param (ApplyRenderParamOnEmptyRenderParamByBuff + ApplyWorldLightColor) or the last buff's
+  let buff: SceneUnitBuffParam | undefined;
+  let buffVersion = 0;
+  const applyParam = () => {
+    state.renderType = buff ? buff.renderType : u.renderType;
+    const a = state.color[3];
+    state.color = buff ? [buff.color[0], buff.color[1], buff.color[2], a] : [w.lightColor[0], w.lightColor[1], w.lightColor[2], a];
+    state.alpha = (buff ? buff.alphaBlend : !!u.alpha) || a < 1;
+    const p = toRenderParam(state, buff ? { fOutLineWide: buff.outlineWidth, outLineColor: buff.outlineColor } : { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
+    p.cartoon = buff ? r.cartoonByType(buff.cartoonTexType) : undefined;
+    u.g.param = p;
+    for (const item of u.items ?? []) item.g.param = p;
+  };
+  applyParam();
   const inv = combine(u.model, sampleLocal(u.model, undefined, 0));
   const parts: SceneItem["parts"] = [{ g: u.g, model: u.model, world, order }];
   const items = (u.items ?? []).map((item) => {
@@ -420,11 +447,12 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
       // SetShowObject / m_RenderParam.color.a (the DYING_END fade turns alpha blending on)
       it.hidden = d?.show === false;
       const a = Math.max(0, Math.min(1, d?.alpha ?? 1));
-      if (a !== state.color[3]) {
+      const bv = d?.buffParamVersion ?? 0;
+      if (a !== state.color[3] || bv !== buffVersion) {
         state.color[3] = a;
-        state.alpha = !!u.alpha || a < 1;
-        u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
-        for (const x of items) x.item.g.param = u.g.param;
+        buffVersion = bv;
+        buff = d?.buffParam;
+        applyParam();
       }
       combine(u.model, local, u.matrix, world);
       r.pose(u.g, world);

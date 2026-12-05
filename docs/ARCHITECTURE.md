@@ -827,6 +827,54 @@ The `slashtrace.ts` header has the C++ flow.
 - **Preview:** gpusnap logs `slash trace:` (frames traced, visible vertices); `--noslash` turns
   the trails off. The viewer draws them with the user.
 
+### Hyper mode and buffs (`engine/buffs.ts`, `engine/usersim.ts`, `engine/world.ts`, `render/world.ts`, `render/gpu.ts`)
+
+The port of the awakening (覺醒, CX2GUUser HyperModeStart / CommonHyperModeFrameMove / HyperModeEnd)
+and the part of the CX2BuffTemplet system it runs on.
+
+- **Soul:** `nowSoul` fills the 100-point gage. The defender gains 2 · (1 + charge speed) per hit;
+  the attacker gains 1 · (1 + charge speed) once per frame it hits (damage effects too). Neither
+  gains while it holds 3 orbs. Each frame `while (FlushSoul(100))` turns 100 soul into an orb, at
+  most 3, playing Dama.ogg for a new one.
+- **Trigger:** Left Ctrl (`ctrl`, `CKTDIDevice` one-press) with orbs and no hyper time left. It is
+  checked on the ground, in DASH / DASH_END and in `SKILL_CANCEL_AFTER` windows after the skill branch
+  (the SwordMan's ELSE_IF_CAN_HYPER sites).
+- **ESSI_HYPER_MODE:** HyperModeStart sets `lastStateHyperModeCount = count` and spends every orb. Each
+  frame calls `SetWorldColor(0xff222222)`. At 0.05 s the HyperModeChangeCenter / Line particles appear at
+  Dummy1_Rhand. At 0.83 s come GroundShockWave, WhiteShockWave and ImpactTick, `UpDownCrashCamera(30, 0.4)`,
+  then the buff (`SetBuffFactorToGameUnitByBuffFactorID(1)`). When the animation ends the unit goes to
+  WAIT, or to JUMP_DOWN if it is off a line. CommonStateEnd fades the world colour back to the origin
+  colour over 1 s.
+- **Buffs** (`BuffManager`): `loadBuffData` runs BattleFieldBuffTemplet.lua / BattleFieldBuffFactor.lua
+  (319 templets). `buffDataFor` keeps the factors you ask for and their templets; the server serves them
+  at `GET /api/buffs?factors=1`. A factor rolls its RATE and becomes a templet instance; accumulation
+  limits are handled. Behaviours ported:
+  - ChangeStat (the AdditionalStat lists in `combatstat.ts`: FDM melee / range, final defence,
+    accuracy, critical …);
+  - ChangeHyperMode (remain = GetHyperModeTime = (force time, else 30 · orbs) · (1 + socket %); the
+    HyperBoost trails);
+  - EffectSetWithDamage.
+
+  The Time finalizer ends a buff. RENDER_PARAM displayers push the buff render param.
+  Templet 5 (the hyper mode) gives FDM × 1.2 to melee and range. Its render param is renderType 2, CTT 1
+  (CartoonFire.BMP), outline 1.7 and outline colour (1, 0.3, 0.07).
+- **Damage:** `finalDamage` applies step 3 of GetFinalDamage: + d · (defender final defence − 1)
+  + d · (attacker FDM(melee) − 1).
+- **Hyper skills:** while hyper time is left, `specialAttack` picks the `_HYPER` state (MEGA_SLASH,
+  FLAME_GEYSER, ASSAULT_SLASH, FATAL_FURY; KICK and SWORD_WAVE have none). Effect sets are played with
+  the hyper flag. The skill FrameMoves start with ChangeWorldColorByHyperMode (red while hyper, else
+  0xff222222). FLAME_GEYSER_H uses GroundShockWaveRed / ImpactTickRed; ASSAULT_SLASH_H uses the red ring
+  and goes DOWN at 0.45 s. The sword trail switches to the hyper colours.
+- **World colour:** `WorldColorFade` is m_NowColor / m_FadeColor. SetWorldColor stops the fade;
+  FadeWorldColor moves linearly over the given time. `NPCStageSim.attachWorld(w)` sets `w.colorFade`,
+  and the world meshes and sky domes read it through `worldNowColor` in their per-frame `drawState`.
+- **Render param:** the user SceneUnit's `drive()` returns `buffs.renderParam` plus a version counter.
+  On a change, ApplyRenderParam switches between the unit's own param (with the world light colour) and
+  the buff's render type, colour, outline and cartoon ramp. `XRenderer.setCartoonTextureByType` holds the
+  per-CTT ramps, and bind groups are cached per (stage-0 texture, ramp).
+- **Preview:** in the viewer, `#hyper=3` starts with 3 orbs; the HUD shows 覺醒 orbs, soul and the time
+  left. In gpusnap, `--userhyper 3 --userkeys "0.1:ctrl"` does the same.
+
 ## Verification
 
 | Subsystem | Reference | Result |

@@ -64,6 +64,8 @@ export interface RenderParam {
   texOffset0?: [number, number];
   /** FOG_WORLD vertex fog (bFog && bFogShow), see fogConstants(). */
   fog?: FogConstants;
+  /** RenderParam.cartoonTexType's ramp (undefined: the renderer's cartoon texture, CTT_NORMAL) */
+  cartoon?: GPUTexture;
 }
 
 /** g_fFog, g_fEye, g_fColor, g_fDensity as CKTDGXRenderer::BeginRender sets them. */
@@ -278,6 +280,11 @@ export class XRenderer {
   readonly sampler1: GPUSampler;
   readonly white: GPUTexture;
   cartoon: GPUTexture;
+  /** CKTDGXRenderer::m_pCartoonTexList by CARTOON_TEX_TYPE (0 CTT_NORMAL = `cartoon`) */
+  readonly cartoonTypes: (GPUTexture | undefined)[] = [];
+  private readonly cartoonIds = new WeakMap<GPUTexture, number>();
+  private cartoonCount = 0;
+  private readonly whiteBinds = new Map<string, GPUBindGroup>();
   private pipelines = new Map<string, GPURenderPipeline>();
   readonly bc: boolean;
 
@@ -324,6 +331,17 @@ export class XRenderer {
   setCartoonTexture(img: TextureSource): void {
     this.cartoon = this.texture(img);
     this.whiteBind = this.lastBind = undefined;
+    this.whiteBinds.clear();
+  }
+
+  /** the ramp of a CARTOON_TEX_TYPE (1 CTT_RED CartoonFire.BMP, ...); 0 or unset: the cartoon texture */
+  setCartoonTextureByType(type: number, img: TextureSource): void { this.cartoonTypes[type] = this.texture(img); }
+  cartoonByType(type: number): GPUTexture | undefined { return type > 0 ? this.cartoonTypes[type] : undefined; }
+  private cartoonKey(t: GPUTexture | undefined): string {
+    if (!t) return "";
+    let id = this.cartoonIds.get(t);
+    if (id === undefined) { id = ++this.cartoonCount; this.cartoonIds.set(t, id); }
+    return `|c${id}`;
   }
 
   private pipeline(kind: PassKind, cull: CullMode, p: RenderParam): GPURenderPipeline {
@@ -453,24 +471,32 @@ export class XRenderer {
   /** Bind group for a material group with its stage-0 texture resolved for this draw (NULL → keep the bound one). */
   private groupBind(g: GpuModel, grp: GpuMesh["groups"][number]): GPUBindGroup {
     const name = grp.org ? (g.stage0 ? g.stage0(grp.org) : grp.org) : "";
-    let b = grp.binds.get(name);
+    const cartoon = g.param.cartoon;
+    const ck = this.cartoonKey(cartoon);
+    const key = name + ck;
+    let b = grp.binds.get(key);
     if (b === undefined) {
       const t = name ? g.textureFor(name) : undefined;
-      if (t) b = this.makeBind(t);
-      grp.binds.set(name, b ?? null as never);
+      if (t) b = this.makeBind(t, cartoon);
+      grp.binds.set(key, b ?? null as never);
     }
     if (b) this.lastBind = b;
-    return b ?? this.lastBind ?? (this.whiteBind ??= this.makeBind(this.white));
+    if (b) return b;
+    if (this.lastBind) return this.lastBind;
+    if (!cartoon) return (this.whiteBind ??= this.makeBind(this.white));
+    let wb = this.whiteBinds.get(ck);
+    if (!wb) { wb = this.makeBind(this.white, cartoon); this.whiteBinds.set(ck, wb); }
+    return wb;
   }
 
-  private makeBind(t: GPUTexture): GPUBindGroup {
+  private makeBind(t: GPUTexture, cartoon?: GPUTexture): GPUBindGroup {
     {
       const b = this.device.createBindGroup({
         layout: this.layouts[2]!,
         entries: [
           { binding: 0, resource: t.createView() },
           { binding: 1, resource: this.sampler0 },
-          { binding: 2, resource: this.cartoon.createView() },
+          { binding: 2, resource: (cartoon ?? this.cartoon).createView() },
           { binding: 3, resource: this.sampler1 },
         ],
       });

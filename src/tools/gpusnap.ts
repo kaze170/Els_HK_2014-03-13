@@ -185,6 +185,7 @@ async function snapWorld(which: string): Promise<void> {
   const [w, h] = (opt("--size") ?? "1024x768").split("x").map(Number) as [number, number];
   const r = new XRenderer(device, "rgba8unorm");
   r.setCartoonTexture(decodeImage(assets.read("CartoonNormal.bmp")!));
+  { const b = assets.read("CartoonFire.BMP"); if (b) r.setCartoonTextureByType(1, decodeImage(b)); }
   const t = Number(opt("--t") ?? 0);
   let particles: import("../shared/render/world.ts").WorldParticleOptions | undefined;
   if (!args.includes("--no-particles")) {
@@ -219,6 +220,7 @@ async function snapWorld(which: string): Promise<void> {
       const um = new UnitManager(host);
       um.load();
       const sim = new StageNPCSim(world.lineMap, Number(opt("--seed") ?? 1));
+      sim.attachWorld(world);
       const tgt = v3(opt("--target"));
       if (tgt) {
         const n = sim.lq.nearestLine(tgt, false);
@@ -308,7 +310,11 @@ async function snapWorld(which: string): Promise<void> {
           const skillData = skillDataForClass(loadSkillData(createClientLua(assets, { record: true }).host), UC_ELSWORD_SWORDMAN, slots.filter((x): x is number => !!x));
           // --socket "percentCritical=1500,evadePercent=600": m_SocketData's hit / critical options (combatstat.ts)
           const socket = Object.fromEntries((opt("--socket") ?? "").split(",").filter(Boolean).map((kv) => { const [k, v] = kv.split("="); return [k!, Number(v)]; }));
+          // the hyper mode's buff (engine/buffs.ts factor 1 / templet 5); --userhyper N: the orbs to start with
+          const { loadBuffData, buffDataFor } = await import("../shared/engine/buffs.ts");
+          const buffs = buffDataFor(loadBuffData(createClientLua(assets, { record: false }).host), [1]);
           const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), {
+            buffs, hyperModeCount: Number(opt("--userhyper") ?? 0),
             startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel,
             mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots }, socket,
             level: opt("--userlevel") ? Number(opt("--userlevel")) : undefined,

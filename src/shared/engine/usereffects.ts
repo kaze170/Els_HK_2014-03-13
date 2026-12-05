@@ -87,6 +87,10 @@ export function userEffectHooks(fx: NPCEffects, unit: UserEffectUnit): UserSimHo
       m.moveAxisDegree = [...rot];
     },
     weaponBonePos: (_u, name) => unit.bones?.weaponFramePos?.(name),
+    bonePos: (_u, name) => unit.bones?.bonePos(name),
+    setParticleEmitRate: (h, min, max) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) s.setEmitRate(min, max); },
+    setParticleTrace: (h, b) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) s.traceOverride = b; },
+    destroyParticle: (h) => { const s = h as SequenceInstance; if (fx.isLiveParticle(s)) fx.destroyParticle(s); },
   };
 }
 

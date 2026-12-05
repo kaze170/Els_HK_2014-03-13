@@ -44,6 +44,7 @@ import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shar
 import { StringTable } from "../shared/formats/ess.ts";
 import { createClientLua } from "../shared/engine/startup.ts";
 import { loadSkillData, skillDataForClass, type SkillData } from "../shared/engine/skills.ts";
+import { buffDataFor, loadBuffData, type BuffData } from "../shared/engine/buffs.ts";
 import { userEffectRefs } from "../shared/engine/usereffects.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
@@ -124,6 +125,17 @@ function skillData(): SkillData {
     console.log(`[server] skills: ${Object.keys(d.templets).length} templets, ${d.tree.length} tree entries in ${Math.round(performance.now() - t)} ms${d.errors.length ? `, errors: ${JSON.stringify(d.errors)}` : ""}`);
   }
   return skillDataAll;
+}
+/** the buff scripts (engine/buffs.ts BattleFieldBuffTemplet / Factor), loaded once */
+let buffDataAll: BuffData | undefined;
+function buffData(): BuffData {
+  if (!buffDataAll) {
+    const t = performance.now();
+    buffDataAll = loadBuffData(createClientLua(assets, { record: false }).host);
+    const d = buffDataAll;
+    console.log(`[server] buffs: ${Object.keys(d.templets).length} templets, ${Object.keys(d.factors).length} factors in ${Math.round(performance.now() - t)} ms${d.errors.length ? `, errors: ${JSON.stringify(d.errors)}` : ""}`);
+  }
+  return buffDataAll;
 }
 /** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
 function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle {
@@ -486,6 +498,11 @@ const server = Bun.serve({
         // the class's skill templets + power-rate tables (skillDataForClass), plus `extra` skill IDs
         const extra = (url.searchParams.get("extra") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 64);
         return Response.json(skillDataForClass(skillData(), Number(url.searchParams.get("class") ?? 1), extra));
+      }
+      if (path === "/api/buffs") {
+        // the buff factors `factors` (default 1, the hyper mode) and their templets (buffDataFor)
+        const ids = (url.searchParams.get("factors") ?? "1").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 64);
+        return Response.json(buffDataFor(buffData(), ids));
       }
       if (path.startsWith("/api/userscript/")) {
         const s = userScript(decodeURIComponent(path.slice(16)));

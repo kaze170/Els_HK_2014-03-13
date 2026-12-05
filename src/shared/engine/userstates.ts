@@ -94,6 +94,8 @@ export interface UserScript {
   physic: UserPhysic;
   unitWidth: number;
   unitHeight: number;
+  /** INIT_COMPONENT's MAX_HYPER_MODE_TIME (CX2GameUnit::SetMaxHyperModeTime, default 30) */
+  maxHyperModeTime: number;
   /** by table name (ESSI_WAIT, ...) */
   states: Record<string, UserState>;
   /** requested tables the script does not have */
@@ -121,6 +123,9 @@ export const ELSWORD_SWORDMAN_STATES: readonly string[] = [
   // the skills (skills.ts ELSWORD_SKILL_STATES)
   "ESSI_SI2_ES_FATAL_FURY", "ESSI_SI2_ES_FLAME_GEYSER", "ESSI_SI1_ES_MEGA_SLASH", "ESSI_SI1_ES_ASSAULT_SLASH",
   "ESSI_SI_A_ES_KICK", "ESSI_A_ES_SWORD_WAVE",
+  // hyper mode (USI_HYPER_MODE) and the skills' _HYPER tables (KICK / SWORD_WAVE's hyper states reuse the normal tables)
+  "ESSI_HYPER_MODE",
+  "ESSI_SI2_ES_FATAL_FURY_HYPER", "ESSI_SI2_ES_FLAME_GEYSER_HYPER", "ESSI_SI1_ES_MEGA_SLASH_HYPER", "ESSI_SI1_ES_ASSAULT_SLASH_HYPER",
 ];
 
 function names(L: KLuaManager, key: string): string[] {
@@ -229,6 +234,8 @@ export function readUserScript(vm: LuaVM, env: LuaValue, file = "", stateNames: 
   }
   let unitWidth = 0, unitHeight = 0;
   if (L.beginTable("INIT_SYSTEM")) { unitWidth = L.float("UNIT_WIDTH") ?? 0; unitHeight = L.float("UNIT_HEIGHT") ?? 0; L.endTable(); }
+  let maxHyperModeTime = 30;
+  if (L.beginTable("INIT_COMPONENT")) { maxHyperModeTime = L.float("MAX_HYPER_MODE_TIME") ?? 30; L.endTable(); }
   const states: Record<string, UserState> = {};
   const missing: string[] = [];
   for (const n of stateNames) {
@@ -236,5 +243,5 @@ export function readUserScript(vm: LuaVM, env: LuaValue, file = "", stateNames: 
     states[n] = readUserState(L, n);
     L.endTable();
   }
-  return { file, physic, unitWidth, unitHeight, states, missing };
+  return { file, physic, unitWidth, unitHeight, maxHyperModeTime, states, missing };
 }

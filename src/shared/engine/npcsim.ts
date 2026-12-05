@@ -39,7 +39,7 @@
  */
 import { LineType, type LineData, type LineMap, type Vec3 } from "./linemap.ts";
 import { LineQuery } from "./linequery.ts";
-import { defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
+import { attackPower, defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
 import { GUSI_DIE, GUSI_PLAY, SCT, XAnimPlayType, type NPCConditionTable, type NPCEffectSetToPlay, type NPCScript, type NPCSoundPlay, type NPCState } from "./npcstates.ts";
 import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, RAND_MAX, type Rand } from "./particlesim.ts";
@@ -582,7 +582,7 @@ export class NPCSim {
     this.damageReactStateChange(d, react, front);
     let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
-      damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      damage = finalDamage(d, attackPower(hit), { physic: this.stat.defPhysic, magic: this.stat.defMagic, finalDefenceMultiplier: this.combat.finalDefenceMultiplierValue });
       hit.baseDamage = damage;
       // the critical roll (after the random index moved on)
       if (hit.attacker.combat) {

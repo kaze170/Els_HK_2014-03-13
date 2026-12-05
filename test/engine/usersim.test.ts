@@ -11,6 +11,7 @@ import { DOUBLE_KEY_TIME, UserSim, userSimStatus, type UserKey } from "../../src
 import { ELSWORD_SWORDMAN_STATES, readUserScript } from "../../src/shared/engine/userstates.ts";
 import { checkSkillUseCondition, ELSWORD_SKILL_STATES, loadSkillData, skillAbility, skillCoolTime, skillDataForClass, skillMP, skillPowerRate, SkillUseType, UC_ELSWORD_SWORDMAN } from "../../src/shared/engine/skills.ts";
 import { remapTemplates } from "../../src/shared/render/npcsim.ts";
+import { BFI_HYPER_MODE, BTI_HYPER_MODE, buffDataFor, loadBuffData } from "../../src/shared/engine/buffs.ts";
 import { ELSWORD_SWORDMAN } from "../../src/shared/render/user.ts";
 import { itemWorld } from "../../src/shared/render/world.ts";
 import { combine, loadModel, sampleLocal } from "../../src/shared/render/model.ts";
@@ -465,5 +466,93 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
     expect(u.nowMP).toBe(105);
     expect(u.stopTime).toBeCloseTo(0.05);
     expect(u.hitCount).toBe(1);
+  });
+  // --- hyper mode (覺醒): soul orbs, ESSI_HYPER_MODE, the hyper buff, the _HYPER skills ---
+  const buffData = buffDataFor(loadBuffData(createClientLua(assets, { record: false }).host), [BFI_HYPER_MODE]);
+  const makeHyper = async (orbs: number, slots: (number | undefined)[] = [1200, 1001, 1206, 1000]) => {
+    const m = await modelP;
+    const rec = { colors: [] as number[], fades: [] as number[], shakes: [] as [number, number][], particles: [] as string[], destroyed: 0, sets: [] as { name: string; hyper: boolean }[] };
+    const u = new UserSim(script, lm, m.clips, {
+      pos: [2500, 0, 0], lineIndex: 0, moveBone: findMoveBone(m.frames), startState: "ESSI_WAIT", mp: 300,
+      skills: { tables: skillData, slots }, buffs: buffData, hyperModeCount: orbs,
+      hooks: {
+        setWorldColor: (c) => rec.colors.push(c),
+        fadeWorldColorToOrigin: (t) => rec.fades.push(t),
+        upDownCrashCamera: (g, t) => rec.shakes.push([g, t]),
+        createParticle: (_u, name) => { rec.particles.push(name); return { name }; },
+        destroyParticle: () => { rec.destroyed++; },
+        playEffectSet: (_u, name, o) => { rec.sets.push({ name, hyper: o.hyper }); return {}; },
+      },
+    });
+    u.step(DT);
+    return { u, rec };
+  };
+
+  test("FlushSoul: 100 soul makes an orb (at most 3, Dama.ogg); attacks and hits gain soul", async () => {
+    const { u } = await makeHyper(0);
+    u.upNowSoul(250);
+    expect(u.nowSoul).toBe(100); // UpNowSoul clamps to the gage
+    u.step(DT);
+    expect([u.hyperModeCount, u.nowSoul]).toEqual([1, 0]);
+    expect(u.log.filter((l) => l.kind === "sound" && l.text === "Dama.ogg").length).toBe(1);
+    for (let k = 0; k < 4; k++) { u.upNowSoul(100); u.step(DT); }
+    expect(u.hyperModeCount).toBe(3);
+    expect(u.log.filter((l) => l.kind === "sound" && l.text === "Dama.ogg").length).toBe(3);
+  });
+
+  test("Left Ctrl with orbs: ESSI_HYPER_MODE, the dark world colour, the shock at 0.83 s, the buff: FDM 1.2 for 30 s x orbs, the boost trails", async () => {
+    const none = await makeHyper(0);
+    tap(none.u, "ctrl", 0.1);
+    expect(none.u.nowState).toBe("ESSI_WAIT");
+    const { u, rec } = await makeHyper(2);
+    tap(u, "ctrl", 0.05);
+    expect(u.nowState).toBe("ESSI_HYPER_MODE");
+    expect(u.invincible).toBe(true);
+    expect(u.hyperModeCount).toBe(0);
+    expect(rec.colors.every((c) => c === 0xff222222)).toBe(true);
+    run(u, 0.9);
+    expect(rec.particles).toEqual(expect.arrayContaining(["HyperModeChangeCenter", "HyperModeChangeLine", "GroundShockWave", "WhiteShockWave", "ImpactTick", "HyperBoostRight", "HyperBoostLeft"]));
+    expect(rec.shakes).toEqual([[30, 0.4]]);
+    expect(u.buffs.find(BTI_HYPER_MODE)).toBeDefined();
+    expect(u.remainHyperModeTime).toBeGreaterThan(59);
+    expect(u.combat.finalDamageMultiplier(true)).toBeCloseTo(1.2);
+    expect(u.buffs.renderParam?.cartoonTexType).toBe(1);
+    run(u, 1.5);
+    expect(u.nowState).toBe("ESSI_WAIT");
+    expect(rec.fades.length).toBeGreaterThan(0); // CommonStateEnd: FadeWorldColor( origin, 1 )
+    // no second awakening while it runs
+    u.hyperModeCount = 1;
+    tap(u, "ctrl", 0.1);
+    expect(u.nowState).toBe("ESSI_WAIT");
+    // the time runs out: the buff, FDM and the trails go
+    run(u, 60);
+    expect(u.remainHyperModeTime).toBe(0);
+    expect(u.buffs.buffs.length).toBe(0);
+    expect(u.combat.finalDamageMultiplier(true)).toBe(1);
+    expect(rec.destroyed).toBe(4);
+  });
+
+  test("skills in hyper mode: the _HYPER states, hyper effect sets and the red world colour; FLAME_GEYSER's red particles", async () => {
+    const { u, rec } = await makeHyper(1);
+    tap(u, "ctrl", 2.5);
+    expect(u.remainHyperModeTime).toBeGreaterThan(0);
+    rec.colors.length = 0;
+    tap(u, "a", 0.2);
+    expect(u.nowState).toBe("ESSI_SI1_ES_MEGA_SLASH_HYPER");
+    expect(u.nowSkill).toBe(1200);
+    expect(rec.sets.at(-1)).toEqual({ name: "EffectSet_ELSWORD_MEGA_SLASH", hyper: true });
+    expect(rec.colors.length).toBeGreaterThan(0);
+    expect(rec.colors.every((c) => c === 0xffff0000)).toBe(true);
+    expect(u.damageData.reactType).toBeDefined();
+    run(u, 2.5);
+    rec.particles.length = 0;
+    tap(u, "s", 1.0);
+    expect(u.nowState).toBe("ESSI_SI2_ES_FLAME_GEYSER_HYPER");
+    expect(rec.particles).toEqual(expect.arrayContaining(["GroundShockWaveRed", "ImpactTickRed"]));
+    // without hyper time: the normal state
+    const n = await makeHyper(0);
+    tap(n.u, "a", 0.2);
+    expect(n.u.nowState).toBe("ESSI_SI1_ES_MEGA_SLASH");
+    expect(n.rec.sets.at(-1)?.hyper).toBe(false);
   });
 });

@@ -20,7 +20,20 @@
  *  5. DoFrameMove: CommonFrameMove (ATTACK_TIME windows -> DamageCheck -> bHit / AttackResult,
  *     SUPER_ARMOR(_TIME), INVINCIBLE windows and the forced invincibility, sounds, the die fade).
  *
- * `damageReact` is CX2GUUser::DamageReact + DamageReactStateChange (no guard / revenge / buffs).
+ * `damageReact` is CX2GUUser::DamageReact + DamageReactStateChange (no guard / revenge).
+ *
+ * Hyper mode (覺醒): the soul gauge (m_SoulGage, max 100) gains 1 per frame with hits of the
+ * unit's attacks / damage effects and 2 when the unit is hit (only while the orbs are under 3);
+ * CommonFrameMoveFuture turns every full 100 into an orb (at most 3, Dama.ogg). Left Ctrl
+ * (oneLCtr) with an orb and no hyper time left starts ESSI_HYPER_MODE from WAIT / WALK /
+ * JUMP_LANDING / DASH / DASH_END / the dash-jump landing and through SKILL_CANCEL_AFTER (combo
+ * Z1 / Z3, SWORD_WAVE): HyperModeStart moves the orbs to m_iLastStateHyperModeCount;
+ * CommonHyperModeFrameMove dims the world (SetWorldColor 0xff222222), plays HyperModeChange
+ * at 0.05 s and at 0.83 s the shock particles, UpDownCrashCamera( 30, 0.4 ) and ApplyHyperModeBuff
+ * (buff factor 1: buffs.ts — 30 s per orb, final damage x1.2, the red cartoon / outline render
+ * param, the four HyperBoost trails). While the hyper time runs the skills take their _HYPER
+ * states (ChangeWorldColorByHyperMode turns the world red instead of dark) and the slash trace
+ * turns red.
  *
  * Skills (skills.ts): four slots A S D C with a skill id, level and cool time left.
  * SpecialAttackEventProcess (CommonSpecialAttackEventProcess + CX2GUElsword_SwordMan's) runs from
@@ -37,19 +50,20 @@
  * and are stopped by their delete conditions (state end, damage react, die) and the
  * DELETE_EFFECT_SET_ON_* flags; STOP_OTHER_UNIT stops the other team's units near the user.
  *
- * Not simulated: hyper mode (the _HYPER states), the Q W E R slots, the way of the sword gauge,
+ * Not simulated: the hyper equipment models (CX2Eqip::ChangeHyperMode), the cut-ins, the Q W E R slots, the way of the sword gauge,
  * MP / soul gain effects, pushing other units, climbing / wall landing, riding, emotions, the
- * camera (cut-ins, crash cameras), slash traces / after images and the other skills.
+ * cut-ins, after images and the other skills.
  * GetEnableDash() is true and the speed rates are 1.
  */
 import { LineType, type LineData, type LineMap, type Vec3 } from "./linemap.ts";
 import { LineQuery } from "./linequery.ts";
-import { defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
+import { attackPower, defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
 import { GUSI_DIE, GUSI_PLAY, XAnimPlayType } from "./npcstates.ts";
 import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, type Rand } from "./particlesim.ts";
 import { XSkinAnim } from "./xmeshsim.ts";
-import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
+import { getRandomFloat, RANDOM_NUMBER_COUNT } from "./randomtable.ts";
+import { BFI_HYPER_MODE, BuffManager, type BuffData, type BuffUnit, type HyperModeUnit } from "./buffs.ts";
 import { ComboManager } from "./combomanager.ts";
 import { CombatStats, NO_SOCKET_OPTIONS, RANDOM_SEED_RESET_TIME, rollCritical, type SocketCombatOptions } from "./combatstat.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
@@ -66,8 +80,14 @@ const DOWN_STEP = R * 1.5;
 export const DOUBLE_KEY_TIME = 0.4;
 const PLAY_TYPE: Record<XAnimPlayType, AniPlayType> = { [XAnimPlayType.XAP_LOOP]: "XAP_LOOP", [XAnimPlayType.XAP_ONE]: "XAP_ONE", [XAnimPlayType.XAP_ONE_WAIT]: "XAP_ONE_WAIT" };
 
-export type UserKey = "left" | "right" | "up" | "down" | "z" | "x" | "a" | "s" | "d" | "c";
-export const USER_KEYS: readonly UserKey[] = ["left", "right", "up", "down", "z", "x", "a", "s", "d", "c"];
+export type UserKey = "left" | "right" | "up" | "down" | "z" | "x" | "a" | "s" | "d" | "c" | "ctrl";
+/** ctrl: left Ctrl (oneLCtr, the hyper mode key) */
+export const USER_KEYS: readonly UserKey[] = ["left", "right", "up", "down", "z", "x", "a", "s", "d", "c", "ctrl"];
+/** CX2Unit::UT_ELSWORD */
+export const UT_ELSWORD = 1;
+/** m_SoulGage.fMax and the soul one orb takes (FlushSoul( 100 )) */
+export const SOUL_PER_ORB = 100;
+export const MAX_HYPER_MODE_COUNT = 3;
 /** the skill slot keys, slot 0..3 */
 export const SKILL_KEYS: readonly UserKey[] = ["a", "s", "d", "c"];
 
@@ -125,6 +145,18 @@ export interface UserSimHooks {
   weaponBonePos?(user: UserSim, name: string): Vec3 | undefined;
   /** CX2Game::StopOtherUnit( this, stopTime, pos, distance ): units of other teams nearer than `distance` stop */
   stopOtherUnit?(user: UserSim, stopTime: number, distance: number): void;
+  /** GetBonePos( name ) (Dummy1_Rhand, Bip01_R_Foot, ...) in world space */
+  bonePos?(user: UserSim, name: string): Vec3 | undefined;
+  /** CX2World::SetWorldColor( argb ) */
+  setWorldColor?(argb: number): void;
+  /** CX2World::FadeWorldColor( GetOriginColor(), time ) */
+  fadeWorldColorToOrigin?(time: number): void;
+  /** CX2GameUnit::UpDownCrashCamera( gap, time ) */
+  upDownCrashCamera?(gap: number, time: number): void;
+  /** SetEmitRate / SetTrace / DestroyInstanceHandle on a particle from createParticle */
+  setParticleEmitRate?(handle: unknown, min: number, max: number): void;
+  setParticleTrace?(handle: unknown, trace: boolean): void;
+  destroyParticle?(handle: unknown): void;
 }
 
 export interface UserEffectSetPlay {
@@ -154,6 +186,9 @@ export const USER_EFFECT_NAMES: readonly string[] = [
   "GroundShockWaveBlue", "ImpactTickBlue", "AssualtSlashRingBlue", "AssualtSlashDust",
   "FatalFury01", "FatalFury02", "FireDamageImpactSlashRed", "GroundShockWave",
   "EffectSet_ELSWORD_MEGA_SLASH", "EffectSet_ELSWORD_FLAME_GEYSER",
+  // hyper mode: CX2GUUser's common minor particles, the boost trails, the _HYPER skills' particles
+  "HyperModeChangeCenter", "HyperModeChangeLine", "WhiteShockWave", "ImpactTick", "HyperBoostRight", "HyperBoostLeft",
+  "GroundShockWaveRed", "ImpactTickRed", "AssualtSlashRingRed",
 ];
 
 export interface UserSkillSlot { id: number; level: number; coolTimeLeft: number }
@@ -182,6 +217,10 @@ export interface UserSimOptions {
   name?: string;
   /** the skill tables and the A S D C slots (skill ids, or { id, level }; level defaults to 1) */
   skills?: { tables: UserSkillTables; slots: readonly (number | { id: number; level?: number } | undefined)[]; states?: Readonly<Record<number, string>> };
+  /** the buff templets / factors (buffs.ts; the hyper mode needs factor 1) */
+  buffs?: BuffData;
+  /** the hyper orbs at the start (0..3) */
+  hyperModeCount?: number;
 }
 
 export interface UserSimLogEntry { time: number; kind: "state" | "hit" | "sound" | "skill" | "effect"; text: string }
@@ -212,13 +251,16 @@ const S = {
   DJ_X1: "ESSI_DASH_JUMP_COMBO_X1", DJ_X2: "ESSI_DASH_JUMP_COMBO_X2", DJ_X2_LANDING: "ESSI_DASH_JUMP_COMBO_X2_LANDING",
   MEGA_SLASH: "ESSI_SI1_ES_MEGA_SLASH", FLAME_GEYSER: "ESSI_SI2_ES_FLAME_GEYSER", ASSAULT_SLASH: "ESSI_SI1_ES_ASSAULT_SLASH",
   FATAL_FURY: "ESSI_SI2_ES_FATAL_FURY", KICK: "ESSI_SI_A_ES_KICK", SWORD_WAVE: "ESSI_A_ES_SWORD_WAVE",
+  HYPER: "ESSI_HYPER_MODE",
+  MEGA_SLASH_H: "ESSI_SI1_ES_MEGA_SLASH_HYPER", FLAME_GEYSER_H: "ESSI_SI2_ES_FLAME_GEYSER_HYPER",
+  ASSAULT_SLASH_H: "ESSI_SI1_ES_ASSAULT_SLASH_HYPER", FATAL_FURY_H: "ESSI_SI2_ES_FATAL_FURY_HYPER",
 } as const;
 export const USER_STATE = S;
 
 const dist3 = (a: Vec3, b: Vec3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const flipDeg = (d: number) => (d + 180) % 360;
 
-export class UserSim {
+export class UserSim implements BuffUnit, HyperModeUnit {
   readonly lq: LineQuery;
   readonly anim: XSkinAnim;
   readonly rand: Rand;
@@ -330,6 +372,31 @@ export class UserSim {
   private readonly liveEffectSets: { handle: unknown; conds: number[]; state: string }[] = [];
   private readonly stateHandles: { handle: unknown; kind: "particle" | "xmesh"; follow?: "tip" | "pos" }[] = [];
 
+  // --- hyper mode / buffs ---
+  readonly unitType = UT_ELSWORD;
+  /** m_SoulGage.fNow (0..SOUL_PER_ORB) */
+  nowSoul = 0;
+  /** syncData.m_HyperModeCount: the orbs */
+  hyperModeCount = 0;
+  /** m_iLastStateHyperModeCount / m_iHyperModeCountUsed */
+  lastStateHyperModeCount = 0;
+  hyperModeCountUsed = 0;
+  /** GetRemainHyperModeTime (the ChangeHyperMode behaviour sets it) */
+  remainHyperModeTime = 0;
+  forceHyperModeTime = 0;
+  maxHyperModeTime: number;
+  fullHyperMode = false;
+  /** m_SocketData.m_fHyperModeTime (percent of the hyper time added) and GetHyperChargeSpeed */
+  socketHyperModeTime = 0;
+  hyperChargeSpeed = 0;
+  /** CX2GameUnit's buffs (m_vecBuffTempletPtr, the buff render params) */
+  readonly buffs: BuffManager;
+  /** m_hHyperBoostRFoot / LFoot / RArm / LArm */
+  private boostHandles: unknown[] = [];
+  /** m_bUpMPThisFrame (AttackResult raises MP / soul once a frame) */
+  private upMPThisFrame = false;
+  hyperModeUsedCount = 0;
+
   private readonly fns: Record<string, StateFns>;
 
   constructor(readonly script: UserScript, lineMap: LineMap | LineQuery, clips: Clip[], opt: UserSimOptions) {
@@ -358,6 +425,9 @@ export class UserSim {
     this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 1000, atkMagic: 1000, defPhysic: 300, defMagic: 300 };
     for (const n of opt.disabledAttackBoxes ?? ["Rfoot", "Lfoot", "Lhand2"]) this.attackBoxEnabled.set(n, false);
     if (opt.skills) this.setSkills(opt.skills.tables, opt.skills.slots, opt.skills.states);
+    this.maxHyperModeTime = script.maxHyperModeTime ?? 30;
+    this.hyperModeCount = Math.max(0, Math.min(MAX_HYPER_MODE_COUNT, opt.hyperModeCount ?? 0));
+    this.buffs = new BuffManager(opt.buffs, this);
     this.fns = this.defineStates();
     this.pendingState = opt.startState ?? S.START;
   }
@@ -378,6 +448,74 @@ export class UserSim {
     if (n.line >= 0) this.lineIndex = n.line;
     this.speed = { x: 0, y: 0 };
   }
+
+  // --- BuffUnit / HyperModeUnit (buffs.ts) ---
+  get hyper(): HyperModeUnit { return this; }
+  /** GetRandomFloat(): the random table at the unit's index */
+  randomFloat(): number { return getRandomFloat(this.randomTableIndex); }
+  additionalStat(bbt: number) { return this.combat.statByBehavior(bbt); }
+  /** CX2GUUser::GetHyperModeTime: (force time, else max time x orbs used) + the socket's percent */
+  getHyperModeTime(): number {
+    const t = this.forceHyperModeTime > 0 ? this.forceHyperModeTime : this.maxHyperModeTime * this.lastStateHyperModeCount;
+    return t + t * this.socketHyperModeTime * 0.01;
+  }
+  setForceHyperModeTime(t: number): void { this.forceHyperModeTime = t; }
+  setRemainHyperModeTime(t: number): void { this.remainHyperModeTime = t; }
+  /** EffectSetWithDamage: the buff's effect sets (the hyper potion's marker; NOT_USE for the awakening) */
+  playBuffEffectSet(name: string, hyper: boolean, powerRate: number): unknown {
+    this.note("effect", name);
+    return this.hooks.playEffectSet?.(this, name, { hyper, powerRate, lifeTime: -1, useAnimationTiming: false });
+  }
+  stopBuffEffectSet(h: unknown): void { this.hooks.stopEffectSet?.(h); }
+  setFullHyperMode(b: boolean): void { this.fullHyperMode = b; }
+  /** CX2GUElsword_SwordMan::HyperModeBuffEffectStart: the HyperBoost trails (feet, upper arms) */
+  hyperModeBuffEffectStart(): void {
+    const names = ["HyperBoostRight", "HyperBoostLeft", "HyperBoostRight", "HyperBoostLeft"];
+    for (let k = 0; k < 4; k++) {
+      if (this.boostHandles[k] !== undefined) continue;
+      this.boostHandles[k] = this.hooks.createParticle?.(this, names[k]!, [0, 0, 0], { major: false, minEmitRate: 0, maxEmitRate: 0 });
+    }
+  }
+  /** CX2GameUnit::HyperModeBuffEffectOnFrameMove: emit by the time left, follow the bones (swapped facing left), trace on */
+  hyperModeBuffEffectOnFrameMove(): void {
+    const h = this.boostHandles;
+    if (h.length < 4 || h.some((x) => x === undefined)) return;
+    const r = this.remainHyperModeTime, m = this.maxHyperModeTime;
+    const emit: [number, number] = r < m / 3 ? [15, 20] : r < m / 2 ? [20, 30] : [30, 40];
+    const bones = this.right ? ["Bip01_R_Foot", "Bip01_L_Foot", "Bip01_R_UpperArm", "Bip01_L_UpperArm"] : ["Bip01_L_Foot", "Bip01_R_Foot", "Bip01_L_UpperArm", "Bip01_R_UpperArm"];
+    for (let k = 0; k < 4; k++) {
+      this.hooks.setParticleEmitRate?.(h[k], emit[0], emit[1]);
+      const p = this.bonePos(bones[k]!);
+      this.hooks.moveParticle?.(h[k], p, [...this.dirDegree]);
+      this.hooks.setParticleTrace?.(h[k], true);
+    }
+  }
+  /** HyperModeBuffEffectEnd: the trails go; m_iHyperModeCountUsed = 0 */
+  hyperModeBuffEffectEnd(): void {
+    for (const x of this.boostHandles) if (x !== undefined) this.hooks.destroyParticle?.(x);
+    this.boostHandles = [];
+    this.hyperModeCountUsed = 0;
+  }
+  /** ShowMinorParticleHyperModeTrace: the trails at their bones, emitting 30-40, trace on */
+  private hyperModeTrace(): void {
+    const bones = ["Bip01_R_Foot", "Bip01_L_Foot", "Bip01_R_UpperArm", "Bip01_L_UpperArm"];
+    this.boostHandles.forEach((x, k) => {
+      if (x === undefined) return;
+      this.hooks.moveParticle?.(x, this.bonePos(bones[k]!), [...this.dirDegree]);
+      this.hooks.setParticleEmitRate?.(x, 30, 40);
+      this.hooks.setParticleTrace?.(x, true);
+    });
+  }
+  /** GetBonePos (no pose: the unit's position + 100) */
+  bonePos(name: string): Vec3 {
+    return this.hooks.bonePos?.(this, name) ?? [this.pos[0], this.pos[1] + 100, this.pos[2]];
+  }
+  /** UpNowSoul (clamped to [0, max]) */
+  upNowSoul(v: number): void { this.nowSoul = Math.max(0, Math.min(SOUL_PER_ORB, this.nowSoul + v)); }
+  /** the running state is a skill's _HYPER state */
+  get hyperState(): boolean { return this.nowState.endsWith("_HYPER"); }
+  /** ChangeWorldColorByHyperMode */
+  private changeWorldColorByHyperMode(): void { this.hooks.setWorldColor?.(this.remainHyperModeTime > 0 ? 0xffff0000 : 0xff222222); }
 
   // --- input ---
   press(k: UserKey): void { this.held.add(k); this.tapped.add(k); }
@@ -428,6 +566,9 @@ export class UserSim {
     // CX2UserSkillTree's cool times
     for (const sl of this.slots) if (sl && sl.coolTimeLeft > 0) sl.coolTimeLeft = Math.max(0, sl.coolTimeLeft - dt);
     if (this.gameState === GUSI_DIE) return;
+    this.upMPThisFrame = false;
+    // CX2GameUnit::OnFrameMove: OnFrameMoveBuff (then CheckAndUpdateAdditionalStat: the stats read the factors live)
+    this.buffs.frameMove(dt);
     // OnFrameMove (IsLocalUnit): m_usRandomTableIndex = rand() % RANDOM_NUMBER_COUNT every 0.3 s
     this.randomSeedTimer += dt;
     if (this.randomSeedTimer > RANDOM_SEED_RESET_TIME) {
@@ -503,6 +644,8 @@ export class UserSim {
     for (const n of st.enableAttackBox) this.attackBoxEnabled.set(n, false);
     for (const n of st.disableAttackBox) this.attackBoxEnabled.set(n, true);
     if (st.flipDirEnd) this.setRight(!this.right);
+    // FadeWorldColor( GetOriginColor(), 1 )
+    this.hooks.fadeWorldColorToOrigin?.(1);
     this.anim.applyMotionOffset = true;
     this.deleteEffectSets((e) => st.deleteEffectSetOnStateEnd && e.state === st.name, UserEffectSetDelete.ESDC_STATE_END);
     this.stateHandles.length = 0;
@@ -531,6 +674,13 @@ export class UserSim {
     this.physicProcess();
     if (this.passive.x !== -1) this.speed.x = this.passive.x;
     if (this.passive.y !== -1) this.speed.y = this.passive.y;
+    // while( FlushSoul( 100 ) ): an orb (at most 3; Dama.ogg for a new one)
+    while (this.nowSoul >= SOUL_PER_ORB) {
+      this.nowSoul -= SOUL_PER_ORB;
+      this.hyperModeCount++;
+      if (this.hyperModeCount > MAX_HYPER_MODE_COUNT) this.hyperModeCount = MAX_HYPER_MODE_COUNT;
+      else { this.note("sound", "Dama.ogg"); this.hooks.playSound?.({ time: this.anim.currTime, name: "Dama.ogg", rate: 100 }); }
+    }
   }
 
   private commonFrameMove(): void {
@@ -577,6 +727,11 @@ export class UserSim {
     this.attackSuccess = true;
     for (const h of hits) {
       if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) continue;
+      // AttackResult (IsMyUnit, !m_bUpMPThisFrame): UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) ) under 3 orbs, not for HP / MP_PERCENT_UP
+      if (!this.upMPThisFrame) {
+        if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(this.damageData.hpPercentUp > 0) && !(this.damageData.mpPercentUp > 0)) this.upNowSoul(1 * (1 + this.hyperChargeSpeed));
+        this.upMPThisFrame = true;
+      }
       this.nowMP = Math.min(this.maxMP, this.nowMP + this.damageData.hitAddMP);
       this.stopTime = this.damageData.stopTimeAtt;
       if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
@@ -594,6 +749,8 @@ export class UserSim {
   effectAttackResult(data: DamageData, h: HitResult): void {
     if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) return;
     this.nowMP = Math.min(this.maxMP, this.nowMP + data.hitAddMP);
+    // CEffect::AttackResult: the owner's UpNowSoul( 1 * (1 + GetHyperChargeSpeed()) ) under 3 orbs
+    if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(data.hpPercentUp > 0) && !(data.mpPercentUp > 0)) this.upNowSoul(1 * (1 + this.hyperChargeSpeed));
     this.stopTime = data.stopTimeAtt;
     if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
     this.note("hit", `effect hit ${ReactType[h.react]}`);
@@ -626,7 +783,7 @@ export class UserSim {
     }
     let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
-      damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      damage = finalDamage(d, attackPower(hit), { physic: this.stat.defPhysic, magic: this.stat.defMagic, finalDefenceMultiplier: this.combat.finalDefenceMultiplierValue });
       hit.baseDamage = damage;
       if (hit.attacker.combat) {
         const c = rollCritical(d, hit.attacker.combat, this);
@@ -634,6 +791,8 @@ export class UserSim {
       }
       this.nowHP = Math.max(0, this.nowHP - damage);
       this.nowMP = Math.min(this.maxMP, this.nowMP + 1);
+      // DamageReact: UpNowSoul( 2 * (1 + GetHyperChargeSpeed()) ) under 3 orbs (not for HP_PERCENT_UP)
+      if (this.hyperModeCount < MAX_HYPER_MODE_COUNT && !(d.hpPercentUp > 0)) this.upNowSoul(2 * (1 + this.hyperChargeSpeed));
       this.hittedCount++;
       this.lastDamage = { time: this.time, react, damage };
       hit.finalDamage = damage;
@@ -825,8 +984,18 @@ export class UserSim {
   private arrowsHeld(): boolean { const i = this.i; return i.up.pure || i.down.pure || i.left.pure || i.right.pure; }
   /** ELSE_IF_KEY_PRESSED_AT_SKIP_POINT_C (arrows, A S D C; Q W E R are not simulated) / _ZXC */
   private skipC(): boolean { const i = this.i; return this.arrowsHeld() || i.a.pure || i.s.pure || i.d.pure || i.c.pure; }
-  /** SKILL_CANCEL_AFTER( t ) */
-  private skillCancel(t: number): boolean { return t >= 0 && this.t > t && this.specialAttack(); }
+  /** SKILL_CANCEL_AFTER( t ) (SKILL_CANCEL_BY_HYPER_MODE: the hyper mode key too) */
+  private skillCancel(t: number): boolean {
+    if (!(t >= 0 && this.t > t)) return false;
+    return this.specialAttack() || this.hyperIfPossible();
+  }
+  /** ELSE_IF_CAN_HYPER_MODE_THEN_STATE_CHANGE( USI_HYPER_MODE ) (no black holes here; Elsword cannot re-awaken in hyper) */
+  canHyperMode(): boolean { return this.i.ctrl.one && this.hyperModeCount > 0 && this.remainHyperModeTime <= 0 && !!this.script.states[S.HYPER]; }
+  private hyperIfPossible(): boolean {
+    if (!this.canHyperMode()) return false;
+    this.stateChange(S.HYPER);
+    return true;
+  }
   /** WALK_CANCEL_AFTER( t ) */
   private walkCancel(t: number): boolean {
     if (!(t >= 0 && this.t > t && (this.i.right.pure || this.i.left.pure))) return false;
@@ -868,6 +1037,7 @@ export class UserSim {
     else if (o.walkStop && !i.right.pure && !i.left.pure) this.stateChange(S.WAIT);
     else if (!o.walkStop && (i.right.pure || i.left.pure)) this.stateChange(S.WALK);
     else if (i.up.pure) this.jumpUp();
+    else if (this.hyperIfPossible()) { /* */ }
     else if (i.down.one && this.canDownHere()) this.downJump();
     else return false;
     return true;
@@ -886,6 +1056,7 @@ export class UserSim {
     else if (i.right.pure || i.left.pure) this.stateChange(S.WALK);
     else if (i.down.one && this.canDownHere()) this.downJump();
     else if (i.up.one) this.stateChange(S.JUMP_READY);
+    else if (this.hyperIfPossible()) { /* */ }
     else if (this.animEnd) this.stateChange(S.WAIT);
   }
 
@@ -955,6 +1126,71 @@ export class UserSim {
     const ce = () => this.commonEventProcess();
     const standUpEnd = () => { this.forceInvincibleTime = 0.3; };
     const halfX = () => { this.speed.x /= 2; };
+    // the skills (CX2GUElsword_SwordMan ESSI_SI*_ES_* and their _HYPER states: the same code with the hyper effect sets / red particles)
+    const megaSlash = (): StateFns => ({
+      frameMoveFuture: () => { if (this.anim.eventTimerOneshot(0.5)) this.speed.x = this.dash; },
+      frameMove: () => {
+        this.changeWorldColorByHyperMode();
+        if (this.anim.eventTimerOneshot(0.1)) this.playEffectSet("EffectSet_ELSWORD_MEGA_SLASH", undefined, true, this.hyperState);
+      },
+      eventProcess: () => { this.endToWaitOrFall(); ce(); },
+    });
+    const flameGeyser = (hyper: boolean): StateFns => ({
+      frameMove: () => {
+        this.changeWorldColorByHyperMode();
+        if (!this.anim.eventTimerOneshot(0.7666)) return;
+        // the weapon's TRACE_START0, 50 back along the line
+        const tip = this.weaponBonePos("TRACE_START0"), d = this.dirVector, k = this.right ? -50 : 50;
+        const pos: Vec3 = [tip[0] + d[0] * k, tip[1] + d[1] * k, tip[2] + d[2] * k];
+        this.particle(hyper ? "GroundShockWaveRed" : "GroundShockWaveBlue", pos, { major: false, minEmitRate: 10, maxEmitRate: hyper ? 10 : 20, triggerCount: 2 });
+        this.particle(hyper ? "ImpactTickRed" : "ImpactTickBlue", pos, { major: false, minEmitRate: 200, maxEmitRate: 200, triggerCount: 20, landPosition: this.landPos[1] });
+        this.playEffectSet("EffectSet_ELSWORD_FLAME_GEYSER", { position: pos, rotateDegree: [...this.dirDegree], dirVector: [...this.dirVector] }, true, hyper);
+      },
+      eventProcess: () => { this.endToWaitOrFall(); ce(); },
+    });
+    const assaultSlash = (hyper: boolean): StateFns => ({
+      frameMove: () => {
+        this.changeWorldColorByHyperMode();
+        if (this.anim.eventTimerOneshot(0.37)) {
+          this.particle(hyper ? "AssualtSlashRingRed" : "AssualtSlashRingBlue", this.weaponBonePos("TRACE_START0"), { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "tip");
+          this.particle("AssualtSlashDust", [...this.pos], { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "pos");
+        }
+        this.moveStateHandles();
+        if (this.t > (hyper ? 0.45 : 0.4)) this.damageData.reactType = ReactType.DOWN;
+      },
+      eventProcess: () => {
+        if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
+        else if (this.skipZXC()) { if (this.t > 1.1) this.stateChange(S.WAIT); }
+        ce();
+      },
+    });
+    const fatalFury = (): StateFns => ({
+      frameMove: () => {
+        const a = this.anim;
+        this.changeWorldColorByHyperMode();
+        if (a.eventTimerOneshot(0.35)) this.hitList.clear();
+        if (a.eventTimerOneshot(0.7)) this.fatalFuryImpact([...this.pos]);
+        if (a.eventTimerOneshot(0.95)) this.hitList.clear();
+        if (a.eventTimerOneshot(1.5)) this.fatalFuryImpact(this.bladePoint(70));
+        if (a.eventTimerOneshot(1.54)) this.hitList.clear();
+        if (a.eventTimerOneshot(2.2)) this.fatalFuryImpact(this.bladePoint(20));
+        if (a.eventTimerOneshot(2.3)) {
+          this.hitList.clear();
+          this.damageData.reactType = ReactType.DOWN;
+          this.damageData.backSpeed.x = this.dash * 1.5;
+        }
+        if (a.eventTimerOneshot(3.0)) {
+          const h = this.hooks.createXMesh?.(this, "FatalFury01", [...this.pos], [...this.dirDegree], false);
+          if (h !== undefined) this.stateHandles.push({ handle: h, kind: "xmesh", follow: "pos" });
+        }
+        this.moveStateHandles();
+      },
+      eventProcess: () => {
+        if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
+        else if (this.skipZXC()) { if (this.t > 4.0) this.stateChange(S.WAIT); }
+        ce();
+      },
+    });
     const fns: Record<string, StateFns> = {
       [S.START]: { eventProcess: () => { if (this.stateTime >= 4.5) this.stateChange(S.WAIT); ce(); } },
       [S.WAIT]: { eventProcess: () => { if (!this.fall()) this.groundInput({ dash: true }); ce(); } },
@@ -1019,6 +1255,7 @@ export class UserSim {
           else if (i.x.one) this.stateChange(S.DASH_X);
           else if (this.specialAttack()) { /* */ }
           else if (i.up.one) { this.stateChange(S.DASH_JUMP); this.speed.y = this.script.physic.dashJumpSpeed; }
+          else if (this.hyperIfPossible()) { /* */ }
           else if (!i.right.pure && !i.left.pure) this.stateChange(S.DASH_END);
           else if (i.right.pure && i.left.pure) this.stateChange(S.DASH_END);
           else if (this.oppositeHeld()) this.stateChange(S.DASH_END);
@@ -1245,63 +1482,47 @@ export class UserSim {
       [S.DIE_F]: { start: () => this.dieStart(), eventProcess: () => { /* no CommonEventProcess */ }, frameMove: () => this.dieFrameMove() },
       [S.DIE_B]: { start: () => this.dieStart(), eventProcess: () => { /* */ }, frameMove: () => this.dieFrameMove() },
       // --- the skills (CX2GUElsword_SwordMan ESSI_SI*_ES_* / ESSI_A_ES_*) ---
-      [S.MEGA_SLASH]: {
-        frameMoveFuture: () => { if (this.anim.eventTimerOneshot(0.5)) this.speed.x = this.dash; },
-        frameMove: () => { if (this.anim.eventTimerOneshot(0.1)) this.playEffectSet("EffectSet_ELSWORD_MEGA_SLASH"); },
-        eventProcess: () => { this.endToWaitOrFall(); ce(); },
-      },
-      [S.FLAME_GEYSER]: {
-        frameMove: () => {
-          if (!this.anim.eventTimerOneshot(0.7666)) return;
-          // the weapon's TRACE_START0, 50 back along the line
-          const tip = this.weaponBonePos("TRACE_START0"), d = this.dirVector, k = this.right ? -50 : 50;
-          const pos: Vec3 = [tip[0] + d[0] * k, tip[1] + d[1] * k, tip[2] + d[2] * k];
-          this.particle("GroundShockWaveBlue", pos, { major: false, minEmitRate: 10, maxEmitRate: 20, triggerCount: 2 });
-          this.particle("ImpactTickBlue", pos, { major: false, minEmitRate: 200, maxEmitRate: 200, triggerCount: 20, landPosition: this.landPos[1] });
-          this.playEffectSet("EffectSet_ELSWORD_FLAME_GEYSER", { position: pos, rotateDegree: [...this.dirDegree], dirVector: [...this.dirVector] });
+      [S.MEGA_SLASH]: megaSlash(),
+      [S.MEGA_SLASH_H]: megaSlash(),
+      [S.FLAME_GEYSER]: flameGeyser(false),
+      [S.FLAME_GEYSER_H]: flameGeyser(true),
+      [S.ASSAULT_SLASH]: assaultSlash(false),
+      [S.ASSAULT_SLASH_H]: assaultSlash(true),
+      [S.FATAL_FURY]: fatalFury(),
+      [S.FATAL_FURY_H]: fatalFury(),
+      // USI_HYPER_MODE (HyperModeStart / CommonHyperModeFrameMove( 0.05, 0.83 ) / HyperModeEventProcess / HyperModeEnd)
+      [S.HYPER]: {
+        start: () => {
+          this.lastStateHyperModeCount = this.hyperModeCount;
+          this.hyperModeCountUsed = this.hyperModeCount;
+          this.hyperModeUsedCount++;
+          // GetRemainHyperModeTime() > 0 only re-awakens when GetCanChangeHyperModeInHyperModeState (never for Elsword)
+          this.hyperModeCount = 0;
+          this.note("skill", `hyper mode (${this.lastStateHyperModeCount} orb${this.lastStateHyperModeCount === 1 ? "" : "s"})`);
         },
-        eventProcess: () => { this.endToWaitOrFall(); ce(); },
-      },
-      [S.ASSAULT_SLASH]: {
-        frameMove: () => {
-          if (this.anim.eventTimerOneshot(0.37)) {
-            this.particle("AssualtSlashRingBlue", this.weaponBonePos("TRACE_START0"), { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "tip");
-            this.particle("AssualtSlashDust", [...this.pos], { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "pos");
-          }
-          this.moveStateHandles();
-          if (this.t > 0.4) this.damageData.reactType = ReactType.DOWN;
-        },
-        eventProcess: () => {
-          if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
-          else if (this.skipZXC()) { if (this.t > 1.1) this.stateChange(S.WAIT); }
-          ce();
-        },
-      },
-      [S.FATAL_FURY]: {
         frameMove: () => {
           const a = this.anim;
-          if (a.eventTimerOneshot(0.35)) this.hitList.clear();
-          if (a.eventTimerOneshot(0.7)) this.fatalFuryImpact([...this.pos]);
-          if (a.eventTimerOneshot(0.95)) this.hitList.clear();
-          if (a.eventTimerOneshot(1.5)) this.fatalFuryImpact(this.bladePoint(70));
-          if (a.eventTimerOneshot(1.54)) this.hitList.clear();
-          if (a.eventTimerOneshot(2.2)) this.fatalFuryImpact(this.bladePoint(20));
-          if (a.eventTimerOneshot(2.3)) {
-            this.hitList.clear();
-            this.damageData.reactType = ReactType.DOWN;
-            this.damageData.backSpeed.x = this.dash * 1.5;
+          this.hooks.setWorldColor?.(0xff222222);
+          if (a.eventTimerOneshot(0.05)) {
+            // ShowMinorParticleHyperModeChange at Dummy1_Rhand
+            const p = this.bonePos("Dummy1_Rhand");
+            this.particle("HyperModeChangeCenter", p, { major: false, minEmitRate: 20, maxEmitRate: 40, triggerCount: 10 });
+            this.particle("HyperModeChangeLine", p, { major: false, minEmitRate: 40, maxEmitRate: 80, triggerCount: 10 });
           }
-          if (a.eventTimerOneshot(3.0)) {
-            const h = this.hooks.createXMesh?.(this, "FatalFury01", [...this.pos], [...this.dirDegree], false);
-            if (h !== undefined) this.stateHandles.push({ handle: h, kind: "xmesh", follow: "pos" });
+          if (a.eventTimerOneshot(0.83)) {
+            // ShowMinorParticleHyperModeShock
+            const p = this.bonePos("Dummy1_Rhand"), l = this.landPos;
+            this.particle("GroundShockWave", [l[0], l[1] + 5, l[2]], { major: false, minEmitRate: 5, maxEmitRate: 10, triggerCount: 3 });
+            this.particle("WhiteShockWave", p, { major: false, minEmitRate: 10, maxEmitRate: 10, triggerCount: 1 });
+            this.particle("ImpactTick", p, { major: false, minEmitRate: 200, maxEmitRate: 200, triggerCount: 30 });
+            this.hooks.upDownCrashCamera?.(30, 0.4);
+            // ApplyHyperModeBuff: SetBuffFactorToGameUnitByBuffFactorID( BFI_HYPER_MODE, 1 ), then the trails (ShowMinorParticleHyperModeTrace)
+            if (!this.buffs.setBuffFactorById(BFI_HYPER_MODE, 1)) this.note("skill", "hyper buff missing (no buff data)");
+            this.hyperModeTrace();
           }
-          this.moveStateHandles();
         },
-        eventProcess: () => {
-          if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
-          else if (this.skipZXC()) { if (this.t > 4.0) this.stateChange(S.WAIT); }
-          ce();
-        },
+        eventProcess: () => { if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN); ce(); },
+        end: () => { this.lastStateHyperModeCount = 0; },
       },
       [S.KICK]: {
         start: () => {
@@ -1386,7 +1607,7 @@ export class UserSim {
       this.slots[k] = { id, level, coolTimeLeft: 0 };
       // SetEquippedSkillFunc: the slot's state data gets the level's power rate
       const st = states[id];
-      if (st) { this.statePowerRate.set(st, skillPowerRate(tables, t, level)); this.stateSkill.set(st, id); }
+      if (st) for (const n of [st, `${st}_HYPER`]) { this.statePowerRate.set(n, skillPowerRate(tables, t, level)); this.stateSkill.set(n, id); }
     }
   }
 
@@ -1402,7 +1623,10 @@ export class UserSim {
     const tables = this.skillTables;
     const t = slot && tables ? tables.templets[slot.id] : undefined;
     if (!slot || !t || !tables) return false;
-    const state = this.skillStates[slot.id];
+    // CommonSpecialAttackEventProcess: the hyper state while the hyper time runs (KICK / SWORD_WAVE: the same table)
+    const normal = this.skillStates[slot.id];
+    const hyperName = normal && `${normal}_HYPER`;
+    const state = hyperName && this.remainHyperModeTime > 0 && this.script.states[hyperName] && this.fns[hyperName] ? hyperName : normal;
     if (!state || !this.script.states[state] || !this.fns[state]) return false;
     if (!checkSkillUseCondition(use, t)) { this.lastSkillFail = { time: this.time, slot: k, reason: "condition" }; return false; }
     const lvl = Math.max(1, slot.level);
@@ -1427,11 +1651,11 @@ export class UserSim {
   }
 
   /** PlayEffectSet( name, this, NULL, hyper, GetPowerRate(), lifeTime[, custom position] ) */
-  private playEffectSet(name: string, custom?: UserEffectSetPlay["custom"], useAnimationTiming = true): unknown {
+  private playEffectSet(name: string, custom?: UserEffectSetPlay["custom"], useAnimationTiming = true, hyper?: boolean): unknown {
     const st = this.state;
     this.note("effect", name);
     return this.hooks.playEffectSet?.(this, name, {
-      hyper: !!st?.hyperEffectSet, powerRate: this.powerRate, lifeTime: st?.effectSetLifeTime ?? -1, useAnimationTiming, custom,
+      hyper: hyper ?? !!st?.hyperEffectSet, powerRate: this.powerRate, lifeTime: st?.effectSetLifeTime ?? -1, useAnimationTiming, custom,
     });
   }
 

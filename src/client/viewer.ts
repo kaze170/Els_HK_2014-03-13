@@ -39,6 +39,7 @@ import { msvcRand } from "../shared/engine/particlesim.ts";
 import { npcEffectSourcesFromBundle, type NPCEffectBundle } from "../shared/engine/npceffects.ts";
 import { attachStageEffects, buildStageEffects } from "../shared/render/npceffects.ts";
 import type { NPCScript } from "../shared/engine/npcstates.ts";
+import type { BuffData } from "../shared/engine/buffs.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -380,6 +381,11 @@ function frame(now: number) {
         const c = world.npcs!.user!.sim.combo;
         return `\n連擊 ${c.comboNum} · 連擊點數 ${c.comboDamage} · 最高 ${c.maxCombo} · 分數 ${c.comboScoreFull}`;
       })() : "")
+      + (world.npcs?.user ? (() => {
+        const u = world.npcs!.user!.sim;
+        return `\n覺醒 ${"●".repeat(u.hyperModeCount)}${"○".repeat(3 - u.hyperModeCount)} · 氣 ${u.nowSoul.toFixed(0)}/100`
+          + (u.remainHyperModeTime > 0 ? ` · 覺醒中 ${u.remainHyperModeTime.toFixed(1)}s` : u.hyperModeCount > 0 ? " · 左 Ctrl 覺醒" : "");
+      })() : "")
       + (world.npcs?.units.length ? `\nNPC 狀態機 ${world.npcs.units.length} 隻 · ${world.npcs.time.toFixed(1)}s\n` + world.npcs.statusLines().join("\n") : "");
     requestAnimationFrame(frame);
     return;
@@ -410,7 +416,7 @@ function npcScript(id: number): Promise<NPCScript | undefined> {
   return p;
 }
 /** the keyboard drives the stage's user unit (engine/usersim.ts: arrows, Z, X; double-tap an arrow to dash; A S D C skills) */
-const USER_KEY: Record<string, UserKey> = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", z: "z", x: "x", a: "a", s: "s", d: "d", c: "c" };
+const USER_KEY: Record<string, UserKey> = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", z: "z", x: "x", a: "a", s: "s", d: "d", c: "c", control: "ctrl" };
 window.addEventListener("keydown", (e: KeyboardEvent) => {
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement;
   if (!world?.npcs || typing) return;
@@ -435,6 +441,8 @@ let worldTime = 0;
 let worldShakeDt = 0;
 /** the user's socket hit / crit options from the #sock hash parameter (kept by saveHash) */
 const userSocketHash = new URLSearchParams(location.hash.slice(1)).get("sock") ?? "";
+/** #hyper=3 — the hyper orbs the user starts with (Left Ctrl awakens) */
+const userHyperHash = Math.max(0, Math.min(3, Number(new URLSearchParams(location.hash.slice(1)).get("hyper") ?? 0) || 0));
 
 function resetWorldCamera() {
   if (!world) return;
@@ -490,6 +498,8 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
     // CX2GUNPC state machines on the stage's line map (engine/npcsim.ts)
     if (w.lineMap) {
       npcs = new StageNPCSim(w.lineMap);
+      // the units' SetWorldColor / FadeWorldColor (skills, hyper mode) drive the world's colour
+      npcs.attachWorld(w);
       placed.sort((a, b) => dungeon.units.indexOf(a.unit) - dungeon.units.indexOf(b.unit));
       const scripts = await Promise.all(placed.map((p) => npcScript(p.unit.npcID)));
       // the scripts' Lua hooks on the browser's Lua state (engine/npclua.ts)
@@ -540,7 +550,9 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
           const sk = await fetch(`/api/skills?class=${UC_ELSWORD_SWORDMAN}&extra=${ELSWORD_DEFAULT_SLOTS.join(",")}`).then((r) => (r.ok ? (r.json() as Promise<UserSkillTables>) : undefined)).catch(() => undefined);
           // #sock=percentCritical:1000,evadePercent:100000 — m_SocketData's hit / crit options (engine/combatstat.ts)
           const socket = Object.fromEntries(userSocketHash.split(",").filter(Boolean).map((kv) => { const [k, v] = kv.split(":"); return [k!, Number(v)]; }));
-          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket });
+          // the hyper mode's buff (GET /api/buffs: factor 1 and templet 5, engine/buffs.ts)
+          const buffs = await fetch("/api/buffs?factors=1").then((r) => (r.ok ? (r.json() as Promise<BuffData>) : undefined)).catch(() => undefined);
+          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket, buffs, hyperModeCount: userHyperHash });
         }
       } catch (e) {
         console.warn("user unit unavailable", e);
@@ -999,6 +1011,7 @@ function saveHash() {
     h.set("s", String(world.dungeon.stage));
     h.set("ss", String(world.dungeon.sub));
     if (userSocketHash) h.set("sock", userSocketHash);
+    if (userHyperHash) h.set("hyper", String(userHyperHash));
     history.replaceState(null, "", `#${h.toString()}`);
     return;
   }
@@ -1022,6 +1035,8 @@ function saveHash() {
 // boot
 
 await setCartoon(cartoonName);
+// CKTDGXRenderer's CTT_RED ramp (the hyper mode's buff render param)
+{ const t = await loadTexture("CartoonFire.BMP"); if (t) renderer.setCartoonTextureByType(1, t); }
 const h = new URLSearchParams(location.hash.slice(1));
 q.value = h.get("m") || h.get("n") ? "" : "motion elsword";
 void runSearch();

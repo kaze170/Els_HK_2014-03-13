@@ -3,10 +3,9 @@
  * rolls CX2DamageManager / DamageReact make with them.
  *
  * CX2AdditionalStatByBuff (X2BuffTemplet.cpp / .h): a stat's result is its basic value plus the
- * socket option value, the buff factors (fix / relation sums, percent products, a swap value) and
- * the passive sum / multiple. This port has no buffs or passives, so those keep their neutral
- * values (fix 0, relation 0, percent 1, passive sum 0, passive multiple 1, no swap) — the fields
- * are there so the formulas stay the client's.
+ * socket option value, the buff factors (fix / relation sums, percent products, the last swap
+ * value; buffs.ts ChangeStat inserts / updates / erases them by buff identity) and the passive
+ * sum / multiple (no passives here: 0 / 1).
  *
  *   UpdateResultValue:      basic + option + fix + relation + basic x (m - 1),
  *                           m = (1 + passiveSum) x passiveMultiple x percent, only if m > 0
@@ -68,33 +67,68 @@ export const SRO_HIT_DODGE = 2;
 
 const f32 = Math.fround;
 
-/** CX2AdditionalStatByBuff without buff factors (see the header) */
+/** BUFF_CHANGE_TYPE: BCT_SWAP_VALUE 0, BCT_FIX_VALUE 1, BCT_RELATION_VALUE 2, BCT_PERCENT 3 */
+type ChangeType = 0 | 1 | 2 | 3;
+
+/**
+ * CX2AdditionalStatByBuff: the basic value, the option value, the buff factors by change type
+ * (CX2StatFactorByBuff: a buff identity and a value; Insert / Update / Erase by identity) and the
+ * passive sum / multiple. `fix` / `relation` / `percent` / `swap` are extra values on top of the
+ * factors (tests; neutral by default).
+ */
 export class AdditionalStat {
   basic: number;
   option = 0;
-  /** BCT_FIX_VALUE / BCT_RELATION_VALUE sums, BCT_PERCENT product, BCT_SWAP_VALUE (last) */
+  /** extra BCT_FIX_VALUE / BCT_RELATION_VALUE sums, BCT_PERCENT product, BCT_SWAP_VALUE */
   fix = 0; relation = 0; percent = 1; swap?: number;
   passiveSum = 0; passiveMultiple = 1;
+  /** m_vecStatFactorArray[change type]: (buff identity, value) in insertion order */
+  readonly factors: { id: string; value: number }[][] = [[], [], [], []];
   constructor(basic: number) { this.basic = basic; }
+
+  /** CreateAndInsertStatFactor */
+  insertFactor(type: ChangeType, id: string, value: number): void { this.factors[type]?.push({ id, value }); }
+  /** UpdateAddtionalStatFactor (false: no factor of that identity) */
+  updateFactor(type: ChangeType, id: string, value: number): boolean {
+    const f = this.factors[type]?.find((x) => x.id === id);
+    if (!f) return false;
+    f.value = value;
+    return true;
+  }
+  /** EraseStatFactor */
+  eraseFactor(type: ChangeType, id: string): void {
+    const l = this.factors[type];
+    const i = l ? l.findIndex((x) => x.id === id) : -1;
+    if (l && i >= 0) l.splice(i, 1);
+  }
+
+  /** UpdateResultValueByChangeType: the swap value (last factor), the fix / relation sums, the percent product */
+  private get swapValue(): number | undefined { const l = this.factors[0]!; return l.length ? l[l.length - 1]!.value : this.swap; }
+  private get fixSum(): number { return this.factors[1]!.reduce((a, f) => f32(a + f.value), f32(this.fix)); }
+  private get relationSum(): number { return this.factors[2]!.reduce((a, f) => f32(a + f.value), f32(this.relation)); }
+  private get percentProduct(): number { return this.factors[3]!.reduce((a, f) => f32(a * f.value), f32(this.percent)); }
 
   /** UpdateResultValue */
   result(): number {
-    if (this.swap !== undefined) return this.swap;
-    let r = f32(f32(f32(this.basic + this.option) + this.fix) + this.relation);
-    const m = f32(f32((1 + this.passiveSum) * this.passiveMultiple) * this.percent);
+    const swap = this.swapValue;
+    if (swap !== undefined) return swap;
+    let r = f32(f32(f32(this.basic + this.option) + this.fixSum) + this.relationSum);
+    const m = f32(f32((1 + this.passiveSum) * this.passiveMultiple) * this.percentProduct);
     if (m > 0) r = f32(r + f32(this.basic * (m - 1)));
     return r;
   }
 
   /** UpdateResultValueWithOptionData( func, level, modifier ) */
   resultWithOption(func: (sum: number, level: number) => number, level: number, modifier = 1): number {
-    if (this.swap !== undefined) return this.swap;
+    const swap = this.swapValue;
+    if (swap !== undefined) return swap;
     let r = this.basic, minus = false;
     if (!(r > 0)) { r = f32(r + 1); minus = true; }
-    const inter = f32(f32(this.option + this.fix) + this.relation);
-    let m = f32(f32(f32(f32(1 + f32(func(inter, level))) * f32(1 + this.passiveSum)) * this.passiveMultiple) * this.percent);
+    const inter = f32(f32(this.option + this.fixSum) + this.relationSum);
+    const percent = this.percentProduct;
+    let m = f32(f32(f32(f32(1 + f32(func(inter, level))) * f32(1 + this.passiveSum)) * this.passiveMultiple) * percent);
     if (m > 0) {
-      if (this.percent >= 1) m = f32(f32((m - 1) * modifier) + 1);
+      if (percent >= 1) m = f32(f32((m - 1) * modifier) + 1);
       r = f32(r * m);
     }
     if (minus) r = f32(r - 1);
@@ -147,6 +181,13 @@ export class CombatStats {
   readonly criticalAttack = new AdditionalStat(1.5);
   readonly antiCriticalRate = new AdditionalStat(0);
   readonly criticalDefence = new AdditionalStat(1);
+  /**
+   * m_AdditionalFinalDamageMultiplierMeleeAttack / ...RangeAttack, m_AdditionalFinalDefenceMultiplier
+   * (basic 1; the hyper buff's PERCENT 1.2 makes them 1.2): GetFinalDamage's last multipliers
+   */
+  readonly finalDamageMultiplierMelee = new AdditionalStat(1);
+  readonly finalDamageMultiplierRange = new AdditionalStat(1);
+  readonly finalDefenceMultiplier = new AdditionalStat(1);
   /** GetUnitLevel (the WithOptionData functions' level) */
   level: number;
   constructor(level = 1, options: Readonly<SocketCombatOptions> = NO_SOCKET_OPTIONS) {
@@ -174,6 +215,25 @@ export class CombatStats {
   get antiCriticalRatePercent(): number { return this.antiCriticalRate.result(); }
   /** GetCriticalDefence */
   get criticalDefenceValue(): number { return this.criticalDefence.result(); }
+  /** GetAdditionalFinalDamageMultiplierMeleeAttack / RangeAttack */
+  finalDamageMultiplier(melee: boolean): number { return (melee ? this.finalDamageMultiplierMelee : this.finalDamageMultiplierRange).result(); }
+  /** GetAdditionalFinalDefenceMultiplier */
+  get finalDefenceMultiplierValue(): number { return this.finalDefenceMultiplier.result(); }
+  /** the AdditionalStat a ChangeStat buff behaviour (BUFF_BEHAVIOR_TYPE) changes; undefined: not ported */
+  statByBehavior(bbt: number): AdditionalStat | undefined {
+    switch (bbt) {
+      case 14: return this.accuracy;
+      case 15: return this.avoidance;
+      case 16: return this.criticalRate;
+      case 17: return this.criticalAttack;
+      case 18: return this.antiCriticalRate;
+      case 19: return this.criticalDefence;
+      case 29: return this.finalDamageMultiplierMelee;
+      case 30: return this.finalDamageMultiplierRange;
+      case 31: return this.finalDefenceMultiplier;
+      default: return undefined;
+    }
+  }
 }
 
 /** What the rolls need of a CX2GameUnit */

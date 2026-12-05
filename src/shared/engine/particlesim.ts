@@ -353,6 +353,8 @@ export class SequenceInstance {
   boundingRadius = 0;
   /** m_bReverseY (ARA_CHANGE_CLASS_FIRST), never set for world particles */
   reverseY = false;
+  /** SetTrace( b ): overrides the templet's TRACE (the hyper boost handles turn it on) */
+  traceOverride?: boolean;
   particles: Particle[] = [];
 
   constructor(readonly templet: ParticleSequence, readonly rolls: TempletRolls, readonly engine: ParticleEngine, readonly system: ParticleSystemId) {
@@ -371,6 +373,8 @@ export class SequenceInstance {
   }
 
   get layer(): number { return this.templet.layer; }
+  /** m_bTrace */
+  get trace(): boolean { return this.traceOverride ?? this.templet.trace; }
   get forceLayer(): boolean { return this.templet.forceLayer; }
 
   /** SetPosition (EQUIP_ATTACHED_PARTICLE_TRACE_TEST): bUpdateParticlePos moves the live particles along. */
@@ -394,7 +398,7 @@ export class SequenceInstance {
     if (this.latency > 0) { this.latency -= dt; return; }
     const t = this.templet;
     let gapPos: Vec3 = [0, 0, 0];
-    if (t.trace) {
+    if (this.trace) {
       gapPos = sub(this.position, this.oldPosition);
       this.oldPosition = [...this.position];
     }
@@ -417,7 +421,7 @@ export class SequenceInstance {
         for (const name of t.finalSeqNames) this.engine.create(this.system, name, p.pos, { cullCheck: true, nextFrame: true });
         continue;
       }
-      if (t.trace) {
+      if (this.trace) {
         p.pos = add(p.pos, gapPos);
         p.axisRotateDegree = [...this.axisAngleDegree];
       }
