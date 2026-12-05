@@ -14,9 +14,19 @@
  * SIN_MOVE_DATA, the crash-land / REFRESH_LAND_POS refresh against a land provider (default: a flat line
  * map at the effect's land height), SET_LAND_HEIGHT_ON_START, SetPos and SetUseDXMatrix for CX2EffectSet.
  *
- * Not ported (no damage manager / other units / line map): DAMAGE_DATA and DamageCheck (so no
- * HIT_PARTICLE / HIT_DAMAGE_EFFECT and the impact point stays (0,0,0)), LOCK_ON_DATA, BLACKHOLE_DATA,
- * FOLLOW_LINE, SOUND, AFTER_IMAGE, scale by unit, reserved (delayed) instances, parabolic instances.
+ * Hits (when the engine has `hitTargets` and the owner an `attacker`): DAMAGE_DATA is read from the
+ * templet with the instance's power rate (SetDamageDataFromLUA( ..., m_fPowerRate )); while the
+ * main mesh's animation time (global time with USE_GLOBAL_TIME) is in [ATTACK_TIME_START,
+ * ATTACK_TIME_END) DamageCheck -> EffectToUnit tests the mesh's attack boxes (XMeshInstance
+ * attackBoxes, from the drawer) against the targets' collision boxes, skipping the owner's team
+ * (unless ATTACK_ALL_TEAM), dead units and the hit list (HIT_GAP, decaying with RE_ATTACK); a hit
+ * runs the defender's DamageReact, then AttackResult: the owner's share (owner.effectHit: MP,
+ * stop time), SetHitParticle (HIT_PARTICLE at the impact point) and SetHitDamageEffect
+ * (HIT_DAMAGE_EFFECT). DAMAGE_DATA_CHANGE_TIME(_GLOBAL_TIME) switches to DAMAGE_DATA_NEXT
+ * (CLEAR_HIT_UNIT_ON_DAMAGE_DATA_CHANGE).
+ *
+ * Not ported (no line map): LOCK_ON_DATA, BLACKHOLE_DATA, FOLLOW_LINE, SOUND, AFTER_IMAGE, scale by
+ * unit, reserved (delayed) instances, parabolic instances; hits on other damage effects, reflect.
  */
 import type { Mat4, Vec3 } from "../render/math.ts";
 import { BillboardType } from "../formats/particle.ts";
@@ -27,6 +37,7 @@ import {
 } from "./damageeffects.ts";
 import type { ParticleEngine, SequenceInstance } from "./particlesim.ts";
 import type { XMeshEngine, XMeshInstance } from "./xmeshsim.ts";
+import { damageCheck, damageDataFromPlain, HitUnitList, type DamageData, type HitAttacker, type HitResult, type HitTarget } from "./npchit.ts";
 
 /** X2GameUnit.h LINE_RADIUS */
 export const LINE_RADIUS = 30;
@@ -38,6 +49,12 @@ export interface DamageEffectOwner {
   rotateDegree: Vec3;
   /** GetBonePos( name ): undefined when the frame does not exist (the game then gets (0,0,0)) */
   bonePos(name: string): Vec3 | undefined;
+  /** GetPos (the attacker position a defender's DamageReact sees; default: the effect's) */
+  pos?: Vec3;
+  /** what DamageCheck needs of the owner as the attacker (no attacker: the effect never hits) */
+  attacker?: { team: number; atkPhysic: number; atkMagic: number; level: number };
+  /** the owner's part of CEffect's AttackResult for one hit (MP, stop time, ...) */
+  effectHit?(effect: DamageEffect, data: DamageData, hit: HitResult): void;
 }
 
 /** CKTDGLineMap::GetLandPosition( pos, radius, &lineIndex ) */
@@ -60,6 +77,8 @@ export interface DamageEffectEngineOptions {
   land?: LandProvider;
   /** CX2GameUnit::GetRandomFloat ([0, 1)) */
   random?: () => number;
+  /** the units damage effects can hit (g_pX2Game's unit list); none: no DamageCheck */
+  hitTargets?: () => Iterable<HitTarget>;
 }
 
 export interface DamageEffectStats {
@@ -73,6 +92,8 @@ export interface DamageEffectStats {
   screens: number;
   /** SOUND entries reached (not played) */
   sounds: number;
+  /** DamageCheck hits */
+  hits: number;
 }
 
 interface ParticleInst {
@@ -118,8 +139,14 @@ export class DamageEffect {
   mainEffectAxisAngleDegree: Vec3 = [0, 0, 0];
   mainEffectPosition: Vec3 = [0, 0, 0];
   landPositionOnLineMap: Vec3 = [0, 0, 0];
-  /** m_DamageData.impactPoint (no damage check: never set) */
+  /** m_DamageData.impactPoint (the last hit's) */
   impactPoint: Vec3 = [0, 0, 0];
+  /** m_DamageData (undefined: the templet has no DAMAGE_DATA) */
+  damageData?: DamageData;
+  readonly hitList = new HitUnitList();
+  private damageDataChangeTime: number;
+  private damageDataChangeTimeGlobal: number;
+  hitCount = 0;
   passiveParticleScale: Vec3 = [1, 1, 1];
   dieDamageScale: Vec3 = [1, 1, 1];
   moveAngle: Vec3 = [0, 0, 0];
@@ -147,6 +174,9 @@ export class DamageEffect {
     this.moveAxisDegree = [...moveAxisDegree];
     this.landPos = landPos;
     const t = templet;
+    if (t.damageData) this.damageData = damageDataFromPlain(t.damageData, powerRate);
+    this.damageDataChangeTime = t.damageDataChangeTime;
+    this.damageDataChangeTimeGlobal = t.damageDataChangeTimeGlobalTime;
     const meshName = t.mainEffectNames[meshPlayerIndex] ?? "";
     const m = engine.xmeshes.create("gameMajor", meshName, this.pos, { angleDegree: this.angleDegree, moveAxisDegree: this.moveAxisDegree });
     if (!m) this.live = false;
@@ -242,8 +272,19 @@ export class DamageEffect {
       this.creates.splice(i--, 1);
     }
 
+    this.damageFrame(m, dt);
+
     m = this.liveMesh();
     if (!m || m.dyingByCrash) { this.die(); return; }
+
+    if (this.damageDataChangeTime !== -1 && m.skin?.eventTimer(this.damageDataChangeTime)) {
+      this.damageDataChangeTime = -1;
+      this.setDamageDataNext();
+    }
+    if (this.damageDataChangeTimeGlobal !== -1 && m.eventTimerGlobal(this.damageDataChangeTimeGlobal)) {
+      this.damageDataChangeTimeGlobal = -1;
+      this.setDamageDataNext();
+    }
 
     if (this.firstFrame) {
       const level = eng.effectLevel;
@@ -296,6 +337,58 @@ export class DamageEffect {
       m.landPosition = l.pos[1];
       this.landPositionOnLineMap = [...l.pos];
     }
+  }
+
+  /** the hit-list decay and the ATTACK_TIME window's DamageCheck */
+  private damageFrame(m: XMeshInstance, dt: number): void {
+    const dd = this.damageData;
+    if (!dd) return;
+    if (dd.reAttack) this.hitList.decay(dt);
+    const t = this.templet;
+    const time = t.useGlobalTime ? m.globalTime : (m.skin?.currTime ?? m.aniTime);
+    if (!(t.attackTime[0] <= time && t.attackTime[1] > time)) return;
+    const targets = this.engine.hitTargets, o = this.owner, a = o?.attacker;
+    if (!targets || !o || !a) return;
+    const boxes = m.attackBoxes?.();
+    if (!boxes || !boxes.length) return;
+    const attacker: HitAttacker = {
+      team: a.team, pos: o.pos ?? [...m.matPos], right: o.isRight, atkPhysic: a.atkPhysic, atkMagic: a.atkMagic, level: a.level,
+      attackBoxes: () => boxes,
+    };
+    for (const h of damageCheck(attacker, dd, this.hitList, targets())) this.attackResult(dd, h);
+  }
+
+  /** CEffect::AttackResult for one hit: the owner's part, SetHitParticle, SetHitDamageEffect */
+  private attackResult(dd: DamageData, h: HitResult): void {
+    const eng = this.engine;
+    this.impactPoint = [...h.impact];
+    this.hitCount++;
+    eng.stats.hits++;
+    this.owner?.effectHit?.(this, dd, h);
+    const m = this.liveMesh();
+    for (const d of this.templet.hitParticles) {
+      if (d.showLevel < eng.effectLevel) continue;
+      const seq = eng.particles.create("gameMajor", d.particleName, [...h.impact], { triggerCount: d.triggerCount, triggerTime: d.triggerTime });
+      if (!seq) { eng.stats.missing.add(`particle/${d.particleName}`); continue; }
+      eng.stats.particles++;
+      seq.landPosition = this.landPos;
+      if (d.applyRotate && m) { const r = add3(m.matrixRotateDegree(), d.rotateDegree); seq.axisAngleDegree = [...r]; seq.addRotate = [...r]; }
+      seq.scaleFactor = [...d.scale];
+    }
+    if (!this.owner) return;
+    for (const d of this.templet.hitDamageEffects) {
+      const axis: Vec3 = d.applyRotate && m ? m.matrixRotateDegree() : [...d.rotateDegree];
+      const pos = d.applyRotatedOffset && m ? rotatedOffset(h.impact, m.dirVec(), d.offset) : add3(h.impact, d.offset);
+      const e = eng.create(this.owner, d.damageEffectName, this.powerRate, pos, axis, axis, this.landPos);
+      if (e) eng.stats.children++;
+    }
+  }
+
+  /** SetDamageDataNext: DAMAGE_DATA_NEXT replaces the data (the hit list is kept unless CLEAR_HIT_UNIT_ON_DAMAGE_DATA_CHANGE) */
+  private setDamageDataNext(): void {
+    if (!this.templet.damageDataNext) return;
+    this.damageData = damageDataFromPlain(this.templet.damageDataNext, this.powerRate);
+    if (this.templet.clearHitUnitOnDamageDataChange) this.hitList.clear();
   }
 
   /** the "mesh gone or crashed" branch: die effects, PlayEnd, handle invalid, m_bLive = false */
@@ -497,7 +590,7 @@ export function applyDamageShake(cam: CameraShake, c: DamageCameraData): void {
 /** CX2DamageEffect (the manager X2Game owns) */
 export class DamageEffectEngine {
   readonly live: DamageEffect[] = [];
-  readonly stats: DamageEffectStats = { created: 0, failed: 0, missing: new Set(), particles: 0, children: 0, shakes: 0, screens: 0, sounds: 0 };
+  readonly stats: DamageEffectStats = { created: 0, failed: 0, missing: new Set(), particles: 0, children: 0, shakes: 0, screens: 0, sounds: 0, hits: 0 };
   readonly camera: CameraShake;
   readonly dynamicCamera: boolean;
   readonly effectLevel: OptionLevel;
@@ -506,6 +599,7 @@ export class DamageEffectEngine {
   readonly clearScreen?: (count: number, color: [number, number, number, number]) => void;
   readonly land: LandProvider;
   readonly random: () => number;
+  hitTargets?: () => Iterable<HitTarget>;
   private inLoop = false;
 
   constructor(
@@ -522,6 +616,7 @@ export class DamageEffectEngine {
     this.clearScreen = o.clearScreen;
     this.land = o.land ?? flatLand;
     this.random = o.random ?? Math.random;
+    this.hitTargets = o.hitTargets;
   }
 
   /** CreateInstance (not reserved): undefined without a templet or a main mesh */

@@ -22,9 +22,25 @@
  *
  * `damageReact` is CX2GUUser::DamageReact + DamageReactStateChange (no guard / revenge / buffs).
  *
- * Not simulated: skills (A S D C Q W E R, hyper mode), the way of the sword gauge, MP / soul
- * gain effects, pushing other units, climbing / wall landing, riding, emotions, the camera, slash
- * traces and the user's effect sets. GetEnableDash() is true and the speed rates are 1.
+ * Skills (skills.ts): four slots A S D C with a skill id, level and cool time left.
+ * SpecialAttackEventProcess (CommonSpecialAttackEventProcess + CX2GUElsword_SwordMan's) runs from
+ * the states that call it in the client (WAIT / WALK / JUMP_READY / JUMP_LANDING / DASH / DASH_END /
+ * the landings on the ground, JUMP_UP / JUMP_DOWN / DASH_JUMP as ASUT_AIR, SKILL_CANCEL_AFTER in
+ * the combos and skills): the first pressed slot key (oneA > oneS > oneD > oneC), at most once a
+ * frame; CheckSkillUseCondition, cool time left > 0 or MP < the level's consumption fail; else MP
+ * is spent, the cool time starts and the slot's state begins with the level's power rate
+ * (m_NowStateData.m_fPowerRate: the state's DAMAGE_DATA rates and the damage effects of its effect
+ * sets are multiplied by it). Cool times tick every frame. The skill states ported are
+ * CX2GUElsword_SwordMan's MEGA_SLASH, FLAME_GEYSER, ASSAULT_SLASH, FATAL_FURY, KICK and SWORD_WAVE
+ * (their FrameMove particles / effect sets / damage changes, EventProcess endings and skip points).
+ * A state's EFFECT_SET_LIST(_EX) sets play through `hooks.playEffectSet` (CommonFrameMove_EffectSet)
+ * and are stopped by their delete conditions (state end, damage react, die) and the
+ * DELETE_EFFECT_SET_ON_* flags; STOP_OTHER_UNIT stops the other team's units near the user.
+ *
+ * Not simulated: hyper mode (the _HYPER states), the Q W E R slots, the way of the sword gauge,
+ * MP / soul gain effects, pushing other units, climbing / wall landing, riding, emotions, the
+ * camera (cut-ins, crash cameras), slash traces / after images and the other skills.
+ * GetEnableDash() is true and the speed rates are 1.
  */
 import { LineType, type LineData, type LineMap, type Vec3 } from "./linemap.ts";
 import { LineQuery } from "./linequery.ts";
@@ -36,7 +52,11 @@ import { XSkinAnim } from "./xmeshsim.ts";
 import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
 import type { Clip } from "../render/model.ts";
-import type { UserScript, UserSoundPlay, UserState } from "./userstates.ts";
+import { UserEffectSetDelete, type UserScript, type UserSoundPlay, type UserState } from "./userstates.ts";
+import {
+  checkSkillUseCondition, ELSWORD_SKILL_STATES, skillAbility, skillCoolTime, skillMP, skillPowerRate, SkillUseType,
+  type SkillData,
+} from "./skills.ts";
 
 const R = 30; // LINE_RADIUS
 const DOWN_STEP = R * 1.5;
@@ -44,15 +64,17 @@ const DOWN_STEP = R * 1.5;
 export const DOUBLE_KEY_TIME = 0.4;
 const PLAY_TYPE: Record<XAnimPlayType, AniPlayType> = { [XAnimPlayType.XAP_LOOP]: "XAP_LOOP", [XAnimPlayType.XAP_ONE]: "XAP_ONE", [XAnimPlayType.XAP_ONE_WAIT]: "XAP_ONE_WAIT" };
 
-export type UserKey = "left" | "right" | "up" | "down" | "z" | "x" | "c";
-export const USER_KEYS: readonly UserKey[] = ["left", "right", "up", "down", "z", "x", "c"];
+export type UserKey = "left" | "right" | "up" | "down" | "z" | "x" | "a" | "s" | "d" | "c";
+export const USER_KEYS: readonly UserKey[] = ["left", "right", "up", "down", "z", "x", "a", "s", "d", "c"];
+/** the skill slot keys, slot 0..3 */
+export const SKILL_KEYS: readonly UserKey[] = ["a", "s", "d", "c"];
 
 /** m_InputData for one key */
 export interface KeyInput { one: boolean; pure: boolean; oneDouble: boolean; pureDouble: boolean }
 export type UserInputData = Record<UserKey, KeyInput>;
 
 const noKey = (): KeyInput => ({ one: false, pure: false, oneDouble: false, pureDouble: false });
-const emptyInput = (): UserInputData => ({ left: noKey(), right: noKey(), up: noKey(), down: noKey(), z: noKey(), x: noKey(), c: noKey() });
+const emptyInput = (): UserInputData => Object.fromEntries(USER_KEYS.map((k) => [k, noKey()])) as UserInputData;
 
 /** CKTDIDevice's per-key state: edges, holds and the double-press window. */
 class KeyTrack {
@@ -82,7 +104,58 @@ export interface UserSimHooks {
   attackResult?(user: UserSim, hit: HitResult): void;
   /** after DamageReact took HP */
   damaged?(user: UserSim, hit: DamageHit, react: ReactType, damage: number): void;
+  /**
+   * CX2EffectSet::PlayEffectSet( name, this, NULL, hyper, powerRate, lifeTime, ..., custom position )
+   * for the user; the returned handle comes back to stopEffectSet.
+   */
+  playEffectSet?(user: UserSim, name: string, o: UserEffectSetPlay): unknown;
+  stopEffectSet?(handle: unknown): void;
+  /** Major / MinorParticle CreateSequence( this, name, pos ) (+ PlaySequenceByTriggerCount's emit rate / count) */
+  createParticle?(user: UserSim, name: string, pos: Vec3, o: UserParticlePlay): unknown;
+  /** SetPosition / SetAxisAngle (+ SetAddRotate) on a particle from createParticle */
+  moveParticle?(handle: unknown, pos: Vec3, rotateDegree: Vec3): void;
+  /** Major / MinorXMeshPlayer CreateInstance( this, name, pos, rotate, rotate ) */
+  createXMesh?(user: UserSim, name: string, pos: Vec3, rotateDegree: Vec3, major: boolean): unknown;
+  moveXMesh?(handle: unknown, pos: Vec3, rotateDegree: Vec3): void;
+  /** GetWeaponBonePos( 0, name, 0 ): a frame of the weapon (TRACE_START0 / TRACE_END0) in world space */
+  weaponBonePos?(user: UserSim, name: string): Vec3 | undefined;
+  /** CX2Game::StopOtherUnit( this, stopTime, pos, distance ): units of other teams nearer than `distance` stop */
+  stopOtherUnit?(user: UserSim, stopTime: number, distance: number): void;
 }
+
+export interface UserEffectSetPlay {
+  hyper: boolean;
+  /** GetPowerRate() of the state that plays it */
+  powerRate: number;
+  lifeTime: number;
+  useAnimationTiming: boolean;
+  /** the custom-position form (bUseCustomPos, vPos, vRotate, vDir) */
+  custom?: { position: Vec3; rotateDegree: Vec3; dirVector: Vec3 };
+}
+
+export interface UserParticlePlay {
+  major: boolean;
+  rotateDegree?: Vec3;
+  /** SetAddRotate( rotation ) as well */
+  addRotate?: boolean;
+  minEmitRate?: number;
+  maxEmitRate?: number;
+  triggerCount?: number;
+  landPosition?: number;
+}
+
+/** CX2UserSkillTree::SkillSlotData */
+/** the effect sets / particles / mesh players the state functions create by name (for preloading, usereffects.ts userEffectRefs) */
+export const USER_EFFECT_NAMES: readonly string[] = [
+  "GroundShockWaveBlue", "ImpactTickBlue", "AssualtSlashRingBlue", "AssualtSlashDust",
+  "FatalFury01", "FatalFury02", "FireDamageImpactSlashRed", "GroundShockWave",
+  "EffectSet_ELSWORD_MEGA_SLASH", "EffectSet_ELSWORD_FLAME_GEYSER",
+];
+
+export interface UserSkillSlot { id: number; level: number; coolTimeLeft: number }
+
+/** the skill tables a UserSim needs (skills.ts SkillData or its JSON) */
+export type UserSkillTables = Pick<SkillData, "templets" | "powerRates">;
 
 export interface UserSimOptions {
   pos: Vec3;
@@ -101,9 +174,11 @@ export interface UserSimOptions {
   /** attack boxes off at the start (CX2GUElsword_SwordMan::Init: Rfoot, Lfoot, Lhand2) */
   disabledAttackBoxes?: string[];
   name?: string;
+  /** the skill tables and the A S D C slots (skill ids, or { id, level }; level defaults to 1) */
+  skills?: { tables: UserSkillTables; slots: readonly (number | { id: number; level?: number } | undefined)[]; states?: Readonly<Record<number, string>> };
 }
 
-export interface UserSimLogEntry { time: number; kind: "state" | "hit" | "sound"; text: string }
+export interface UserSimLogEntry { time: number; kind: "state" | "hit" | "sound" | "skill" | "effect"; text: string }
 
 interface StateFns {
   start?(): void;
@@ -129,6 +204,8 @@ const S = {
   DASH_Z1: "ESSI_DASH_COMBO_Z1", DASH_Z2: "ESSI_DASH_COMBO_Z2", DASH_X: "ESSI_DASH_ATTACK_X", JUMP_Z: "ESSI_JUMP_ATTACK_Z", JUMP_X: "ESSI_JUMP_ATTACK_X",
   DJ_Z1: "ESSI_DASH_JUMP_COMBO_Z1", DJ_Z2: "ESSI_DASH_JUMP_COMBO_Z2", DJ_Z3: "ESSI_DASH_JUMP_COMBO_Z3", DJ_Z3_LANDING: "ESSI_DASH_JUMP_COMBO_Z3_LANDING",
   DJ_X1: "ESSI_DASH_JUMP_COMBO_X1", DJ_X2: "ESSI_DASH_JUMP_COMBO_X2", DJ_X2_LANDING: "ESSI_DASH_JUMP_COMBO_X2_LANDING",
+  MEGA_SLASH: "ESSI_SI1_ES_MEGA_SLASH", FLAME_GEYSER: "ESSI_SI2_ES_FLAME_GEYSER", ASSAULT_SLASH: "ESSI_SI1_ES_ASSAULT_SLASH",
+  FATAL_FURY: "ESSI_SI2_ES_FATAL_FURY", KICK: "ESSI_SI_A_ES_KICK", SWORD_WAVE: "ESSI_A_ES_SWORD_WAVE",
 } as const;
 export const USER_STATE = S;
 
@@ -173,7 +250,7 @@ export class UserSim {
   private readonly held = new Set<UserKey>();
   /** keys pressed since the last frame (a tap shorter than a frame still counts once) */
   private readonly tapped = new Set<UserKey>();
-  private readonly tracks: Record<UserKey, KeyTrack> = { left: new KeyTrack(), right: new KeyTrack(), up: new KeyTrack(), down: new KeyTrack(), z: new KeyTrack(), x: new KeyTrack(), c: new KeyTrack() };
+  private readonly tracks = Object.fromEntries(USER_KEYS.map((k) => [k, new KeyTrack()])) as Record<UserKey, KeyTrack>;
 
   /** stateParam.bEventFlagList */
   readonly flags: boolean[] = new Array(10).fill(false);
@@ -218,6 +295,28 @@ export class UserSim {
   hittedCount = 0;
   lastDamage?: { time: number; react: ReactType; damage: number };
 
+  // --- skills ---
+  skillTables?: UserSkillTables;
+  skillStates: Readonly<Record<number, string>> = ELSWORD_SKILL_STATES;
+  /** the A S D C slots */
+  readonly slots: (UserSkillSlot | undefined)[] = [undefined, undefined, undefined, undefined];
+  /** m_NowStateData.m_fPowerRate of the skill states (others: 1) */
+  private readonly statePowerRate = new Map<string, number>();
+  private readonly stateSkill = new Map<string, number>();
+  /** m_bSpecialAttackEventProcessedAtThisFrame */
+  private specialAttackDone = false;
+  /** the skill whose state is running (undefined in other states) */
+  get nowSkill(): number | undefined { return this.stateSkill.get(this.nowState); }
+  /** CX2GUUser::GetPowerRate */
+  get powerRate(): number { return this.statePowerRate.get(this.nowState) ?? 1; }
+  usedSkills = 0;
+  /** the last refusal (cool time / MP), for the HUD */
+  lastSkillFail?: { time: number; slot: number; reason: "cool" | "mp" | "condition" };
+  // the state's effect sets (CommonFrameMove_EffectSet) and the skills' own particles / meshes
+  private effectProgress = 0;
+  private readonly liveEffectSets: { handle: unknown; conds: number[]; state: string }[] = [];
+  private readonly stateHandles: { handle: unknown; kind: "particle" | "xmesh"; follow?: "tip" | "pos" }[] = [];
+
   private readonly fns: Record<string, StateFns>;
 
   constructor(readonly script: UserScript, lineMap: LineMap | LineQuery, clips: Clip[], opt: UserSimOptions) {
@@ -243,6 +342,7 @@ export class UserSim {
     this.nowMP = opt.mp ?? 0;
     this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 1000, atkMagic: 1000, defPhysic: 300, defMagic: 300 };
     for (const n of opt.disabledAttackBoxes ?? ["Rfoot", "Lfoot", "Lhand2"]) this.attackBoxEnabled.set(n, false);
+    if (opt.skills) this.setSkills(opt.skills.tables, opt.skills.slots, opt.skills.states);
     this.fns = this.defineStates();
     this.pendingState = opt.startState ?? S.START;
   }
@@ -276,7 +376,7 @@ export class UserSim {
     for (const k of USER_KEYS) inp[k] = this.tracks[k].update(this.held.has(k) || this.tapped.has(k), dt);
     this.tapped.clear();
     if (this.canNotInputTime > 0) for (const k of USER_KEYS) inp[k] = noKey();
-    if (this.canNotAttackTime > 0) { inp.z = noKey(); inp.x = noKey(); inp.c = noKey(); }
+    if (this.canNotAttackTime > 0) { inp.z = noKey(); inp.x = noKey(); }
     if (this.canNotJumpTime > 0) inp.up = noKey();
     this.input = inp;
   }
@@ -309,6 +409,9 @@ export class UserSim {
     this.frame++;
     // the input device keeps running while the unit is gone (no stale taps after a revive)
     this.setInputData(dt);
+    this.specialAttackDone = false;
+    // CX2UserSkillTree's cool times
+    for (const sl of this.slots) if (sl && sl.coolTimeLeft > 0) sl.coolTimeLeft = Math.max(0, sl.coolTimeLeft - dt);
     if (this.gameState === GUSI_DIE) return;
     if (this.stopTime > 0) {
       this.stopTime = Math.max(0, this.stopTime - dt);
@@ -359,6 +462,9 @@ export class UserSim {
     this.superArmor = st.superArmor;
     // SetDamageDataFromLUA( "DAMAGE_DATA" ), bHit
     this.damageData = st.damageData ? structuredClone(st.damageData) : defaultDamageData();
+    const pr = this.powerRate;
+    this.damageData.damage = { physic: this.damageData.damage.physic * pr, magic: this.damageData.damage.magic * pr };
+    this.effectProgress = 0;
     this.hitList.clear();
     for (const n of this.damageData.enableAttackBox) this.attackBoxEnabled.set(n, true);
     for (const n of this.damageData.disableAttackBox) this.attackBoxEnabled.set(n, false);
@@ -375,6 +481,8 @@ export class UserSim {
     for (const n of st.disableAttackBox) this.attackBoxEnabled.set(n, true);
     if (st.flipDirEnd) this.setRight(!this.right);
     this.anim.applyMotionOffset = true;
+    this.deleteEffectSets((e) => st.deleteEffectSetOnStateEnd && e.state === st.name, UserEffectSetDelete.ESDC_STATE_END);
+    this.stateHandles.length = 0;
   }
 
   private commonFrameMoveFuture(): void {
@@ -414,6 +522,20 @@ export class UserSim {
         this.hooks.playSound?.(s);
       }
     }
+    // CommonFrameMove_EffectSet
+    while (this.effectProgress < st.effectSets.length) {
+      const es = st.effectSets[this.effectProgress]!;
+      if (!(es.start === 0 || at >= es.start)) break;
+      this.effectProgress++;
+      const h = this.playEffectSet(es.name, undefined, es.start === 0);
+      if (h !== undefined) this.liveEffectSets.push({ handle: h, conds: es.deleteConditions, state: st.name });
+    }
+    // STOP_OTHER_UNIT (dungeon: half the time within 800, the whole time within 700)
+    for (const so of st.stopOtherUnit) {
+      if (!this.anim.eventTimerOneshot(so.time)) continue;
+      this.hooks.stopOtherUnit?.(this, so.stopTime / 2, 800);
+      this.hooks.stopOtherUnit?.(this, so.stopTime, 700);
+    }
     if (this.damageData.reAttack) this.hitList.decay(dt);
     // ATTACK_TIME windows (CommonFrameMove_AttackTime): DamageCheck -> bHit
     for (const w of st.attackTimes) if (at > w.start && at < w.end) this.attackCheck();
@@ -438,6 +560,18 @@ export class UserSim {
       this.note("hit", `hit ${ReactType[h.react]}`);
       this.hooks.attackResult?.(this, h);
     }
+  }
+
+  /**
+   * CEffect::AttackResult's owner part for one of the user's damage effects: the MP per hit
+   * (UpNowMpPerHitOthersWithDamageEffect: HIT_ADD_MP), the hit stop and the hit count.
+   */
+  effectAttackResult(data: DamageData, h: HitResult): void {
+    if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) return;
+    this.nowMP = Math.min(this.maxMP, this.nowMP + data.hitAddMP);
+    this.stopTime = data.stopTimeAtt;
+    if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
+    this.note("hit", `effect hit ${ReactType[h.react]}`);
   }
 
   isSuperArmor(): boolean { return this.superArmor; }
@@ -472,6 +606,10 @@ export class UserSim {
       this.lastDamage = { time: this.time, react, damage };
     }
     if (!sa) this.damageReactStateChange(d, react, front);
+    if (!sa && react !== ReactType.NO_DAMAGE && react !== ReactType.DUMMY_DAMAGE && react !== ReactType.SENSOR) {
+      const name = this.nowState, flag = !!this.state?.deleteEffectSetOnDamageReact;
+      this.deleteEffectSets((e) => flag && e.state === name, UserEffectSetDelete.ESDC_DAMAGE_REACT);
+    }
     this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)} (HP ${this.nowHP.toFixed(0)})`);
     this.hooks.damaged?.(this, hit, react, damage);
     return react;
@@ -646,8 +784,22 @@ export class UserSim {
   private downJump(to: string = S.JUMP_DOWN): void { this.stateChange(to); this.pos[1] -= DOWN_STEP; }
   private z1Ok(): boolean { return this.i.z.one && (this.reAttackZ1Right !== this.right || this.reAttackZ1Time <= 0); }
   private arrowsHeld(): boolean { const i = this.i; return i.up.pure || i.down.pure || i.left.pure || i.right.pure; }
-  /** ELSE_IF_KEY_PRESSED_AT_SKIP_POINT_C (arrows; the skill keys are not simulated) / _ZXC */
-  private skipC(): boolean { return this.arrowsHeld() || this.i.c.pure; }
+  /** ELSE_IF_KEY_PRESSED_AT_SKIP_POINT_C (arrows, A S D C; Q W E R are not simulated) / _ZXC */
+  private skipC(): boolean { const i = this.i; return this.arrowsHeld() || i.a.pure || i.s.pure || i.d.pure || i.c.pure; }
+  /** SKILL_CANCEL_AFTER( t ) */
+  private skillCancel(t: number): boolean { return t >= 0 && this.t > t && this.specialAttack(); }
+  /** WALK_CANCEL_AFTER( t ) */
+  private walkCancel(t: number): boolean {
+    if (!(t >= 0 && this.t > t && (this.i.right.pure || this.i.left.pure))) return false;
+    this.stateChange(S.WAIT);
+    return true;
+  }
+  /** DASH_CANCEL_AFTER( t ) */
+  private dashCancel(t: number): boolean {
+    if (!(t >= 0 && this.t > t && (this.i.right.pureDouble || this.i.left.pureDouble))) return false;
+    this.dashIfPossible();
+    return true;
+  }
   private skipZXC(): boolean { return this.skipC() || this.i.z.pure || this.i.x.pure; }
   private facingHeld(): boolean { return (this.i.right.pure && this.right) || (this.i.left.pure && !this.right); }
   private oppositeHeld(): boolean { return (this.i.left.pure && this.right) || (this.i.right.pure && !this.right); }
@@ -672,6 +824,7 @@ export class UserSim {
     const i = this.i;
     if (this.z1Ok()) this.stateChange(S.Z1);
     else if (i.x.one) this.stateChange(S.X1);
+    else if (this.specialAttack()) { /* */ }
     else if (o.dash && (i.right.pureDouble || i.left.pureDouble)) this.dashIfPossible();
     else if (o.walkStop && !i.right.pure && !i.left.pure) this.stateChange(S.WAIT);
     else if (!o.walkStop && (i.right.pure || i.left.pure)) this.stateChange(S.WALK);
@@ -688,6 +841,7 @@ export class UserSim {
     if (this.fall()) return;
     if (this.z1Ok()) this.stateChange(early ? S.DASH_Z1 : S.Z1);
     else if (i.x.one) this.stateChange(early ? S.DASH_X : S.X1);
+    else if (this.specialAttack()) { /* */ }
     else if (i.right.pureDouble || i.left.pureDouble) this.dashIfPossible();
     else if ((i.right.one && this.right) || (i.left.one && !this.right)) this.dashIfPossible();
     else if (i.right.pure || i.left.pure) this.stateChange(S.WALK);
@@ -704,6 +858,7 @@ export class UserSim {
     else if (this.t > this.anim.maxAnimationTime / 6) {
       if (i.z.one) this.stateChange(S.Z1);
       else if (i.x.one) this.stateChange(S.X1);
+      else if (this.specialAttack()) { /* */ }
       else if (i.right.pure || i.left.pure) this.stateChange(S.WALK);
       else if (i.up.pure) this.stateChange(S.JUMP_READY);
       else if (i.down.one && this.canDownHere()) this.downJump();
@@ -774,6 +929,7 @@ export class UserSim {
           if (this.fall()) { /* */ }
           else if (i.z.one) { this.stateChange(S.JUMP_Z); this.speed.y = this.script.physic.jumpSpeed; }
           else if (i.x.one) { this.stateChange(S.JUMP_X); this.speed.y = this.script.physic.jumpSpeed; }
+          else if (this.specialAttack()) { /* */ }
           else if (this.animEnd || i.right.pure || i.left.pure) { this.stateChange(S.JUMP_UP); this.speed.y = this.script.physic.jumpSpeed; }
           ce();
         },
@@ -783,6 +939,7 @@ export class UserSim {
         eventProcess: () => {
           const i = this.i;
           if (i.left.pureDouble || i.right.pureDouble) this.stateChange(S.DASH_JUMP);
+          else if (this.specialAttack(SkillUseType.ASUT_AIR)) { /* */ }
           else if (i.z.one) this.stateChange(S.JUMP_Z);
           else if (i.x.one) this.stateChange(S.JUMP_X);
           else if (this.speed.y <= 0) this.stateChange(S.JUMP_DOWN);
@@ -795,6 +952,7 @@ export class UserSim {
           const i = this.i;
           if (this.footOnLine) this.stateChange(S.JUMP_LANDING);
           else if (i.left.pureDouble || i.right.pureDouble) this.stateChange(S.DASH_JUMP);
+          else if (this.specialAttack(SkillUseType.ASUT_AIR)) { /* */ }
           else if (i.z.one) this.stateChange(S.JUMP_Z);
           else if (i.x.one) this.stateChange(S.JUMP_X);
           else if (this.speed.y > 0) this.stateChange(S.JUMP_UP);
@@ -820,6 +978,7 @@ export class UserSim {
           if (this.fall(S.DASH_JUMP)) { /* */ }
           else if (i.z.one) this.stateChange(S.DASH_Z1);
           else if (i.x.one) this.stateChange(S.DASH_X);
+          else if (this.specialAttack()) { /* */ }
           else if (i.up.one) { this.stateChange(S.DASH_JUMP); this.speed.y = this.script.physic.dashJumpSpeed; }
           else if (!i.right.pure && !i.left.pure) this.stateChange(S.DASH_END);
           else if (i.right.pure && i.left.pure) this.stateChange(S.DASH_END);
@@ -839,7 +998,8 @@ export class UserSim {
             else if (this.downForce) { this.stateChange(S.POWER_LANDING); this.downForce = false; }
             else if (i.right.pure || i.left.pure) this.dashIfPossible();
             else { this.stateChange(S.DASH_JUMP_LANDING); this.downForce = false; }
-          } else if (i.z.one) this.stateChange(S.DJ_Z1);
+          } else if (this.specialAttack(SkillUseType.ASUT_AIR)) { /* */ }
+          else if (i.z.one) this.stateChange(S.DJ_Z1);
           else if (i.x.one && this.reDashJumpXTime <= 0) this.stateChange(S.DJ_X1);
           else if (this.oppositeHeld()) {
             if (this.speed.y > ph.jumpSpeed) this.speed.y = ph.jumpSpeed;
@@ -861,6 +1021,7 @@ export class UserSim {
           const i = this.i;
           if (this.oppositeHeld()) this.flags[0] = false;
           if (this.fall()) { /* */ }
+          else if (this.skillCancel(0.01)) { /* */ }
           else if (this.flags[0] && this.t > 0.27) { this.stateChange(S.Z2); this.flags[0] = false; }
           else if (i.z.one && this.t <= 0.27) this.flags[0] = true;
           else if (i.z.one && this.t > 0.27 && this.t <= 0.4) { this.stateChange(S.Z2); this.flags[0] = false; }
@@ -886,6 +1047,7 @@ export class UserSim {
           this.cancelOnDirChange(3);
           if (this.fall()) { /* */ }
           else if (i.right.pureDouble || i.left.pureDouble) this.dashIfPossible();
+          else if (this.skillCancel(0.01)) { /* */ }
           else if (this.onEpt(0, 0, i.z.one, S.Z4, [0.2, 0.5, 0.33])) { /* */ }
           else if (this.onEpt(1, 1, i.x.one, S.Z4a, [0.2, 0.5, 0.33])) { /* */ }
           else if (this.animEnd) this.stateChange(S.WAIT);
@@ -1043,6 +1205,88 @@ export class UserSim {
       [S.AIR_FLY_B]: { eventProcess: () => { if (this.footOnLine) this.stateChange(S.DOWN_F); ce(); } },
       [S.DIE_F]: { start: () => this.dieStart(), eventProcess: () => { /* no CommonEventProcess */ }, frameMove: () => this.dieFrameMove() },
       [S.DIE_B]: { start: () => this.dieStart(), eventProcess: () => { /* */ }, frameMove: () => this.dieFrameMove() },
+      // --- the skills (CX2GUElsword_SwordMan ESSI_SI*_ES_* / ESSI_A_ES_*) ---
+      [S.MEGA_SLASH]: {
+        frameMoveFuture: () => { if (this.anim.eventTimerOneshot(0.5)) this.speed.x = this.dash; },
+        frameMove: () => { if (this.anim.eventTimerOneshot(0.1)) this.playEffectSet("EffectSet_ELSWORD_MEGA_SLASH"); },
+        eventProcess: () => { this.endToWaitOrFall(); ce(); },
+      },
+      [S.FLAME_GEYSER]: {
+        frameMove: () => {
+          if (!this.anim.eventTimerOneshot(0.7666)) return;
+          // the weapon's TRACE_START0, 50 back along the line
+          const tip = this.weaponBonePos("TRACE_START0"), d = this.dirVector, k = this.right ? -50 : 50;
+          const pos: Vec3 = [tip[0] + d[0] * k, tip[1] + d[1] * k, tip[2] + d[2] * k];
+          this.particle("GroundShockWaveBlue", pos, { major: false, minEmitRate: 10, maxEmitRate: 20, triggerCount: 2 });
+          this.particle("ImpactTickBlue", pos, { major: false, minEmitRate: 200, maxEmitRate: 200, triggerCount: 20, landPosition: this.landPos[1] });
+          this.playEffectSet("EffectSet_ELSWORD_FLAME_GEYSER", { position: pos, rotateDegree: [...this.dirDegree], dirVector: [...this.dirVector] });
+        },
+        eventProcess: () => { this.endToWaitOrFall(); ce(); },
+      },
+      [S.ASSAULT_SLASH]: {
+        frameMove: () => {
+          if (this.anim.eventTimerOneshot(0.37)) {
+            this.particle("AssualtSlashRingBlue", this.weaponBonePos("TRACE_START0"), { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "tip");
+            this.particle("AssualtSlashDust", [...this.pos], { major: false, rotateDegree: [...this.dirDegree], addRotate: true }, "pos");
+          }
+          this.moveStateHandles();
+          if (this.t > 0.4) this.damageData.reactType = ReactType.DOWN;
+        },
+        eventProcess: () => {
+          if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
+          else if (this.skipZXC()) { if (this.t > 1.1) this.stateChange(S.WAIT); }
+          ce();
+        },
+      },
+      [S.FATAL_FURY]: {
+        frameMove: () => {
+          const a = this.anim;
+          if (a.eventTimerOneshot(0.35)) this.hitList.clear();
+          if (a.eventTimerOneshot(0.7)) this.fatalFuryImpact([...this.pos]);
+          if (a.eventTimerOneshot(0.95)) this.hitList.clear();
+          if (a.eventTimerOneshot(1.5)) this.fatalFuryImpact(this.bladePoint(70));
+          if (a.eventTimerOneshot(1.54)) this.hitList.clear();
+          if (a.eventTimerOneshot(2.2)) this.fatalFuryImpact(this.bladePoint(20));
+          if (a.eventTimerOneshot(2.3)) {
+            this.hitList.clear();
+            this.damageData.reactType = ReactType.DOWN;
+            this.damageData.backSpeed.x = this.dash * 1.5;
+          }
+          if (a.eventTimerOneshot(3.0)) {
+            const h = this.hooks.createXMesh?.(this, "FatalFury01", [...this.pos], [...this.dirDegree], false);
+            if (h !== undefined) this.stateHandles.push({ handle: h, kind: "xmesh", follow: "pos" });
+          }
+          this.moveStateHandles();
+        },
+        eventProcess: () => {
+          if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
+          else if (this.skipZXC()) { if (this.t > 4.0) this.stateChange(S.WAIT); }
+          ce();
+        },
+      },
+      [S.KICK]: {
+        start: () => {
+          const id = this.nowSkill, t = id !== undefined ? this.skillTables?.templets[id] : undefined;
+          const sl = this.slots.find((x) => x?.id === id);
+          if (t) this.damageData.forceDown = -skillAbility(t, "SA_FORCE_DOWN_ABS", Math.max(1, sl?.level ?? 1));
+        },
+        eventProcess: () => {
+          if (this.fall()) { /* */ }
+          else if (this.animEnd) this.stateChange(S.WAIT);
+          else if (this.skipC()) { if (this.t > 0.5) this.stateChange(S.WAIT); }
+          ce();
+        },
+      },
+      [S.SWORD_WAVE]: {
+        eventProcess: () => {
+          const st = this.state!;
+          if (this.animEnd) this.stateChange(this.footOnLine ? S.WAIT : S.JUMP_DOWN);
+          else if (this.dashCancel(st.dashCancelAfter)) { /* */ }
+          else if (this.walkCancel(st.walkCancelAfter)) { /* */ }
+          else if (this.skillCancel(st.skillCancelAfter)) { /* */ }
+          ce();
+        },
+      },
     };
     return fns;
   }
@@ -1073,13 +1317,135 @@ export class UserSim {
     this.commonEventProcess();
   }
 
-  private dieStart(): void { this.anim.setPlaySpeed(0.5); }
+  private dieStart(): void {
+    this.anim.setPlaySpeed(0.5);
+    this.deleteEffectSets((e) => !!this.script.states[e.state]?.deleteEffectSetOnDie, UserEffectSetDelete.ESDC_DIE);
+  }
 
   /** DieFrameMove: after the motion, alpha -= 1.5 / s, then hidden (GUSI_DIE) */
   private dieFrameMove(): void {
     if (!this.anim.animEnd) return;
     if (this.alpha > 0) this.alpha -= 1.5 * this.dt;
     else if (this.show) { this.show = false; this.gameState = GUSI_DIE; }
+  }
+
+  // -------------------------------------------------------------------------
+  // skills
+
+  /** equip the slots (CX2UserSkillTree::SetSkillSlot): ids or { id, level }; cool times restart at 0 */
+  setSkills(tables: UserSkillTables, slots: readonly (number | { id: number; level?: number } | undefined)[], states: Readonly<Record<number, string>> = ELSWORD_SKILL_STATES): void {
+    this.skillTables = tables;
+    this.skillStates = states;
+    this.statePowerRate.clear();
+    this.stateSkill.clear();
+    for (let k = 0; k < 4; k++) {
+      const v = slots[k];
+      const id = typeof v === "number" ? v : v?.id;
+      const t = id !== undefined ? tables.templets[id] : undefined;
+      if (id === undefined || !t) { this.slots[k] = undefined; continue; }
+      const level = Math.max(1, (typeof v === "object" ? v.level : undefined) ?? 1);
+      this.slots[k] = { id, level, coolTimeLeft: 0 };
+      // SetEquippedSkillFunc: the slot's state data gets the level's power rate
+      const st = states[id];
+      if (st) { this.statePowerRate.set(st, skillPowerRate(tables, t, level)); this.stateSkill.set(st, id); }
+    }
+  }
+
+  /**
+   * SpecialAttackEventProcess( use ): the first pressed slot key starts its skill state when the
+   * use condition, cool time and MP allow (see the file header). True when the state changed.
+   */
+  specialAttack(use: SkillUseType = SkillUseType.ASUT_GROUND): boolean {
+    if (this.specialAttackDone || this.canNotInputTime > 0) return false;
+    const k = SKILL_KEYS.findIndex((key) => this.input[key].one);
+    if (k < 0) return false;
+    const slot = this.slots[k];
+    const tables = this.skillTables;
+    const t = slot && tables ? tables.templets[slot.id] : undefined;
+    if (!slot || !t || !tables) return false;
+    const state = this.skillStates[slot.id];
+    if (!state || !this.script.states[state] || !this.fns[state]) return false;
+    if (!checkSkillUseCondition(use, t)) { this.lastSkillFail = { time: this.time, slot: k, reason: "condition" }; return false; }
+    const lvl = Math.max(1, slot.level);
+    const mp = skillMP(t, lvl);
+    if (slot.coolTimeLeft > 0) { this.lastSkillFail = { time: this.time, slot: k, reason: "cool" }; return false; }
+    if (this.nowMP < mp) { this.lastSkillFail = { time: this.time, slot: k, reason: "mp" }; return false; }
+    this.nowMP -= mp;
+    slot.coolTimeLeft = Math.max(0, skillCoolTime(t, lvl));
+    this.usedSkills++;
+    this.stateChange(state);
+    this.specialAttackDone = true;
+    this.note("skill", `${t.name || slot.id} (slot ${"ASDC"[k]}, Lv ${lvl}, MP -${mp}, power ${skillPowerRate(tables, t, lvl).toFixed(3)})`);
+    return true;
+  }
+
+  /** the slot's cool-time fraction left (0 ready .. 1 just used) */
+  coolTimeRate(k: number): number {
+    const sl = this.slots[k], t = sl && this.skillTables?.templets[sl.id];
+    if (!sl || !t) return 0;
+    const c = skillCoolTime(t, sl.level);
+    return c > 0 ? sl.coolTimeLeft / c : 0;
+  }
+
+  /** PlayEffectSet( name, this, NULL, hyper, GetPowerRate(), lifeTime[, custom position] ) */
+  private playEffectSet(name: string, custom?: UserEffectSetPlay["custom"], useAnimationTiming = true): unknown {
+    const st = this.state;
+    this.note("effect", name);
+    return this.hooks.playEffectSet?.(this, name, {
+      hyper: !!st?.hyperEffectSet, powerRate: this.powerRate, lifeTime: st?.effectSetLifeTime ?? -1, useAnimationTiming, custom,
+    });
+  }
+
+  /** stop the playing sets that have `cond` among their delete conditions or match `also` */
+  private deleteEffectSets(also: (e: { conds: number[]; state: string }) => boolean, cond: UserEffectSetDelete): void {
+    for (let i = this.liveEffectSets.length - 1; i >= 0; i--) {
+      const e = this.liveEffectSets[i]!;
+      if (!e.conds.includes(cond) && !also(e)) continue;
+      this.hooks.stopEffectSet?.(e.handle);
+      this.liveEffectSets.splice(i, 1);
+    }
+  }
+
+  /** GetWeaponBonePos( 0, name, 0 ); without a pose: a point ahead of the unit at sword height */
+  weaponBonePos(name: string): Vec3 {
+    const p = this.hooks.weaponBonePos?.(this, name);
+    if (p) return p;
+    const end = name.startsWith("TRACE_END");
+    const k = (this.right ? 1 : -1) * (end ? 40 : 110), d = this.dirVector;
+    return [this.pos[0] + d[0] * k, this.pos[1] + (end ? 60 : 90), this.pos[2] + d[2] * k];
+  }
+
+  private particle(name: string, pos: Vec3, o: UserParticlePlay, follow?: "tip" | "pos"): void {
+    const h = this.hooks.createParticle?.(this, name, pos, o);
+    if (h !== undefined && follow) this.stateHandles.push({ handle: h, kind: "particle", follow });
+  }
+
+  /** the tip of the sword `along` units from TRACE_START0 toward TRACE_END0 */
+  private bladePoint(along: number): Vec3 {
+    const up = this.weaponBonePos("TRACE_START0"), down = this.weaponBonePos("TRACE_END0");
+    const d: Vec3 = [down[0] - up[0], down[1] - up[1], down[2] - up[2]];
+    const l = Math.hypot(d[0], d[1], d[2]) || 1;
+    return [up[0] + (d[0] / l) * along, up[1] + (d[1] / l) * along, up[2] + (d[2] / l) * along];
+  }
+
+  /** ELSWORD FATAL_FURY's hit points: FatalFury02 (minor) + FireDamageImpactSlashRed (major) + the ground wave */
+  private fatalFuryImpact(pos: Vec3): void {
+    this.particle("FatalFury02", pos, { major: false, rotateDegree: [...this.dirDegree], landPosition: this.landPos[1] });
+    this.particle("FireDamageImpactSlashRed", pos, { major: true, triggerCount: 1 });
+    this.groundShockWave();
+  }
+  private groundShockWave(): void {
+    const l = this.landPos;
+    this.particle("GroundShockWave", [l[0], l[1] + 5, l[2]], { major: false, minEmitRate: 5, maxEmitRate: 10, triggerCount: 1 });
+  }
+
+  /** the skill states' FrameMove handles that follow the unit (AssaultSlash's ring / dust, FatalFury01) */
+  private moveStateHandles(): void {
+    for (const h of this.stateHandles) {
+      const p = h.follow === "tip" ? this.weaponBonePos("TRACE_START0") : [...this.pos] as Vec3;
+      if (h.kind === "particle") this.hooks.moveParticle?.(h.handle, p, [...this.dirDegree]);
+      else this.hooks.moveXMesh?.(h.handle, p, [...this.dirDegree]);
+    }
   }
 
   /** restore HP and start over in WAIT (viewer) */

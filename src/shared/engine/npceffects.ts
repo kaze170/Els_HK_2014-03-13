@@ -16,7 +16,7 @@
  * effect (or, ending in "_", prefixes one: names concatenated at run time) — then closed over
  * what those sets / damage effects create (npcEffectRefs).
  */
-import { HIT_PARTICLES } from "./npchit.ts";
+import { HIT_PARTICLES, ReactType, type DamageData, type HitResult, type HitTarget } from "./npchit.ts";
 import type { Mat4 } from "../render/math.ts";
 import { CameraShake } from "./camerashake.ts";
 import { damageEffectClosure, type DamageEffectTemplet } from "./damageeffects.ts";
@@ -159,7 +159,16 @@ export interface NPCBones {
 
 /** CX2GUNPC as CX2EffectSet / CX2DamageEffect see it. */
 export class NPCEffectUnit implements EffectUnit, DamageEffectOwner {
-  constructor(readonly sim: NPCSim, readonly bones?: NPCBones, readonly scale = 1) {}
+  constructor(readonly sim: NPCSim, readonly bones?: NPCBones, readonly scale = 1, readonly level = 1) {}
+  /** the NPC as its damage effects' attacker */
+  get attacker(): { team: number; atkPhysic: number; atkMagic: number; level: number } {
+    return { team: this.sim.team, atkPhysic: this.sim.stat.atkPhysic, atkMagic: this.sim.stat.atkMagic, level: this.level };
+  }
+  /** CEffect::AttackResult's owner part: the hit stop */
+  effectHit(_e: DamageEffect, data: DamageData, h: HitResult): void {
+    if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) return;
+    this.sim.stopTime = data.stopTimeAtt;
+  }
   get pos(): Vec3 { return this.sim.pos; }
   get landPos(): Vec3 { return this.sim.landPos; }
   get isRight(): boolean { return this.sim.right; }
@@ -196,6 +205,10 @@ export interface NPCEffectsOptions {
   land?: LandProvider;
   /** g_pX2Game->GetMyUnit()->GetPos() for LIMIT_DISTANCE */
   myUnitPos?: () => Vec3 | undefined;
+  /** the units damage effects can hit (none: damage effects do not hit) */
+  hitTargets?: () => Iterable<HitTarget>;
+  /** IsMyUnit / IsFocusUnit for damage-effect cameras (default: no unit is) */
+  isMyUnit?: (o: DamageEffectOwner) => boolean;
 }
 
 /** g_pX2Game's effect managers for a set of NPCSims (see the file header). */
@@ -214,16 +227,16 @@ export class NPCEffects implements NPCLuaEffects {
     this.xmeshes = new XMeshEngine(src.players, resolve, rand);
     this.camera = new CameraShake(rand);
     this.damage = new DamageEffectEngine(src.damage, this.particles, this.xmeshes, {
-      camera: this.camera, land: o.land, random: () => (rand() % 32768) / 32768,
-      // only the stand-in player is "my unit"; NPC-owned camera shakes / screens are focus-unit only
-      isMyUnit: () => false, isFocusUnit: () => false,
+      camera: this.camera, land: o.land, random: () => (rand() % 32768) / 32768, hitTargets: o.hitTargets,
+      // NPC-owned camera shakes / screens are my-unit / focus-unit only; the user unit is both
+      isMyUnit: o.isMyUnit ?? (() => false), isFocusUnit: o.isMyUnit ?? (() => false),
     });
     this.sets = new EffectSetEngine(src.sets, this.particles, this.xmeshes, this.camera, o.myUnitPos ?? (() => undefined), this.damage);
   }
 
-  /** register an NPC (its bones and UNIT_SCALE) */
-  addUnit(sim: NPCSim, bones?: NPCBones, scale = 1): NPCEffectUnit {
-    const u = new NPCEffectUnit(sim, bones, scale);
+  /** register an NPC (its bones, UNIT_SCALE and level) */
+  addUnit(sim: NPCSim, bones?: NPCBones, scale = 1, level = 1): NPCEffectUnit {
+    const u = new NPCEffectUnit(sim, bones, scale, level);
     this.units.set(sim, u);
     return u;
   }
@@ -246,7 +259,8 @@ export class NPCEffects implements NPCLuaEffects {
     };
   }
 
-  private play(name: string, unit: EffectUnit, o: Parameters<EffectSetEngine["play"]>[3]): EffectSetInstance | undefined {
+  /** PlayEffectSet for any unit (the user unit: engine/usereffects.ts) */
+  play(name: string, unit: EffectUnit, o: Parameters<EffectSetEngine["play"]>[3]): EffectSetInstance | undefined {
     const inst = this.sets.play("game", name, unit, o);
     if (inst) this.stats.sets++;
     else this.stats.setsMissing.add(name);

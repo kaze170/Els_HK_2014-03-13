@@ -22,7 +22,8 @@ bun src/tools/gpusnap.ts --dungeon 32200 --npcsim 6 --target 4300,960,0       # 
                                                  # (with Elsword, the user unit, at --target or the red team start: --autoattack lets him
                                                  #  walk up and combo, --userkeys "0.2:right+,1:right-,1.1:z,1.4:z" plays keys,
                                                  #  --follow aims the camera at him, --userlog prints his states, --nouser: without;
-                                                 #  --boxes: draw the collision boxes)
+                                                 #  --boxes: draw the collision boxes; skills: --userkeys "1.0:s" casts slot S,
+                                                 #  --userslots 1200,1001,1206,1000 (A S D C), --usermp 300)
 bun src/tools/gpusnap.ts --world 294 --seed 1 --warmup 3 --out chapel.png      # world particles: CRT rand() seed, seconds simulated
                                                  # (--no-particles turns them off)
 bun src/tools/gpusnap.ts --particle RWT_GIGA_PROMINENCE_Flame_01 --t 0.5 --distance 1500   # one particle templet
@@ -39,7 +40,7 @@ bun test/kac/compare.ts                          # _OptimizeKeys vs x2.exe (need
 Viewer URLs keep their state in the hash: `#m=<main model>&p=<part>,…&i=<item id>,…&c=<clip>`,
 `#n=<npc id>`, `#w=<world id>` (地圖 tab: drag to orbit, right-drag or Shift-drag to pan, wheel to zoom), or
 `#d=<dungeon id>&s=<stage>&ss=<sub-stage|all>` (副本 tab: the loaded dungeon expands into its stages and sub-stages; the NPCs run
-their CX2GUNPC state machines, AI and script Lua hooks, with their effect sets / particles / mesh players / damage effects, chasing Elsword, the user unit (CX2GUUser state machine: ←/→ walk, double tap dash, ↑ jump, ↓ down-jump, Z / X combos, A: auto attack, R: revive, B: collision boxes, F: camera follow); NPCs and Elsword hit each other, react, die and fade out, with each unit's state and HP in the HUD), or
+their CX2GUNPC state machines, AI and script Lua hooks, with their effect sets / particles / mesh players / damage effects, chasing Elsword, the user unit (CX2GUUser state machine: ←/→ walk, double tap dash, ↑ jump, ↓ down-jump, Z / X combos, A / S / D / C: skills (MP and cool times in the HUD), Q: auto attack, R: revive, B: collision boxes, F: camera follow); NPCs and Elsword hit each other, react, die and fade out, with each unit's state and HP in the HUD), or
 `#pt=<system>:<templet>` (粒子 tab: one particle templet looping at the origin), or
 `#xm=<player>:<templet>` (網格特效 tab: one XMeshPlayer templet looping at the origin), or
 `#es=<ui|game>:<set>[&hyper=1]` (特效組 tab: one effect set played in a loop by the skill animation it belongs to, including its damage effects:

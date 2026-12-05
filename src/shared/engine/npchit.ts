@@ -20,11 +20,12 @@
  *    (1 - defence rate), dungeon rate).
  *
  * Not ported: hit / dodge rolls (every check hits), criticals, buffs / enchants / extra damage,
- * guard reduction, revenge / reflect, damage effects as attackers (AT_EFFECT), MP / soul gains.
+ * guard reduction, revenge / reflect, soul gains. Damage effects as attackers (AT_EFFECT) run
+ * the same damageCheck from engine/damageeffectsim.ts.
  */
 import type { Vec3 } from "./linemap.ts";
 import { lineToLine } from "./linequery.ts";
-import type { KLuaManager } from "./kluamanager.ts";
+import { PlainLuaManager, type LuaTableReader } from "./kluamanager.ts";
 
 // ---------------------------------------------------------------------------
 // DamageData
@@ -83,7 +84,7 @@ export function defaultDamageData(): DamageData {
 }
 
 /** SetDamageDataFromLUA for the table L is inside (missing keys keep their defaults). */
-export function readDamageData(L: KLuaManager): DamageData {
+export function readDamageData(L: LuaTableReader): DamageData {
   const d = defaultDamageData();
   const f = (k: string, v: number) => L.float(k) ?? v;
   const b = (k: string, v: boolean) => L.bool(k) ?? v;
@@ -129,6 +130,17 @@ export function readDamageData(L: KLuaManager): DamageData {
   d.damageDistance = f("DAMAGE_DISTANCE", 99999);
   d.flipDirOnHit = b("FLIP_DIR", false);
   d.noDamage = b("NO_DAMAGE", false);
+  return d;
+}
+
+/**
+ * SetDamageDataFromLUA( pDamageData, luaManager, "DAMAGE_DATA", fPowerRate ) for a table kept as
+ * plain JSON (a damage-effect templet's DAMAGE_DATA / DAMAGE_DATA_NEXT): the damage rates are
+ * multiplied by the power rate (the skill level's rate / the effect's m_fPowerRate).
+ */
+export function damageDataFromPlain(table: unknown, powerRate = 1): DamageData {
+  const d = readDamageData(new PlainLuaManager(table));
+  d.damage = { physic: d.damage.physic * powerRate, magic: d.damage.magic * powerRate };
   return d;
 }
 

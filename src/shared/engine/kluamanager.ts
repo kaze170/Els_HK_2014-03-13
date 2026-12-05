@@ -93,3 +93,57 @@ export class KLuaManager {
     return true;
   }
 }
+
+/** The read side of KLuaManager the table loaders use (KLuaManager or PlainLuaManager). */
+export interface LuaTableReader {
+  number(key: string | number): number | undefined;
+  int(key: string | number): number | undefined;
+  float(key: string | number): number | undefined;
+  bool(key: string | number): boolean | undefined;
+  string(key: string | number): string | undefined;
+  beginTable(key: string | number): boolean;
+  endTable(): boolean;
+}
+
+/**
+ * KLuaManager's value rules over a table already copied to plain JSON (luahost.ts plain():
+ * arrays are 0-based, strings decoded) — e.g. a damage-effect templet's DAMAGE_DATA, read again
+ * each time an instance is created. Integer keys stay 1-based as in Lua.
+ */
+export class PlainLuaManager implements LuaTableReader {
+  private readonly stack: unknown[];
+  constructor(top: unknown) { this.stack = [top]; }
+
+  private get(key: string | number): unknown {
+    const t = this.stack[this.stack.length - 1];
+    if (Array.isArray(t)) return typeof key === "number" ? t[key - 1] : undefined;
+    if (t && typeof t === "object") return (t as Record<string, unknown>)[String(key)];
+    return undefined;
+  }
+  number(key: string | number): number | undefined {
+    const v = this.get(key);
+    if (typeof v === "number") return v;
+    if (typeof v === "string") return str2number(v);
+    return undefined;
+  }
+  int(key: string | number): number | undefined { const n = this.number(key); return n === undefined ? undefined : cInt(n); }
+  float(key: string | number): number | undefined { const n = this.number(key); return n === undefined ? undefined : Math.fround(n); }
+  bool(key: string | number): boolean | undefined { const n = this.number(key); return n === undefined ? undefined : cInt(n) !== 0; }
+  string(key: string | number): string | undefined {
+    const v = this.get(key);
+    if (typeof v === "string") return v;
+    if (typeof v === "number") return number2str(v);
+    return undefined;
+  }
+  beginTable(key: string | number): boolean {
+    const v = this.get(key);
+    if (!v || typeof v !== "object") return false;
+    this.stack.push(v);
+    return true;
+  }
+  endTable(): boolean {
+    if (this.stack.length <= 1) return false;
+    this.stack.pop();
+    return true;
+  }
+}

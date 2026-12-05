@@ -14,7 +14,7 @@
  *
  * The result is plain data (JSON-serialisable), consumed by npcsim.ts.
  */
-import { KLuaManager } from "./kluamanager.ts";
+import { KLuaManager, type LuaTableReader } from "./kluamanager.ts";
 import type { LuaVM } from "../lua/vm.ts";
 import type { LuaValue } from "../lua/types.ts";
 import { readDamageData, type DamageData } from "./npchit.ts";
@@ -300,19 +300,11 @@ function readCondition(L: KLuaManager): NPCConditionTable {
   };
 }
 
-/** LoadStateData for one state; L is inside the state's table. */
-function readState(L: KLuaManager, id: number, name: string, init: { start: string; frame: string; end: string; coolTime: number; initElapsed: number }, ids: Record<string, number>, unknown: Set<string>): NPCState {
-  const f = (k: string, d: number) => L.float(k) ?? d;
-  const b = (k: string, d: boolean) => L.bool(k) ?? d;
-  const animSpeedSet: NPCAnimSpeed[] = [];
-  if (L.beginTable("ANIM_SPEED_SET")) {
-    for (let i = 1; L.beginTable(i); i++) {
-      animSpeedSet.push({ start: L.float(1) ?? -1, end: L.float(2) ?? -1, speed: L.float(3) ?? 1 });
-      L.endTable();
-    }
-    L.endTable();
-  }
-  // effect sets: EFFECT_SET_LIST = { "name", t, "name", t, ... } then EFFECT_SET_LIST_EX = { { "name", t, cond... } }
+/**
+ * LoadEffectSetFromScript (CX2GUNPC / CX2GUUser): EFFECT_SET_LIST = { "name", t, "name", t, ... }
+ * then EFFECT_SET_LIST_EX = { { "name", t, delete condition... } }, stably sorted by start time.
+ */
+export function readEffectSetList(L: LuaTableReader): NPCEffectSetToPlay[] {
   const effectSets: NPCEffectSetToPlay[] = [];
   if (L.beginTable("EFFECT_SET_LIST")) {
     for (let i = 1; ; i += 2) {
@@ -336,6 +328,22 @@ function readState(L: KLuaManager, id: number, name: string, init: { start: stri
   }
   // std::stable_sort by m_fStartAnimationTime
   effectSets.sort((a, b2) => a.start - b2.start);
+  return effectSets;
+}
+
+/** LoadStateData for one state; L is inside the state's table. */
+function readState(L: KLuaManager, id: number, name: string, init: { start: string; frame: string; end: string; coolTime: number; initElapsed: number }, ids: Record<string, number>, unknown: Set<string>): NPCState {
+  const f = (k: string, d: number) => L.float(k) ?? d;
+  const b = (k: string, d: boolean) => L.bool(k) ?? d;
+  const animSpeedSet: NPCAnimSpeed[] = [];
+  if (L.beginTable("ANIM_SPEED_SET")) {
+    for (let i = 1; L.beginTable(i); i++) {
+      animSpeedSet.push({ start: L.float(1) ?? -1, end: L.float(2) ?? -1, speed: L.float(3) ?? 1 });
+      L.endTable();
+    }
+    L.endTable();
+  }
+  const effectSets = readEffectSetList(L);
   const sounds: NPCSoundPlay[] = [];
   for (let i = 0; L.beginTable(`SOUND_PLAY${i}`); i++) {
     sounds.push({ time: L.float(1) ?? -1, name: L.string(2) ?? "", rate: L.int(3) ?? 100, onlyIfMyUnit: L.bool(4) ?? false, maxDistance: L.float(5) ?? -1, is3D: L.bool(6) ?? true });

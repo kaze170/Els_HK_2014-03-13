@@ -9,6 +9,7 @@ import { XAnimPlayType } from "../../src/shared/engine/npcstates.ts";
 import { createClientLua } from "../../src/shared/engine/startup.ts";
 import { DOUBLE_KEY_TIME, UserSim, userSimStatus, type UserKey } from "../../src/shared/engine/usersim.ts";
 import { ELSWORD_SWORDMAN_STATES, readUserScript } from "../../src/shared/engine/userstates.ts";
+import { checkSkillUseCondition, ELSWORD_SKILL_STATES, loadSkillData, skillAbility, skillCoolTime, skillDataForClass, skillMP, skillPowerRate, SkillUseType, UC_ELSWORD_SWORDMAN } from "../../src/shared/engine/skills.ts";
 import { remapTemplates } from "../../src/shared/render/npcsim.ts";
 import { ELSWORD_SWORDMAN } from "../../src/shared/render/user.ts";
 import { itemWorld } from "../../src/shared/render/world.ts";
@@ -325,5 +326,121 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
     const start = wt[0]!.frame * 16;
     const dist = Math.hypot(ww[start + 12]! - ownerWorld[hand * 16 + 12]!, ww[start + 13]! - ownerWorld[hand * 16 + 13]!, ww[start + 14]! - ownerWorld[hand * 16 + 14]!);
     expect(dist).toBeLessThan(150); // the blade's start sits near the hand
+  });
+  // --- skills (engine/skills.ts, CX2GUUser::SpecialAttack) ---
+  const skillData = skillDataForClass(loadSkillData(createClientLua(assets, { record: true }).host), UC_ELSWORD_SWORDMAN, [1204]);
+  type Rec = { sets: { name: string; custom: boolean; powerRate?: number }[]; stopped: unknown[]; particles: string[]; meshes: string[]; stops: [number, number][] };
+  const makeSkilled = async (slots: (number | undefined)[], mp = 300, pos: Vec3 = [2500, 0, 0]) => {
+    const m = await modelP;
+    const rec: Rec = { sets: [], stopped: [], particles: [], meshes: [], stops: [] };
+    let n = 0;
+    const u = new UserSim(script, lm, m.clips, {
+      pos, lineIndex: 0, moveBone: findMoveBone(m.frames), startState: "ESSI_WAIT", mp, skills: { tables: skillData, slots },
+      hooks: {
+        playEffectSet: (_u, name, o) => { rec.sets.push({ name, custom: !!o.custom, powerRate: o.powerRate }); return { id: ++n, name }; },
+        stopEffectSet: (h) => rec.stopped.push(h),
+        createParticle: (_u, name) => { rec.particles.push(name); return {}; },
+        createXMesh: (_u, name) => { rec.meshes.push(name); return {}; },
+        stopOtherUnit: (_u, t, r) => rec.stops.push([t, r]),
+      },
+    });
+    u.step(DT);
+    return { u, rec };
+  };
+
+  test("skills: Elsword's templets (ID, MP, cool time, use condition, power rate)", () => {
+    const t = (id: number) => skillData.templets[id]!;
+    expect([1000, 1001, 1200, 1201, 1204, 1206].map((id) => [id, skillMP(t(id), 1), skillCoolTime(t(id), 1)])).toEqual([
+      [1000, 150, 8], [1001, 150, 8], [1200, 100, 7], [1201, 100, 7], [1204, 30, 6], [1206, 50, 6],
+    ]);
+    for (const id of [1000, 1001, 1200, 1201, 1204, 1206]) expect(checkSkillUseCondition(SkillUseType.ASUT_GROUND, t(id))).toBe(true);
+    expect(checkSkillUseCondition(SkillUseType.ASUT_AIR, t(1200))).toBe(false);
+    expect(skillAbility(t(1204), "SA_FORCE_DOWN_ABS", 1)).toBe(10);
+    expect(skillPowerRate(skillData, t(1200), 1)).toBe(1);
+    expect(skillPowerRate(skillData, t(1200), 5)).toBeCloseTo(1.09);
+    for (const id of Object.values(ELSWORD_SKILL_STATES)) expect(script.states[id]).toBeDefined();
+  });
+
+  test("SpecialAttack: A uses slot 0 — MP and cool time, STOP_OTHER_UNIT, the state's effect set; again on cool time / without MP fails", async () => {
+    const { u, rec } = await makeSkilled([1200, 1001, 1206, 1000]);
+    tap(u, "a", 0.05);
+    expect(u.nowState).toBe("ESSI_SI1_ES_MEGA_SLASH");
+    expect(u.nowMP).toBe(200);
+    expect(u.slots[0]!.coolTimeLeft).toBeGreaterThan(6.9);
+    expect(u.nowSkill).toBe(1200);
+    expect(u.invincible).toBe(true);
+    run(u, 0.2);
+    // STOP_OTHER_UNIT { 0.08, 0.6 }: StopOtherUnit( 0.3, 800 ) then ( 0.6, 700 )
+    expect(rec.stops.map(([t, r]) => [Math.round(t * 100) / 100, r])).toEqual([[0.3, 800], [0.6, 700]]);
+    expect(rec.sets.map((x) => x.name)).toEqual(["EffectSet_ELSWORD_MEGA_SLASH"]);
+    run(u, 2.5);
+    expect(u.nowState).toBe("ESSI_WAIT");
+    expect(u.pos[0]).toBeGreaterThan(2800); // the dash at 0.5 s
+    tap(u, "a", 0.05);
+    expect(u.nowState).toBe("ESSI_WAIT");
+    expect(u.lastSkillFail?.reason).toBe("cool");
+    expect(u.coolTimeRate(0)).toBeGreaterThan(0.5);
+    // MP 150 - 150 = 0 after S: C (150) fails on MP
+    tap(u, "s", 2.5);
+    expect(u.nowMP).toBeLessThan(150);
+    tap(u, "c", 0.05);
+    expect(u.lastSkillFail?.reason).toBe("mp");
+    expect(u.nowState).not.toBe("ESSI_SI2_ES_FATAL_FURY");
+    // an empty slot does nothing
+    const e = await makeSkilled([undefined]);
+    tap(e.u, "a", 0.1);
+    expect(e.u.nowState).toBe("ESSI_WAIT");
+  });
+
+  test("skill cool times tick down; ground skills fail in the air (ASUT_GROUND)", async () => {
+    const { u } = await makeSkilled([1204]);
+    tap(u, "a", 0.05);
+    expect(u.nowState).toBe("ESSI_SI_A_ES_KICK");
+    run(u, 6.1);
+    expect(u.slots[0]!.coolTimeLeft).toBe(0);
+    tap(u, "up", 0.15);
+    expect(u.nowState).toBe("ESSI_JUMP_UP");
+    tap(u, "a");
+    expect(u.lastSkillFail?.reason).toBe("condition");
+    expect(u.nowMP).toBe(270);
+  });
+
+  test("SKILL_CANCEL_AFTER: COMBO_Z1 goes into a skill after 0.01 s", async () => {
+    const { u } = await makeSkilled([1201]);
+    tap(u, "z", 0.1);
+    expect(u.nowState).toBe("ESSI_COMBO_Z1");
+    tap(u, "a", 0.05);
+    expect(u.nowState).toBe("ESSI_SI1_ES_ASSAULT_SLASH");
+  });
+
+  test("KICK: SA_FORCE_DOWN_ABS -> m_DamageData.fForceDownValue; FLAME_GEYSER: the custom-position set + shock wave; SWORD_WAVE: EFFECT_SET_LIST_EX", async () => {
+    const k = await makeSkilled([1204]);
+    tap(k.u, "a", 0.05);
+    expect(k.u.damageData.forceDown).toBe(-10);
+    const f = await makeSkilled([undefined, 1001]);
+    tap(f.u, "s", 1.0);
+    expect(f.u.nowState).toBe("ESSI_SI2_ES_FLAME_GEYSER");
+    expect(f.rec.sets).toEqual([{ name: "EffectSet_ELSWORD_FLAME_GEYSER", custom: true, powerRate: 1 }]);
+    expect(f.rec.particles).toEqual(["GroundShockWaveBlue", "ImpactTickBlue"]);
+    const w = await makeSkilled([undefined, undefined, 1206]);
+    tap(w.u, "d", 0.2);
+    expect(w.u.nowState).toBe("ESSI_A_ES_SWORD_WAVE");
+    expect(w.rec.sets.map((x) => x.name)).toEqual(["Effectset_A_ES_SWORD_WAVE_RE"]);
+    run(w.u, 0.4);
+    expect(w.rec.sets.map((x) => x.name)).toEqual(["Effectset_A_ES_SWORD_WAVE_RE", "Effectset_A_ES_SWORD_WAVE_RE_DAMAGE"]);
+    const c = await makeSkilled([undefined, undefined, undefined, 1000]);
+    tap(c.u, "c", 4.5);
+    expect(c.rec.particles.filter((n) => n === "FatalFury02").length).toBe(3);
+    expect(c.rec.meshes).toEqual(["FatalFury01"]);
+    expect(c.u.nowState).toBe("ESSI_WAIT");
+  });
+
+  test("effect hits: MP per hit (HIT_ADD_MP) and the hit stop go to the user", async () => {
+    const { u } = await makeSkilled([], 100);
+    const d = { ...u.damageData, hitAddMP: 5, stopTimeAtt: 0.05 };
+    u.effectAttackResult(d, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false });
+    expect(u.nowMP).toBe(105);
+    expect(u.stopTime).toBeCloseTo(0.05);
+    expect(u.hitCount).toBe(1);
   });
 });

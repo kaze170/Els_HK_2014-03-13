@@ -10,6 +10,7 @@ import { LuaHost } from "../../src/shared/engine/luahost.ts";
 import { particleSystemsFromSubset } from "../../src/shared/engine/particles.ts";
 import { msvcRand, ParticleEngine } from "../../src/shared/engine/particlesim.ts";
 import { XMeshEngine } from "../../src/shared/engine/xmeshsim.ts";
+import { ReactType, type CollisionData, type HitTarget } from "../../src/shared/engine/npchit.ts";
 import { compileParticleScript } from "../../src/shared/formats/particle.ts";
 import { compileXMeshPlayerScript } from "../../src/shared/formats/xmeshplayer.ts";
 import { LuaTable } from "../../src/shared/lua/types.ts";
@@ -50,6 +51,12 @@ const TEMPLETS: Record<string, T> = {
   },
   WAVY: { MAIN_EFFECT_NAME: "Spark", SIN_MOVE_DATA: { SIN_MOVE_MAX: 10, SIN_MOVE_MIN: 10, SIN_MOVE_TIME_MAX: 0.4, SIN_MOVE_TIME_MIN: 0.4 } },
   NO_MESH: { MAIN_EFFECT_NAME: "Nope" },
+  HITTER: {
+    MAIN_EFFECT_NAME: "Ball",
+    DAMAGE_DATA: { DAMAGE_TYPE: 1, DAMAGE: { PHYSIC: 2 }, HIT_ADD_MP: 4, STOP_TIME_ATT: 0.05, RE_ATTACK: 1, HIT_GAP: 0.25 },
+    HIT_PARTICLE0: { PARTICLE_NAME: "Puff" },
+    HIT_DAMAGE_EFFECT0: { DAMAGE_EFFECT_NAME: "SPARK" },
+  },
 };
 
 const XMESH = `XMeshPlayer "T" 1.00
@@ -301,5 +308,47 @@ describe.skipIf(!existsSync(KOM))("DamageEffect.lua (game data)", () => {
     expect(de.templets.size).toBe(3240);
     const withMesh = [...de.templets.values()].filter((t) => t.mainEffectNames[0]).length;
     expect(withMesh).toBe(de.templets.size); // every HK templet names a main mesh
+  });
+});
+
+describe("damage effect hits (CEffect DamageCheck / AttackResult)", () => {
+  test("the mesh's attack boxes hit other teams' units; power rate scales DAMAGE_DATA; RE_ATTACK + HIT_GAP; the owner gets MP / stop time", () => {
+    const r = rig();
+    const sphere = (p: Vec3, radius: number): CollisionData => ({ shape: "sphere", guard: false, name: "B", enable: true, radius, start: p });
+    const prev = r.xm.onCreate;
+    r.xm.onCreate = (inst) => { prev?.(inst); inst.attackBoxes = () => [sphere([...inst.pos], 30)]; };
+    const reacts: number[] = [];
+    const target = (team: number, x: number): HitTarget => ({
+      team, dead: false, pos: [x, 0, 0], collisionBoxes: () => [sphere([x, 0, 0], 40)],
+      damageReact: (h) => { reacts.push(h.data.damage.physic); return ReactType.SMALL_DAMAGE; },
+    });
+    const enemy = target(1, 20), friend = target(0, 20), far = target(1, 500);
+    r.de.hitTargets = () => [enemy, friend, far];
+    let mp = 0, stop = 0;
+    const o: DamageEffectOwner = {
+      ...owner(), attacker: { team: 0, atkPhysic: 100, atkMagic: 100, level: 1 },
+      effectHit: (_e, d) => { mp += d.hitAddMP; stop = d.stopTimeAtt; },
+    };
+    const e = r.de.create(o, "HITTER", 1.5, [0, 0, 0], [0, 0, 0], [0, 0, 0])!;
+    expect(e.damageData!.damage.physic).toBeCloseTo(3);
+    r.run(0.9);
+    // 0, 0.25, 0.5, 0.75 s: the enemy only (not the same team, not out of reach)
+    expect(reacts.length).toBe(4);
+    for (const v of reacts) expect(v).toBeCloseTo(3);
+    expect(e.hitCount).toBe(4);
+    expect(r.de.stats.hits).toBe(4);
+    expect(mp).toBe(16);
+    expect(stop).toBeCloseTo(0.05);
+    expect(e.impactPoint[0]).toBeGreaterThan(0);
+    // HIT_PARTICLE / HIT_DAMAGE_EFFECT at each hit
+    expect(r.de.stats.children).toBeGreaterThanOrEqual(4);
+  });
+  test("no owner attacker or no attack boxes: no DamageCheck", () => {
+    const r = rig();
+    let n = 0;
+    r.de.hitTargets = () => [{ team: 1, dead: false, pos: [0, 0, 0], collisionBoxes: () => [{ shape: "sphere", guard: false, name: "B", enable: true, radius: 100, start: [0, 0, 0] }], damageReact: () => { n++; return ReactType.SMALL_DAMAGE; } }];
+    r.de.create(owner(), "HITTER", 1, [0, 0, 0], [0, 0, 0], [0, 0, 0]);
+    r.run(0.5);
+    expect(n).toBe(0);
   });
 });

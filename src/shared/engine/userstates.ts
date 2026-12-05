@@ -11,12 +11,17 @@
  *    ENABLE_ATTACK_BOX / DISABLE_ATTACK_BOX (applied at start, reverted at the end);
  *  - EVENT_PROCESS_TIME%d = { key input start, key input end, state change } (m_fEventTime);
  *  - SOUND_PLAY%d = { time, name, rate }, FLIP_DIR_END;
+ *  - SKILL_CANCEL_AFTER / WALK_CANCEL_AFTER / DASH_CANCEL_AFTER (default 9999), STOP_OTHER_UNIT%d
+ *    = { anim time, stop time };
+ *  - the effect sets (LoadEffectSetFromScript): EFFECT_SET_LIST / EFFECT_SET_LIST_EX,
+ *    DELETE_EFFECT_SET_ON_STATE_END / _DAMAGE_REACT / _DIE / _CUSTOM_STATE, HYPER_EFFECT_SET,
+ *    EFFECT_SET_LIFE_TIME;
  * plus INIT_PHYSIC and INIT_SYSTEM's UNIT_WIDTH / UNIT_HEIGHT. The result is plain JSON (the
  * viewer gets it from GET /api/userscript/<file>).
  */
 import { KLuaManager } from "./kluamanager.ts";
 import { readDamageData, type DamageData } from "./npchit.ts";
-import { XAnimPlayType } from "./npcstates.ts";
+import { readEffectSetList, XAnimPlayType, type NPCEffectSetToPlay } from "./npcstates.ts";
 import type { LuaValue } from "../lua/types.ts";
 import type { LuaVM } from "../lua/vm.ts";
 
@@ -50,7 +55,24 @@ export interface UserState {
   eventTimes: UserEventTime[];
   sounds: UserSoundPlay[];
   flipDirEnd: boolean;
+  /** m_fSkillCancelAfter / m_fWalkCancelAfter / m_fDashCancelAfter (9999: never) */
+  skillCancelAfter: number;
+  walkCancelAfter: number;
+  dashCancelAfter: number;
+  /** STOP_OTHER_UNIT%d = { anim time, stop time } */
+  stopOtherUnit: { time: number; stopTime: number }[];
+  /** EFFECT_SET_LIST(_EX), sorted by start time; deleteConditions: UserEffectSetDelete */
+  effectSets: NPCEffectSetToPlay[];
+  deleteEffectSetOnStateEnd: boolean;
+  deleteEffectSetOnDamageReact: boolean;
+  deleteEffectSetOnDie: boolean;
+  deleteEffectSetOnCustomState: boolean;
+  hyperEffectSet: boolean;
+  effectSetLifeTime: number;
 }
+
+/** CX2GameUnit::EFFECT_SET_DELETE_CONDITION (EFFECT_SET_LIST_EX's third and later values) */
+export enum UserEffectSetDelete { ESDC_NONE = 0, ESDC_DAMAGE_REACT = 1, ESDC_STATE_END = 2, ESDC_DIE = 3, ESDC_CUSTOM_STATE = 4 }
 
 export interface UserPhysic {
   reloadAccel: number;
@@ -91,6 +113,9 @@ export const ELSWORD_SWORDMAN_STATES: readonly string[] = [
   "ESSI_DASH_COMBO_Z1", "ESSI_DASH_COMBO_Z2", "ESSI_DASH_ATTACK_X", "ESSI_JUMP_ATTACK_Z", "ESSI_JUMP_ATTACK_X",
   "ESSI_DASH_JUMP_COMBO_Z1", "ESSI_DASH_JUMP_COMBO_Z2", "ESSI_DASH_JUMP_COMBO_Z3", "ESSI_DASH_JUMP_COMBO_Z3_LANDING",
   "ESSI_DASH_JUMP_COMBO_X1", "ESSI_DASH_JUMP_COMBO_X2", "ESSI_DASH_JUMP_COMBO_X2_LANDING",
+  // the skills (skills.ts ELSWORD_SKILL_STATES)
+  "ESSI_SI2_ES_FATAL_FURY", "ESSI_SI2_ES_FLAME_GEYSER", "ESSI_SI1_ES_MEGA_SLASH", "ESSI_SI1_ES_ASSAULT_SLASH",
+  "ESSI_SI_A_ES_KICK", "ESSI_A_ES_SWORD_WAVE",
 ];
 
 function names(L: KLuaManager, key: string): string[] {
@@ -134,6 +159,12 @@ function readUserState(L: KLuaManager, name: string): UserState {
     sounds.push({ time: L.float(1) ?? -1, name: L.string(2) ?? "", rate: L.int(3) ?? 100 });
     L.endTable();
   }
+  const stopOtherUnit: UserState["stopOtherUnit"] = [];
+  for (let i = 0; L.beginTable(`STOP_OTHER_UNIT${i}`); i++) {
+    const t = L.float(1) ?? -1;
+    if (t !== -1) stopOtherUnit.push({ time: t, stopTime: L.float(2) ?? -1 });
+    L.endTable();
+  }
   return {
     name,
     animName: L.string("ANIM_NAME") ?? "",
@@ -155,6 +186,17 @@ function readUserState(L: KLuaManager, name: string): UserState {
     disableAttackBox: names(L, "DISABLE_ATTACK_BOX"),
     eventTimes, sounds,
     flipDirEnd: b("FLIP_DIR_END", false),
+    skillCancelAfter: f("SKILL_CANCEL_AFTER", 9999),
+    walkCancelAfter: f("WALK_CANCEL_AFTER", 9999),
+    dashCancelAfter: f("DASH_CANCEL_AFTER", 9999),
+    stopOtherUnit,
+    effectSets: readEffectSetList(L),
+    deleteEffectSetOnStateEnd: b("DELETE_EFFECT_SET_ON_STATE_END", false),
+    deleteEffectSetOnDamageReact: b("DELETE_EFFECT_SET_ON_DAMAGE_REACT", false),
+    deleteEffectSetOnDie: b("DELETE_EFFECT_SET_ON_DIE", false),
+    deleteEffectSetOnCustomState: b("DELETE_EFFECT_SET_ON_CUSTOM_STATE", false),
+    hyperEffectSet: b("HYPER_EFFECT_SET", false),
+    effectSetLifeTime: f("EFFECT_SET_LIFE_TIME", -1),
   };
 }
 

@@ -40,6 +40,8 @@ import { KomAssets } from "../node/komassets.ts";
 import { ItemGrade, ItemType, KimFile, UseType, type ItemTemplet } from "../shared/formats/kim.ts";
 import { StringTable } from "../shared/formats/ess.ts";
 import { createClientLua } from "../shared/engine/startup.ts";
+import { loadSkillData, skillDataForClass, type SkillData } from "../shared/engine/skills.ts";
+import { userEffectRefs } from "../shared/engine/usereffects.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
@@ -108,8 +110,19 @@ function userScript(file: string): UserScript | undefined {
   }
   return s ?? undefined;
 }
-/** the effect templets the given NPCs can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
-function npcEffects(ids: number[]): NPCEffectBundle {
+/** the skill scripts (engine/skills.ts), loaded once on a recording Lua state */
+let skillDataAll: SkillData | undefined;
+function skillData(): SkillData {
+  if (!skillDataAll) {
+    const t = performance.now();
+    skillDataAll = loadSkillData(createClientLua(assets, { record: true }).host);
+    const d = skillDataAll;
+    console.log(`[server] skills: ${Object.keys(d.templets).length} templets, ${d.tree.length} tree entries in ${Math.round(performance.now() - t)} ms${d.errors.length ? `, errors: ${JSON.stringify(d.errors)}` : ""}`);
+  }
+  return skillDataAll;
+}
+/** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
+function npcEffects(ids: number[], user?: string): NPCEffectBundle {
   const src = { sets: effectSets(), systems: particles(), players: xmeshes(), damage: damageEffects().templets };
   const refs: NPCEffectRefs = { sets: [], meshes: [], particles: [], damage: [] };
   const seen = new Set<string>();
@@ -119,6 +132,14 @@ function npcEffects(ids: number[]): NPCEffectBundle {
     seen.add(sc.file.toLowerCase());
     const b = assets.read(sc.file);
     const r = npcEffectRefs(src, sc, b ? bytecodeStrings(b) : []);
+    refs.sets.push(...r.sets);
+    refs.meshes.push(...r.meshes);
+    refs.particles.push(...r.particles);
+    refs.damage.push(...r.damage);
+  }
+  const us = user ? userScript(user) : undefined;
+  if (us) {
+    const r = userEffectRefs(src, us);
     refs.sets.push(...r.sets);
     refs.meshes.push(...r.meshes);
     refs.particles.push(...r.particles);
@@ -454,7 +475,12 @@ const server = Bun.serve({
       }
       if (path === "/api/npceffects") {
         const ids = (url.searchParams.get("ids") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
-        return Response.json(npcEffects(ids));
+        return Response.json(npcEffects(ids, url.searchParams.get("user") ?? undefined));
+      }
+      if (path === "/api/skills") {
+        // the class's skill templets + power-rate tables (skillDataForClass), plus `extra` skill IDs
+        const extra = (url.searchParams.get("extra") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 64);
+        return Response.json(skillDataForClass(skillData(), Number(url.searchParams.get("class") ?? 1), extra));
       }
       if (path.startsWith("/api/userscript/")) {
         const s = userScript(decodeURIComponent(path.slice(16)));

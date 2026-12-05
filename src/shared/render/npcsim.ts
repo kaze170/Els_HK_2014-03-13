@@ -20,7 +20,12 @@
  * the user and the other teams' units; the user's ATTACK_TIME windows check its weapon's
  * ATTACK_LINE ("Sword", on Dummy1_Rhand) and the motion's ATTACK_SPHERE boxes against the NPCs.
  * Units react, die and fade out. Impact particles are the client's: FireDamageImpact* (NPC
- * attacker) / DamageImpact* (user attacker).
+ * attacker) / DamageImpact* (user attacker). Damage effects (both the NPCs' and the user's) hit
+ * the same targets through the effect engine (engine/damageeffectsim.ts DamageCheck).
+ *
+ * Skills (engine/skills.ts, usersim.ts SpecialAttack): with effects set, the user's effect sets /
+ * particles / mesh players run on the same NPCEffects (engine/usereffects.ts); GetWeaponBonePos
+ * reads the attached weapon's frames (TRACE_START0 ...). STOP_OTHER_UNIT freezes the NPCs.
  */
 import type { StageUnit } from "../engine/dungeon.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
@@ -32,10 +37,12 @@ import { msvcRand } from "../engine/particlesim.ts";
 import { CollisionSet, damageCheck, modelCollisionTemplates, npcImpactParticles, ReactType, userImpactParticles, type CollisionData, type CollisionTemplate, type HitAttacker, type HitTarget, type ImpactParticle } from "../engine/npchit.ts";
 import { GUSI_DIE } from "../engine/npcstates.ts";
 import { UserSim, userSimStatus, type UserSimOptions } from "../engine/usersim.ts";
+import { skillMP } from "../engine/skills.ts";
 import type { UserScript } from "../engine/userstates.ts";
 import type { XSkinAnim } from "../engine/xmeshsim.ts";
 import type { LineBatch } from "./debuglines.ts";
 import type { NPCBones, NPCEffects } from "../engine/npceffects.ts";
+import { UserEffectUnit, userEffectHooks, type UserBones } from "../engine/usereffects.ts";
 import type { Mat4 } from "./math.ts";
 import { combine, sampleLocal, type Model } from "./model.ts";
 import { itemWorld, objectMatrix, type SceneUnit } from "./world.ts";
@@ -150,7 +157,10 @@ export class StageNPCSim {
   readonly luaWorld: NPCLuaWorld;
   /** the game's effect managers for these units (set before `add`) */
   get effects(): NPCEffects | undefined { return this.luaWorld.effects as NPCEffects | undefined; }
-  set effects(fx: NPCEffects | undefined) { this.luaWorld.effects = fx; }
+  set effects(fx: NPCEffects | undefined) {
+    this.luaWorld.effects = fx;
+    if (fx) fx.damage.hitTargets = () => (this.hits ? this.hitTargets() : []);
+  }
   /** run DamageCheck for the units' attacks */
   hits = true;
   /** the user attacks on its own: faces the nearest live NPC in reach and presses Z (gpusnap, demos) */
@@ -214,7 +224,7 @@ export class StageNPCSim {
     });
     self = sim;
     const pose = new UnitPose(placed.model, sim, () => placed.scene.matrix, mb?.frame);
-    fx?.addUnit(sim, pose, u.scale);
+    fx?.addUnit(sim, pose, u.scale, u.level);
     const boxes = new CollisionSet(this.templatesOf(placed.model));
     const posed = () => { boxes.update(pose.frames()); return boxes; };
     su = {
@@ -258,15 +268,46 @@ export class StageNPCSim {
     const model = scene.model;
     const mb = findMoveBone(model.frames);
     let su: StageUser | undefined;
+    let fxHooks: ReturnType<typeof userEffectHooks> | undefined;
     const sim = new UserSim(script, this.lq, model.clips, {
       pos: this.spawn.pos, lineIndex: this.spawn.lineIndex, moveBone: mb, rand: msvcRand(this.seed + 777), ...opt,
       hooks: {
         damageCheck: (_u, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.units.filter((u) => !u.error).map((u) => u.hitTarget)) : []),
         attackResult: (_u, h) => this.impact(userImpactParticles(h.react), h.impact),
+        // the user's effects go to the stage's NPCEffects (wired below, once the sim exists)
+        playEffectSet: (u, n, o) => fxHooks?.playEffectSet?.(u, n, o),
+        stopEffectSet: (h) => fxHooks?.stopEffectSet?.(h),
+        createParticle: (u, n, p, o) => fxHooks?.createParticle?.(u, n, p, o),
+        moveParticle: (h, p, r) => fxHooks?.moveParticle?.(h, p, r),
+        createXMesh: (u, n, p, r, m) => fxHooks?.createXMesh?.(u, n, p, r, m),
+        moveXMesh: (h, p, r) => fxHooks?.moveXMesh?.(h, p, r),
+        weaponBonePos: (u, n) => fxHooks?.weaponBonePos?.(u, n),
+        // STOP_OTHER_UNIT (CX2DungeonGame::StopOtherUnit): every other team's unit within `range`
+        stopOtherUnit: (_u, time, range) => {
+          for (const x of this.units) {
+            if (x.error || x.sim.team === sim.team) continue;
+            if (Math.hypot(x.sim.pos[0] - sim.pos[0], x.sim.pos[1] - sim.pos[1], x.sim.pos[2] - sim.pos[2]) <= range) x.sim.stopTime = time;
+          }
+        },
         ...opt.hooks,
       },
     });
     const pose = new UnitPose(model, sim, () => scene.matrix, mb?.frame);
+    const weapon = (scene.items ?? []).find((it) => it.attach);
+    const weaponWorld = weapon ? new Float32Array(weapon.model.frames.length * 16) : undefined;
+    const bones: UserBones = {
+      bonePos: (n) => pose.bonePos(n),
+      boneMatrix: (n) => pose.boneMatrix(n),
+      // GetWeaponBonePos: the weapon model's frame
+      weaponFramePos: (n) => {
+        if (!weapon || !weaponWorld) return undefined;
+        const i = weapon.model.frames.findIndex((f) => f.name === n);
+        if (i < 0 || !itemWorld(weapon, model, pose.frames(), weaponWorld)) return undefined;
+        return [weaponWorld[i * 16 + 12]!, weaponWorld[i * 16 + 13]!, weaponWorld[i * 16 + 14]!];
+      },
+    };
+    const fx = this.effects;
+    if (fx) fxHooks = userEffectHooks(fx, new UserEffectUnit(sim, bones));
     const boxes = new CollisionSet(remapTemplates(this.templatesOf(model), model, opt.boxModel && this.templatesOf(opt.boxModel), opt.boxModel));
     const itemBoxes = (scene.items ?? []).filter((it) => it.attach).map((item) => ({ item, boxes: new CollisionSet(this.templatesOf(item.model)), world: new Float32Array(item.model.frames.length * 16) }))
       .filter((x) => x.boxes.templates.length);
@@ -407,6 +448,19 @@ export class StageNPCSim {
     }
   }
 
+  /** the MP and the A S D C slots: name, MP cost, ready / seconds of cool time left */
+  skillLine(u: UserSim): string {
+    const parts = u.slots.map((sl, k) => {
+      const key = "ASDC"[k]!;
+      const t = sl && u.skillTables?.templets[sl.id];
+      if (!sl || !t) return `${key} —`;
+      return `${key} ${t.name} ${skillMP(t, sl.level)}MP ${sl.coolTimeLeft > 0 ? `${sl.coolTimeLeft.toFixed(1)}s` : "✓"}`;
+    });
+    const f = u.lastSkillFail && u.time - u.lastSkillFail.time < 1 ? u.lastSkillFail : undefined;
+    return `MP ${u.nowMP.toFixed(0)}/${u.maxMP}${u.nowSkill !== undefined ? ` · 技能中 ${u.skillTables?.templets[u.nowSkill]?.name ?? u.nowSkill}` : ""} · ${parts.join(" · ")}`
+      + (f ? ` · ${"ASDC"[f.slot]} ${f.reason === "cool" ? "冷卻中" : f.reason === "mp" ? "MP 不足" : "此處不能使用"}` : "");
+  }
+
   /** HUD lines */
   statusLines(max = 8): string[] {
     const out: string[] = [];
@@ -417,8 +471,9 @@ export class StageNPCSim {
         + ` · ${s.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${s.line}${s.foot ? "" : " 空中"} · ${s.right ? "→" : "←"}`
         + ` · HP ${s.hp.toFixed(0)}/${s.maxHP}${s.invincible ? " · 無敵" : ""} · 命中 ${u.hitCount} · 被擊 ${u.hittedCount}`
         + (u.lastDamage && u.time - u.lastDamage.time < 1 ? ` · 受到 ${ReactType[u.lastDamage.react]} ${u.lastDamage.damage.toFixed(0)}` : "")
-        + (us.error ? ` · 錯誤 ${us.error}` : "")
-        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨`);
+        + (us.error ? ` · 錯誤 ${us.error}` : ""));
+      out.push(this.skillLine(u)
+        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨`);
     } else {
       const t = this.target;
       out.push(`目標 ${t.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${t.lineIndex}（玩家角色未載入）`);

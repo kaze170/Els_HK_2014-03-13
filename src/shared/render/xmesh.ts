@@ -22,6 +22,7 @@ import { defaultRenderParam, type CullMode, type GpuModel, type RenderParam, typ
 import { identity, type Mat4, type Vec3 } from "./math.ts";
 import { clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
 import { drawSorted, type DrawEntry, type WorldCamera } from "./world.ts";
+import { CollisionSet, modelCollisionTemplates, type CollisionData, type CollisionTemplate } from "../engine/npchit.ts";
 
 export interface XMeshAsset {
   model: Model;
@@ -53,6 +54,7 @@ export class XMeshDrawer {
   readonly assets = new Map<string, XMeshAsset | undefined>();
   readonly missing = new Set<string>();
   private readonly pools = new Map<XMeshInstance, GpuModel>();
+  private readonly attackTemplates = new Map<Model, CollisionTemplate[]>();
 
   constructor(readonly r: XRenderer) {}
 
@@ -164,6 +166,24 @@ export class XMeshDrawer {
     const root = inst.dxMatrix ?? billboardMatrix(BillboardType.BT_NONE, inst.scaleRotate(), inst.drawPosition(), identity(new Float32Array(16)));
     const world = combine(asset.model, sampleLocal(asset.model, clip, clip ? clipTicks(clip, inst.skin.currTime) : 0), root);
     return world.slice(i * 16, i * 16 + 16);
+  }
+
+  /**
+   * The skin anim's attack data (CKTDGXSkinAnim::GetAttackDataList: the mesh's ATTACK_SPHERE /
+   * ATTACK_LINE frames) at the current animation time, in world space; [] for a static mesh.
+   */
+  attackBoxes(inst: XMeshInstance): CollisionData[] {
+    const asset = this.assets.get(xmeshKey(inst.templet));
+    if (!asset || !inst.skin) return [];
+    let tpl = this.attackTemplates.get(asset.model);
+    if (!tpl) { tpl = modelCollisionTemplates(asset.model).filter((t) => t.attack); this.attackTemplates.set(asset.model, tpl); }
+    if (!tpl.length) return [];
+    const clip = inst.skin.clip;
+    const root = inst.dxMatrix ?? billboardMatrix(BillboardType.BT_NONE, inst.scaleRotate(), inst.drawPosition(), identity(new Float32Array(16)));
+    const world = combine(asset.model, sampleLocal(asset.model, clip, clip ? clipTicks(clip, inst.skin.currTime) : 0), root);
+    const set = new CollisionSet(tpl);
+    set.update(world);
+    return set.attack;
   }
 
   destroy(): void {

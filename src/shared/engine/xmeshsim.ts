@@ -21,6 +21,7 @@ import { invert, mul, rotationYawPitchRoll, transformPoint, identity, type Mat4,
 import type { Clip } from "../render/model.ts";
 import { defaultRand, randomNumber, type Rand } from "./particlesim.ts";
 import type { XMeshPlayerId, XMeshPlayers } from "./xmeshplayers.ts";
+import type { CollisionData } from "./npchit.ts";
 
 const DEG = Math.PI / 180;
 type Vec2 = [number, number];
@@ -333,6 +334,8 @@ export class XMeshInstance {
   dxMatrix?: Mat4;
   /** GetCloneFrame( name )->combineMatrix, provided by whoever holds the mesh's frames (the drawer) */
   boneMatrix?: (name: string) => Mat4 | undefined;
+  /** the skin anim's attack data (ATTACK_SPHERE / ATTACK_LINE frames) in world space, from the drawer */
+  attackBoxes?: () => readonly CollisionData[];
   /** the skin anim's matrix (= GetMatrix() but moved to pos + crash) */
   skinPos: Vec3;
 

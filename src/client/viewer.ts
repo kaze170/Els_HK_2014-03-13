@@ -26,7 +26,8 @@ import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
 import { addUserUnit, ELSWORD_SWORDMAN } from "../shared/render/user.ts";
-import type { UserKey } from "../shared/engine/usersim.ts";
+import type { UserKey, UserSkillTables } from "../shared/engine/usersim.ts";
+import { ELSWORD_DEFAULT_SLOTS, UC_ELSWORD_SWORDMAN } from "../shared/engine/skills.ts";
 import type { UserScript } from "../shared/engine/userstates.ts";
 import { attachDebugLines } from "../shared/render/debuglines.ts";
 import { NPCLua } from "../shared/engine/npclua.ts";
@@ -396,8 +397,8 @@ function npcScript(id: number): Promise<NPCScript | undefined> {
   }
   return p;
 }
-/** the keyboard drives the stage's user unit (engine/usersim.ts: arrows, Z, X; double-tap an arrow to dash) */
-const USER_KEY: Record<string, UserKey> = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", z: "z", x: "x", c: "c" };
+/** the keyboard drives the stage's user unit (engine/usersim.ts: arrows, Z, X; double-tap an arrow to dash; A S D C skills) */
+const USER_KEY: Record<string, UserKey> = { arrowleft: "left", arrowright: "right", arrowup: "up", arrowdown: "down", z: "z", x: "x", a: "a", s: "s", d: "d", c: "c" };
 window.addEventListener("keydown", (e: KeyboardEvent) => {
   const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement;
   if (!world?.npcs || typing) return;
@@ -405,9 +406,9 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   const uk = USER_KEY[k];
   if (uk) { e.preventDefault(); if (!e.repeat) world.npcs.user?.sim.press(uk); return; }
   if (e.repeat) return;
-  // B shows the collision / attack boxes, A toggles auto attack, R revives the user
+  // B shows the collision / attack boxes, Q toggles auto attack, R revives the user
   if (k === "b") showHitBoxes = !showHitBoxes;
-  else if (k === "a") world.npcs.autoAttack = !world.npcs.autoAttack;
+  else if (k === "q") world.npcs.autoAttack = !world.npcs.autoAttack;
   else if (k === "r") world.npcs.user?.sim.revive();
   else if (k === "f") followUser = !followUser;
 });
@@ -486,7 +487,7 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       // the NPCs' effect sets / particles / mesh players / damage effects (engine/npceffects.ts)
       try {
         const ids = [...new Set(placed.map((p) => p.unit.npcID))];
-        const rb = await fetch(`/api/npceffects?ids=${ids.join(",")}`);
+        const rb = await fetch(`/api/npceffects?ids=${ids.join(",")}&user=${ELSWORD_SWORDMAN.script}`);
         if (rb.ok) {
           const src = npcEffectSourcesFromBundle((await rb.json()) as NPCEffectBundle);
           const refs = {
@@ -517,7 +518,9 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
           const added = await addUserUnit(renderer, scene, ELSWORD_SWORDMAN,
             async (n) => { const b = await fetchAsset(n); return b ? loadModel(b) : undefined; }, (n) => loadTexture(n));
           scene.missing.push(...added.missing);
-          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel });
+          // the skills (GET /api/skills: engine/skills.ts tables for the class, A S D C = ELSWORD_DEFAULT_SLOTS)
+          const sk = await fetch(`/api/skills?class=${UC_ELSWORD_SWORDMAN}&extra=${ELSWORD_DEFAULT_SLOTS.join(",")}`).then((r) => (r.ok ? (r.json() as Promise<UserSkillTables>) : undefined)).catch(() => undefined);
+          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS } });
         }
       } catch (e) {
         console.warn("user unit unavailable", e);

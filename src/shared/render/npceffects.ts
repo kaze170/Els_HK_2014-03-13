@@ -49,7 +49,11 @@ export async function buildStageEffects(
   };
   const res = await loadParticleResources(r, { systems: src.systems, rand: o.rand, xet: loadXet }, refs.particles, loadModel, loadTexture, tex);
   const fx = new NPCEffects(src, drawer.resolver, o);
-  fx.xmeshes.onCreate = (inst) => { if (inst.skin) inst.boneMatrix = (n) => drawer.frameMatrix(inst, n); };
+  fx.xmeshes.onCreate = (inst) => {
+    if (!inst.skin) return;
+    inst.boneMatrix = (n) => drawer.frameMatrix(inst, n);
+    inst.attackBoxes = () => drawer.attackBoxes(inst);
+  };
   const particles: WorldParticles = {
     engine: fx.particles, objects: [], renderer: new ParticleRenderer(r.device, r.format, r.depthFormat, r.sampleCount),
     textures: res.textures, meshes: res.meshes, meshAssets: res.meshAssets, step: () => {},

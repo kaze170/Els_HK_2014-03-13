@@ -254,6 +254,20 @@ async function snapWorld(which: string): Promise<void> {
           for (const q of r1.particles) refs.particles.set(`${q.system}:${q.sequence}`, q);
           for (const n of r1.damage) refs.damage.add(n);
         }
+        // the user's skill effects (engine/usereffects.ts userEffectRefs)
+        if (!args.includes("--nouser")) {
+          const { userEffectRefs } = await import("../shared/engine/usereffects.ts");
+          const { readUserScript } = await import("../shared/engine/userstates.ts");
+          const { ELSWORD_SWORDMAN } = await import("../shared/render/user.ts");
+          const env = host.loadManager(ELSWORD_SWORDMAN.script);
+          if (env) {
+            const r1 = userEffectRefs(src, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script));
+            for (const n of r1.sets) refs.sets.add(n);
+            for (const m of r1.meshes) refs.meshes.set(`${m.player}:${m.name}`, m);
+            for (const q of r1.particles) refs.particles.set(`${q.system}:${q.sequence}`, q);
+            for (const n of r1.damage) refs.damage.add(n);
+          }
+        }
         const lq = sim.lq;
         se = await buildStageEffects(r, src, { sets: [...refs.sets], meshes: [...refs.meshes.values()], particles: [...refs.particles.values()], damage: [...refs.damage] },
           async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
@@ -273,7 +287,14 @@ async function snapWorld(which: string): Promise<void> {
         const added = await addUserUnit(r, scene, ELSWORD_SWORDMAN, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
           (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } });
         if (env && added.unit) {
-          const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), { startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel });
+          // the skills (engine/skills.ts): A S D C = --userslots (default MEGA_SLASH, FLAME_GEYSER, SWORD_WAVE, FATAL_FURY), MP --usermp (default 300)
+          const { loadSkillData, skillDataForClass, ELSWORD_DEFAULT_SLOTS, UC_ELSWORD_SWORDMAN } = await import("../shared/engine/skills.ts");
+          const slots = (opt("--userslots") ?? ELSWORD_DEFAULT_SLOTS.join(",")).split(",").map((x) => (x ? Number(x) : undefined));
+          const skillData = skillDataForClass(loadSkillData(createClientLua(assets, { record: true }).host), UC_ELSWORD_SWORDMAN, slots.filter((x): x is number => !!x));
+          const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), {
+            startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel,
+            mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots },
+          });
           console.log(`  npcsim user: ${ELSWORD_SWORDMAN.script} (${Object.keys(us.sim.script.states).length} states), ${added.unit.items?.length ?? 0} items, ${us.itemBoxes.reduce((n, x) => n + x.boxes.attack.length, 0) + us.boxes.attack.length} attack boxes${added.missing.length ? `; missing ${added.missing.join(", ")}` : ""}`);
         }
       }

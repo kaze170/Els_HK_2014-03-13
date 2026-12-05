@@ -575,13 +575,58 @@ column-vector form.
   (`remapTemplates`); the weapon adds ATTACK_LINE Sword (UpdateEquipCollisionData).
 - **Stage view** (`StageNPCSim.setUser`): the user spawns at the red team start (or `--target`),
   is the NPCs' AI target and takes their hits; its attacks hit NPCs through the same DamageCheck.
-  ←/→ walk (double tap: dash), ↑ jump, ↓ down-jump, Z / X attack, A auto attack (walks up and taps
-  Z), R revive, B boxes, F camera follow; the HUD shows the user's state, clip, HP and hits. The
+  ←/→ walk (double tap: dash), ↑ jump, ↓ down-jump, Z / X attack, A / S / D / C skills, Q auto
+  attack (walks up and taps Z), R revive, B boxes, F camera follow; the HUD shows the user's state, clip, HP and hits. The
   server serves the parsed script at `GET /api/userscript/<file>`. `gpusnap --npcsim S` adds the
   user (`--nouser`, `--userstate`, `--userkeys "t:key,t:key+,t:key-"`, `--userlog`, `--follow`).
-- **Not done:** skills (A/S/D/C specials, hyper mode), MP / soul gains, wall jump / climbing,
-  unit push, guard, buffs, other classes, slash traces, sounds (logged only), the user's effect
-  sets / damage effects.
+- **Not done:** hyper mode, soul gains, wall jump / climbing, unit push, guard, buffs, other
+  classes, slash traces, sounds (logged only).
+
+### Skills (`engine/skills.ts`, `engine/usersim.ts`, `engine/usereffects.ts`)
+- **Templets:** `loadSkillData` runs the skill scripts on a recording client Lua state (the
+  CX2SkillTree loaders stay unimplemented; their recorded calls carry each script's table): 544
+  skill templets (type, MP and cool time per level, use condition, power-rate type, abilities such
+  as SA_FORCE_DOWN_ABS), the power-rate tables 0–4, 1,393 skill-tree entries and the classes'
+  default skills. `skillDataForClass(d, 1, extra)` keeps the sword man's (the server serves it at
+  `GET /api/skills?class=1&extra=…`). `skillMP` / `skillCoolTime` / `skillAbility` /
+  `skillPowerRate` read a level; `checkSkillUseCondition` is GROUND / AIR.
+- **SpecialAttack** (CX2GUUser::CommonSpecialAttackEventProcess + the sword man's): A S D C are
+  slots 0–3 (Q W E R, slot B, is not simulated). Once per frame: the use condition, cool time
+  (STR_ID_226) and MP (STR_ID_2549) checks, MP −= cost, cool time = the level's, and the change
+  to the skill's state (`ELSWORD_SKILL_STATES`), whose DAMAGE_DATA is scaled by the level's power
+  rate (m_NowStateData.m_fPowerRate, also GetPowerRate for its effect sets). Called from the
+  ground states after Z / X, from JUMP_UP / DOWN / DASH_JUMP with ASUT_AIR, and through
+  SKILL_CANCEL_AFTER (COMBO_Z1 / Z2 after 0.01 s, the states' SKILL_CANCEL_AFTER). SKIP_POINT_C
+  counts A S D C; canNotAttack masks only Z / X.
+- **Skill states** (Elsword_SwordMan.lua tables + their C++ functions): MEGA_SLASH (1200: the
+  dash at 0.5 s, EffectSet_ELSWORD_MEGA_SLASH at 0.1 s), ASSAULT_SLASH (1201: ring + dust
+  particles at 0.37 s that follow the blade, RT_DOWN after 0.4 s), FLAME_GEYSER (1001: at 0.7666 s
+  the effect set at the weapon's TRACE_START0 with a custom position, GroundShockWaveBlue and
+  ImpactTickBlue), FATAL_FURY (1000: hit list cleared at 0.35 / 0.95 / 1.54 / 2.3 s, three
+  FatalFury02 + impact + shock-wave hits, RT_DOWN and dash × 1.5 back speed at 2.3 s, the
+  FatalFury01 mesh at 3.0 s), KICK (1204: fForceDownValue = −SA_FORCE_DOWN_ABS) and SWORD_WAVE
+  (1206: EFFECT_SET_LIST_EX, the projectile set at 0.45 s; WALK / DASH / SKILL_CANCEL_AFTER).
+- **Common state data:** EFFECT_SET_LIST(_EX) sets play once at their start time
+  (CommonFrameMove_EffectSet) and stop on their delete conditions (ESDC_DAMAGE_REACT /
+  STATE_END / DIE); STOP_OTHER_UNIT { t, time } calls StopOtherUnit( time / 2, 800 ) then
+  ( time, 700 ) on the other teams' units (CX2DungeonGame).
+- **Effects:** `UserEffectUnit` is CX2GUUser for CX2EffectSet / CX2DamageEffect (GetPos,
+  GetBonePos, GetWeaponBonePos from the attached weapon's frames, GetPowerRate) and the attacker
+  of its damage effects; `userEffectHooks` plays its sets / particles / meshes on the stage's
+  NPCEffects, and `userEffectRefs` preloads them (the server's `/api/npceffects?user=…`).
+- **Damage effects that hit** (`damageeffectsim.ts`): DAMAGE_DATA from the templet × the power
+  rate; while the mesh's (or global) time is in ATTACK_TIME, DamageCheck tests the skin mesh's
+  ATTACK_SPHERE / LINE frames (`XMeshDrawer.attackBoxes`) against the engine's `hitTargets`
+  (other teams, hit list with HIT_GAP / RE_ATTACK); AttackResult gives the owner its MP
+  (HIT_ADD_MP) and hit stop and plays HIT_PARTICLE / HIT_DAMAGE_EFFECT;
+  DAMAGE_DATA_CHANGE_TIME switches to DAMAGE_DATA_NEXT. The NPCs' damage effects hit the user
+  the same way.
+- **HUD / tools:** the stage HUD shows MP, the slots' names, MP costs and cool times and the
+  last failure (冷卻中 / MP 不足). `gpusnap --npcsim` gives the user skills (`--userslots
+  1200,1001,1206,1000`, `--usermp 300`); `--userkeys "1.0:s"` casts.
+- **Not done:** hyper (_HYPER states, the hyper stone), the way-of-sword MP × 0.7, NowLearnSkill,
+  ROLLING (1205, no table), memo / item cool-time changes, slot B, the skill cut-in / camera,
+  after images and slash traces, DamagePerSec.
 
 ## Verification
 
@@ -606,6 +651,7 @@ column-vector form.
 | NPC Lua hooks | `CX2GUNPC` / `CX2Game` / lua_tinker source | The 2,653 pairs run 20 s at 60 Hz with their Lua hooks (about 1.37 M hook calls): 0 Lua errors, no exception, no non-finite value. 4 pairs leave the line map, the same ones as with the hooks off. In stage 10 of dungeon 32200, WilliamPporu_Hard attacks only with its condition functions (`test/engine/npclua.test.ts`) |
 | NPC effects | `CX2EffectSet` / `CKTDGParticleSystem` / `CKTDGXMeshPlayer` / `CX2DamageEffect` Lua bindings | The 2,653 pairs run 20 s with hooks and effects: 355 effect sets (1,423 set effects; 3 entries name templets that are not shipped), 7,864 particle sequences, 204 mesh instances and 700 damage effects created, no exception, no non-finite particle, 0 Lua errors, no created name missing from the refs. Karuso_Battle_Master's MAGIC_ATTACK_C plays its sets and Lua damage effects deterministically (`test/engine/npceffects.test.ts`) |
 | Hits / damage | `KTDXCollision` / `CX2DamageManager` / `CX2GUNPC` source | Bee and Elsword box radii match AddCollisionData; Bee's DAMAGE_DATA / INVINCIBLE parse; the stand-in combo matches Elsword_SwordMan.lua; the 14 impact particles exist in game major. In El_Forest_West_Stage3 a level-10 Bee (HP 5,354) lunges, hits the stand-in once (DOWN), takes SMALL_DAMAGE from the front, dies in BEE_DYING_LAND, fades and ends in GUSI_DIE. One stage per world (345 worlds, 5,685 units, 43 models without boxes) runs 15 s with Lua, effects and the auto-attacking stand-in: no exception, no non-finite value, 4,426 player hits, 73 NPC hits, 56 kills; 26 Lua errors from script bugs reached only when states are interrupted (a nil global `pDamageEffect` in Lizardman_Older_Black, a missing `MovePos`), one unshipped particle (WALLY_9TH_Spark) (`test/engine/npchit.test.ts`) |
+| Skills | `CX2SkillTree` / `CX2GUUser::SpecialAttack` / `CX2GUElsword_SwordMan` / `CX2DamageEffect` source | 544 templets, power-rate tables 0–4, 1,393 tree entries, 52 classes' defaults, no script error; Elsword's skills 1000 / 1001 / 1200 / 1201 / 1204 / 1206 have the MP / cool times of the scripts. A S D C cast from WAIT and from COMBO_Z1 (SKILL_CANCEL_AFTER), spend MP, start the cool time and fail on cool time / MP / in the air; STOP_OTHER_UNIT, the code-played and EFFECT_SET_LIST_EX sets, KICK's force-down, FATAL_FURY's three impacts and mesh. A damage effect's attack boxes hit the other team on its HIT_GAP with the power-rate-scaled DAMAGE_DATA and give the owner HIT_ADD_MP; in El_Forest_West_Stage3 FLAME_GEYSER's pillar hits the Bees and returns MP (`test/engine/usersim.test.ts`, `test/engine/damageeffect.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -634,10 +680,10 @@ Oracle notes (Unicorn, 32-bit):
   stages 1 and 2 (`MOTION_MULTI_TEX_XET`, `MULTI_TEX_SPEED`) are not done. Placed NPCs do not run
   their state machine in the world view (the 副本 tab runs it). Worlds lack world layers (2D overlays), billboards, light flows, and lens
   flares: these are loaded but not drawn. No frustum culling.
-- **Player:** one class (Elsword sword man, basic equipment), no skills or special moves,
-  climbing, push, guard or MP; no other users / PvP.
-- **Damage effects:** visual side only (no damage manager, hit checks, lock-on, black holes or
-  follow-line). The impact point is (0, 0, 0) and the land is flat.
+- **Player:** one class (Elsword sword man, basic equipment), six skills without hyper mode; no
+  climbing, push, guard; no other users / PvP.
+- **Damage effects:** hits are checked against units only (not other damage effects, no
+  reflect); no lock-on, black holes or follow-line.
 - **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load
   only as recorded stub calls. `MappingCharSoundChange.lua` and `CorrelateUnitClassTemplet.lua`
   are not implemented.
