@@ -44,6 +44,8 @@ interface SceneItem {
   matrix: Mat4;
   state: DrawState;
   sky?: WorldSkyDome;
+  /** not drawn (SetShowObject( false )) */
+  hidden?: boolean;
   /** re-evaluate time-dependent state (animation, UV scroll, sky rotation, colour) */
   update(t: number): void;
 }
@@ -342,7 +344,7 @@ export interface SceneUnit {
    * A driven unit (npcsim.ts): the clip and its time come from here instead of looping `clip` on
    * the world clock; `matrix` may be rewritten in place between updates.
    */
-  drive?: () => { clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number };
+  drive?: () => { clip?: Model["clips"][number]; seconds: number; zeroMoveBone?: number; show?: boolean; alpha?: number };
 }
 
 /**
@@ -371,6 +373,14 @@ export function addSceneUnit(r: XRenderer, scene: WorldScene, u: SceneUnit): voi
       const local = sampleLocal(u.model, clip, ticks);
       // CKTDGXSkinAnim::UpdateAnimationFrame with m_bApplyMotionOffset: the move bone's x/z go to the unit
       if (d?.zeroMoveBone !== undefined) { local[d.zeroMoveBone * 16 + 12] = 0; local[d.zeroMoveBone * 16 + 14] = 0; }
+      // SetShowObject / m_RenderParam.color.a (the DYING_END fade turns alpha blending on)
+      it.hidden = d?.show === false;
+      const a = Math.max(0, Math.min(1, d?.alpha ?? 1));
+      if (a !== state.color[3]) {
+        state.color[3] = a;
+        state.alpha = !!u.alpha || a < 1;
+        u.g.param = toRenderParam(state, { fOutLineWide: u.outlineWidth, outLineColor: [0, 0, 0, 1] }, [0, 0, 0], true);
+      }
       combine(u.model, local, u.matrix, world);
       r.pose(u.g, world);
     },
@@ -486,7 +496,7 @@ export function drawSorted(entries: DrawEntry[]): number {
 export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: WorldScene, cam: WorldCamera): { drawn: number; particles: number } {
   const entries: DrawEntry[] = [];
   for (const it of scene.items) {
-    if (layerGroup(it.layer) < 0) continue;
+    if (layerGroup(it.layer) < 0 || it.hidden) continue;
     const c = transformPoint(it.matrix, it.center[0], it.center[1], it.center[2]);
     entries.push({
       layer: it.layer, forceLayer: it.forceLayer, alpha: it.state.alpha, hint: it.hint,

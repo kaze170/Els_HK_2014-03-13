@@ -21,8 +21,17 @@
  * CX2Game, ... to this sim); without it they are skipped (CONDITION_FUNCTION events are false, a
  * condition table's CONDITION_FUNCTION passes).
  *
- * Not simulated: other units (pushing / passing / damage: the NPC never dies here), group AI,
- * AI_FLY, line-map rects, bungee lines, extra damage (frozen / shock / slow), world triggers.
+ * Hits and damage (engine/npchit.ts): the state's DAMAGE_DATA is loaded at state start; inside
+ * an ATTACK_TIME window (after the event intervals) CommonFrameMove runs DamageCheck through
+ * `hooks.damageCheck` (the world owns the boxes) and AttackResult on what it hit (bHit, stop
+ * time, the hit list). `damageReact` is CX2GUNPC::DamageReact + DamageReactStateChange (back
+ * speed, STOP_TIME_DEF, the SMALL / BIG / DOWN / UP / FLY reaction states, INVINCIBLE and
+ * SUPER_ARMOR(_TIME) windows, HP), CommonEventProcess starts the DYING_* states at HP <= 0, and
+ * a DYING_END state fades the unit out after its motion (alpha -= 1.5 / s) and ends it (GUSI_DIE).
+ * A stop time (> 0) freezes DoFrameMove except the pending state change.
+ *
+ * Not simulated: pushing / passing other units, group AI, AI_FLY, line-map rects, bungee lines,
+ * extra damage (frozen / shock / slow), world triggers, DIE_FLY, revenge, guard, defence rate.
  * Speed rates (GetWalkSpeed / GetJumpSpeed / move-speed power) are 1, GetEnableDash() is true.
  *
  * All randomness goes through one MSVC rand() stream (msvcRand), consumed in the client's order
@@ -30,6 +39,7 @@
  */
 import { LineType, type LineData, type LineMap, type Vec3 } from "./linemap.ts";
 import { LineQuery } from "./linequery.ts";
+import { defaultDamageData, finalDamage, HitUnitList, ReactType, type DamageData, type DamageHit, type HitResult } from "./npchit.ts";
 import { GUSI_DIE, GUSI_PLAY, SCT, XAnimPlayType, type NPCConditionTable, type NPCEffectSetToPlay, type NPCScript, type NPCSoundPlay, type NPCState } from "./npcstates.ts";
 import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, RAND_MAX, type Rand } from "./particlesim.ts";
@@ -58,6 +68,12 @@ export interface NPCSimHooks {
   playEffectSet?(name: string, opt: { hyper: boolean; lifeTime: number; useAnimationTiming: boolean }): unknown;
   stopEffectSet?(handle: unknown): void;
   playSound?(sound: NPCSoundPlay): void;
+  /** DamageCheck with the NPC's attack boxes and its current DamageData (hit list included); the hits */
+  damageCheck?(npc: NPCSim, data: DamageData): HitResult[];
+  /** after AttackResult for one hit (impact particles, ...) */
+  attackResult?(npc: NPCSim, hit: HitResult): void;
+  /** after DamageReact took HP (damage numbers, ...) */
+  damaged?(npc: NPCSim, hit: DamageHit, react: ReactType, damage: number): void;
 }
 
 /**
@@ -102,9 +118,13 @@ export interface NPCSimOptions {
   hardLevel?: number;
   hp?: number;
   mp?: number;
+  /** attack / defence (SetNPCStat); 0 without */
+  stat?: { atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number };
+  /** the unit's team (TN_MONSTER = 1 by default) */
+  team?: number;
 }
 
-export interface NPCSimLogEntry { time: number; kind: "state" | "ai" | "effect" | "sound" | "lua"; text: string }
+export interface NPCSimLogEntry { time: number; kind: "state" | "ai" | "effect" | "sound" | "lua" | "hit"; text: string }
 
 const PLAY_TYPE: Record<XAnimPlayType, AniPlayType> = { [XAnimPlayType.XAP_LOOP]: "XAP_LOOP", [XAnimPlayType.XAP_ONE]: "XAP_ONE", [XAnimPlayType.XAP_ONE_WAIT]: "XAP_ONE_WAIT" };
 
@@ -189,7 +209,7 @@ export class NPCSim {
   readonly timers: NPCTimer[] = Array.from({ length: 10 }, () => new NPCTimer());
   /** SetEffectSet_LUA / SetDamageEffect_LUA / Set{Major,Minor}Particle_LUA slots */
   readonly luaSlots = new Map<string, unknown>();
-  /** m_bDamagedThisFrameMove (never set: nothing damages the NPC yet) */
+  /** m_bDamagedThisFrameMove (set by damageReact, cleared at the next frame) */
   damagedThisFrame = false;
   show = true;
   showGage = true;
@@ -197,6 +217,40 @@ export class NPCSim {
   aiEnabled = true;
   /** SetAddRotateDegree_LUA (m_AddRotateDegree, added to the render rotation) */
   addRotateDegree: Vec3 = [0, 0, 0];
+
+  // --- hits / damage (CX2DamageManager, engine/npchit.ts) ---
+  team: number;
+  stat: { atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number };
+  /** m_DamageData: the state's DAMAGE_DATA (set at state start) */
+  damageData: DamageData = defaultDamageData();
+  /** m_DamageData.hitUnitList */
+  readonly hitList = new HitUnitList();
+  /** unitCondition.bHit: the state's attack hit something (ATTACK_SUCCESS) */
+  attackSuccess = false;
+  /** unitCondition.fStopTime (hit stop) */
+  stopTime = 0;
+  /** stateParam.bInvincible */
+  invincible = false;
+  private invincibleTime: [number, number] = [-1, -1];
+  private forceInvincibleTime = 0;
+  /** stateParam.bSuperArmor */
+  superArmor = false;
+  private globalSuperArmorTime = 0;
+  /** m_FlyCount */
+  flyCount = 0;
+  /** unitCondition.bAttackerFront (the last hit came from the side the NPC faces) */
+  attackerFront = true;
+  /** m_bDyingStart / m_bDyingInSky */
+  dyingStart = false;
+  dyingInSky = false;
+  /** m_RenderParam.color.a (the DYING_END fade) */
+  alpha = 1;
+  /** SetEnableAttackBox: attack-box name -> enabled (boxes not listed are enabled) */
+  readonly attackBoxEnabled = new Map<string, boolean>();
+  hitCount = 0;
+  hittedCount = 0;
+  /** the last damage taken (HUD) */
+  lastDamage?: { time: number; react: ReactType; damage: number };
 
   constructor(readonly script: NPCScript, lineMap: LineMap | LineQuery, clips: Clip[], opt: NPCSimOptions) {
     this.lq = lineMap instanceof LineQuery ? lineMap : new LineQuery(lineMap);
@@ -228,6 +282,8 @@ export class NPCSim {
     this.hardLevel = opt.hardLevel ?? 0;
     this.maxHP = this.nowHP = opt.hp ?? 1000;
     this.nowMP = opt.mp ?? 0;
+    this.team = opt.team ?? 1;
+    this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 0, atkMagic: 0, defPhysic: 0, defMagic: 0 };
     for (const st of Object.values(script.states)) this.stateElapsed.set(st.id, st.initElapsedTime);
     if ((opt.ai ?? true) && script.ai && !script.ai.noBrain) this.ai = new NPCAI(this);
     const start = script.stateTypes.START_STATE || script.stateTypes.WAIT_STATE || 0;
@@ -258,11 +314,11 @@ export class NPCSim {
     this.dirDegree[1] = flipDeg(this.dirDegree[1]);
   }
 
-  /** StateChange: queue `id` (rejected for unknown states and while its STATE_COOL_TIME runs). */
-  stateChange(id: number): boolean {
+  /** StateChange: queue `id` (rejected for unknown states and while its STATE_COOL_TIME runs, unless forced). */
+  stateChange(id: number, force = false): boolean {
     const st = this.script.states[id];
     if (!st) return false;
-    if (st.coolTime > 0) {
+    if (st.coolTime > 0 && !force) {
       if ((this.stateElapsed.get(id) ?? 0) < st.coolTime) return false;
       this.stateElapsed.set(id, 0);
     }
@@ -305,6 +361,12 @@ export class NPCSim {
       this.commonStateStart();
     }
     if (this.gameState === GUSI_DIE) return;
+    // OnFrameMove: a stop time freezes the frame (DoFrameMove( true ))
+    if (this.stopTime > 0) {
+      this.stopTime = Math.max(0, this.stopTime - dt);
+      return;
+    }
+    this.damagedThisFrame = false;
     for (const st of Object.values(this.script.states)) if (st.coolTime > 0) this.stateElapsed.set(st.id, (this.stateElapsed.get(st.id) ?? 0) + dt);
     // CommonFrameMoveHost
     if (this.aiEnabled) this.ai?.frameMove(dt);
@@ -356,7 +418,22 @@ export class NPCSim {
     if (st.neverMove) { this.speed.x = this.speed.y = 0; }
     this.intervals = st.eventIntervals.map((iv) => ({ x: iv, y: iv, z: 0 }));
     this.rand(); // ARA_CHARACTER_BASE: the state's sound-set roll (rand() % 100 + 1)
-    if (st.dyingEndImmediate) this.gameState = GUSI_DIE;
+    if (st.dyingEndImmediate) { this.nowHP = 0; this.show = false; this.gameState = GUSI_DIE; }
+    // hits: SetDamageDataFromLUA( "DAMAGE_DATA" ) (ENABLE / DISABLE_ATTACKBOX apply now), bHit
+    this.damageData = st.damageData ? structuredClone(st.damageData) : defaultDamageData();
+    this.hitList.clear();
+    for (const n of this.damageData.enableAttackBox) this.attackBoxEnabled.set(n, true);
+    for (const n of this.damageData.disableAttackBox) this.attackBoxEnabled.set(n, false);
+    this.attackSuccess = false;
+    this.superArmor = st.superArmor;
+    if (st.globalSuperArmorTime !== undefined) this.globalSuperArmorTime = st.globalSuperArmorTime;
+    this.invincibleTime = [st.invincible[0], st.invincible[1]];
+    this.invincible = st.invincible[0] <= 0 && st.invincible[1] > 0;
+    if (st.invincible[2] > 0) this.forceInvincibleTime = st.invincible[2];
+    // the dying states (DyingStart) and DYING_SPEED
+    const T = this.script.stateTypes;
+    if (this.nowState && (this.nowState === T.DYING_LAND_FRONT || this.nowState === T.DYING_LAND_BACK || this.nowState === T.DYING_SKY || this.nowState === T.DYING_FLY)) this.dyingStart = true;
+    if (st.dyingEnd && this.nowHP <= 0 && st.dyingSpeed !== 1) { this.animSpeed = st.dyingSpeed; this.timedAnimSpeed = 0; this.resetAnimSpeed(); }
     if (st.luaStateStart) this.lua?.call(st.luaStateStart, this);
   }
 
@@ -394,9 +471,14 @@ export class NPCSim {
       }
     }
     if (this.coolTime > 0) { this.coolTime -= dt; if (this.coolTime <= 0) this.coolTime = 0; }
+    // SUPER_ARMOR_TIME windows and the global super armor timer
+    const at = this.anim.currTime;
+    if (st.superArmorTimes.length) this.superArmor = st.superArmorTimes.some((w) => at >= w.start && at <= w.end) || st.superArmor;
+    if (this.globalSuperArmorTime > 0) { this.superArmor = true; this.globalSuperArmorTime -= dt; }
     this.physicProcess();
     if (this.passive.x !== -1) this.speed.x = this.passive.x;
     if (this.passive.y !== -1) this.speed.y = this.passive.y;
+    if (this.damageData.reAttack) this.hitList.decay(dt);
     // NPCFunc->CommonFrameMoveFunc, COMMON_FRAME_FUNC, NPCFunc->FrameMoveFunc, LUA_FRAME_MOVE_FUNC
     if (this.lua) {
       if (this.script.commonFrameFunc) this.lua.call(this.script.commonFrameFunc, this);
@@ -407,6 +489,155 @@ export class NPCSim {
       iv.y += dt;
       if (iv.x < iv.y) { iv.z = 1; iv.y = Math.min(iv.y - iv.x, iv.x); } else iv.z = 0;
     }
+    // ATTACK_TIME windows: DamageCheck, then AttackResult for each hit
+    const now = this.state;
+    if (now && this.hooks.damageCheck) {
+      for (const w of now.attackTimes) {
+        const t = this.anim.currTime;
+        if (!(t > w.start && t < w.end)) continue;
+        const hits = this.hooks.damageCheck(this, this.damageData);
+        if (!hits.length) continue;
+        this.attackSuccess = true;
+        for (const h of hits) this.attackResult(h);
+      }
+    }
+    // INVINCIBLE window / forced invincibility
+    if (this.invincibleTime[0] !== -1 && this.invincibleTime[1] !== -1) {
+      const t = this.anim.currTime;
+      this.invincible = this.invincibleTime[0] <= t && this.invincibleTime[1] > t;
+    }
+    if (this.forceInvincibleTime > 0) { this.forceInvincibleTime = Math.max(0, this.forceInvincibleTime - dt); }
+    if (this.forceInvincibleTime > 0) this.invincible = true;
+    // DYING_END: fade out after the motion
+    if (now?.dyingEnd && this.anim.animEnd) {
+      if (this.alpha > 0) this.alpha -= 1.5 * dt;
+      else this.show = false;
+    }
+  }
+
+  /** IsSuperArmor (no buffs) */
+  isSuperArmor(): boolean { return this.superArmor; }
+
+  /** CX2GUNPC::AttackResult for one hit (no MP / soul / damage light) */
+  private attackResult(h: HitResult): void {
+    if (h.react === ReactType.NO_DAMAGE || h.react === ReactType.SENSOR) return;
+    this.nowMP = Math.min(this.maxMP, this.nowMP + 2);
+    this.stopTime = this.damageData.stopTimeAtt;
+    if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
+    this.note("hit", `hit ${ReactType[h.react]}`);
+    this.hooks.attackResult?.(this, h);
+  }
+
+  /**
+   * CX2GUNPC::DamageReact (+ DamageReactStateChange): what a hit does to this NPC. Returns the
+   * react result (NO_DAMAGE when dead / invincible: no hit-list entry, no AttackResult).
+   */
+  damageReact(hit: DamageHit): ReactType {
+    const d = hit.data;
+    const react = d.reactType;
+    this.randomTableIndex = (this.randomTableIndex + 1234) % RANDOM_NUMBER_COUNT;
+    this.attackerFront = true;
+    if (d.forceFly) this.flyCount = 0;
+    else if (react === ReactType.UP || react === ReactType.FLY || react === ReactType.DRAG_UP) this.flyCount++;
+    if (this.nowHP <= 0 || this.gameState === GUSI_DIE) return ReactType.NO_DAMAGE;
+    if (this.invincible && react !== ReactType.THROW) return ReactType.NO_DAMAGE;
+    if (react === ReactType.CREATE_DAMAGE_EFFECT || react === ReactType.CREATE_EFFECT_SET) return react;
+    this.damagedThisFrame = true;
+    // which side the attacker is on
+    const a = hit.attacker.pos;
+    const dx = a[0] - this.pos[0], dz = a[2] - this.pos[2];
+    let front = this.dirVector[0] * dx + this.dirVector[2] * dz >= 0;
+    if (!this.right) front = !front;
+    let viewDamageDir = false;
+    if (d.arrangedFly) { viewDamageDir = hit.attacker.right === this.right; front = !viewDamageDir; }
+    this.attackerFront = front;
+    // back speed
+    const superArmor = this.isSuperArmor();
+    if (!superArmor) {
+      switch (react) {
+        case ReactType.FLIP_SAME_DIR: this.speed.x = -d.backSpeed.x; break;
+        case ReactType.NO_DAMAGE: case ReactType.DUMMY_DAMAGE: break;
+        default:
+          if (d.arrangedFly) this.speed.x = viewDamageDir ? d.backSpeed.x : -d.backSpeed.x;
+          else this.speed.x = front ? -d.backSpeed.x : d.backSpeed.x;
+      }
+    }
+    if (!superArmor && react !== ReactType.DUMMY_DAMAGE && react !== ReactType.NO_DAMAGE) {
+      this.stopTime = d.stopTimeDef;
+      this.coolTime = 0;
+    }
+    this.damageReactStateChange(d, react, front);
+    let damage = 0;
+    if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
+      damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      this.hittedCount++;
+      this.nowHP = Math.max(0, this.nowHP - damage);
+      this.nowMP = Math.min(this.maxMP, this.nowMP + 3);
+      this.lastDamage = { time: this.time, react, damage };
+    }
+    this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)} (HP ${this.nowHP.toFixed(0)})`);
+    this.hooks.damaged?.(this, hit, react, damage);
+    return react;
+  }
+
+  /** CX2GUNPC::DamageReactStateChange (no ride / guard / defence-rate / revenge branches) */
+  private damageReactStateChange(d: DamageData, react: ReactType, front: boolean): void {
+    const T = this.script.stateTypes;
+    const go = (id: number | undefined) => { if (id) this.stateChange(id, true); };
+    const low = this.pos[1] - this.landPos[1] < R * 7;
+    const sa = this.isSuperArmor();
+    switch (react) {
+      case ReactType.SMALL_DAMAGE: case ReactType.FLIP_SAME_DIR:
+        if (sa) break;
+        if (low) {
+          if (this.speed.y > 0) this.speed.y = 0;
+          go(front ? T.SMALL_DAMAGE_LAND_FRONT : T.SMALL_DAMAGE_LAND_BACK);
+        } else {
+          this.speed.y = d.backSpeed.y + 700;
+          this.speed.x += front ? -this.script.physic.walkSpeed / 3 : this.script.physic.walkSpeed / 3;
+          go(T.SMALL_DAMAGE_AIR || (front ? T.SMALL_DAMAGE_AIR_FRONT : T.SMALL_DAMAGE_AIR_BACK));
+        }
+        break;
+      case ReactType.BIG_DAMAGE:
+        if (sa) break;
+        if (low) {
+          if (this.speed.y > 0) this.speed.y = 0;
+          go(front ? T.BIG_DAMAGE_LAND_FRONT : T.BIG_DAMAGE_LAND_BACK);
+        } else {
+          this.speed.y = d.backSpeed.y;
+          go(T.BIG_DAMAGE_AIR || (front ? T.BIG_DAMAGE_AIR_FRONT : T.BIG_DAMAGE_AIR_BACK));
+        }
+        break;
+      case ReactType.DOWN:
+        if (sa) break;
+        if (this.footOnLine) {
+          if (this.speed.y > 0) this.speed.y = 0;
+          go(front ? T.DOWN_DAMAGE_LAND_FRONT : T.DOWN_DAMAGE_LAND_BACK);
+        } else {
+          this.speed.y = d.backSpeed.y;
+          go(T.DOWN_DAMAGE_AIR);
+        }
+        break;
+      case ReactType.UP:
+        if (sa) break;
+        this.speed.y = this.flyCount > 2 ? d.backSpeed.y / (this.flyCount - 1) : d.backSpeed.y;
+        go(T.UP_DAMAGE);
+        break;
+      case ReactType.FLY:
+        if (sa) break;
+        this.speed.y = this.flyCount > 2 ? d.backSpeed.y / (this.flyCount - 1) : d.backSpeed.y;
+        go(front ? T.FLY_DAMAGE_FRONT : T.FLY_DAMAGE_BACK);
+        break;
+      case ReactType.DRAG_UP:
+        if (sa) break;
+        this.speed.y = d.backSpeed.y;
+        go(front ? T.FLY_DAMAGE_FRONT : T.FLY_DAMAGE_BACK);
+        break;
+      default:
+        break;
+    }
+    // FLIP_DIR (basic NPCs; boss names are not tracked here)
+    if ((react === ReactType.SMALL_DAMAGE || react === ReactType.BIG_DAMAGE) && d.flipDirOnHit && !this.state?.neverMove && !sa) this.setIsRightNow(!this.right);
   }
 
   private effectSetFrame(list: NPCEffectSetToPlay[], st: NPCState): void {
@@ -550,6 +781,26 @@ export class NPCSim {
   private commonEventProcess(): void {
     const st = this.state;
     if (!st) return;
+    // dying: HP <= 0 outside DYING_END / NEVER_DIE_THIS_STATE states
+    if (this.nowHP <= 0 && !st.dyingEnd && !st.neverDie) {
+      const T = this.script.stateTypes;
+      if (this.footOnLine) {
+        if (!this.dyingInSky) this.stateChange((this.attackerFront ? T.DYING_LAND_FRONT : T.DYING_LAND_BACK) ?? 0);
+        else this.stateChange(T.DYING_SKY ?? 0);
+      } else {
+        if (this.script.skyDie) this.stateChange(T.DYING_SKY ?? 0);
+        this.dyingInSky = true;
+        this.landConnect = false;
+        this.passive = { x: -1, y: -1 };
+        this.gAccel = this.script.physic.gAccel;
+      }
+      return;
+    }
+    if (st.dyingEnd) {
+      this.aiEnabled = false;
+      if (!this.show && this.anim.animEnd) this.gameState = GUSI_DIE;
+      return;
+    }
     if (this.aiMessage === SCT.AI_DIR_CHANGE && st.allowDirChange) this.setIsRightNow(this.aiRight);
     if (this.changePending) return;
     if (this.nowState === this.script.stateTypes.WAIT_STATE && this.coolTime > 0) return;
@@ -627,6 +878,9 @@ export class NPCSim {
     if (c.higherThanPosY !== -1 && this.pos[1] <= c.higherThanPosY) return false;
     if (c.viewTargetDirection && this.isTargetFront()) return false;
     if (c.footOnLine && !this.footOnLine) return false;
+    if (c.myHPLessThanPercent !== -1 && 100 * this.nowHP / this.maxHP > c.myHPLessThanPercent) return false;
+    if (c.myHPMoreThanPercent !== -1 && 100 * this.nowHP / this.maxHP < c.myHPMoreThanPercent) return false;
+    if (c.attackSuccess && !this.attackSuccess) return false;
     if (c.sameLineWithTarget && (!t || t.lineIndex !== this.lastTouchLine)) return false;
     // CONDITION_FUNCTION (true when no Lua host runs the script)
     if (c.conditionFunction && this.lua && !this.lua.condition(c.conditionFunction, this)) return false;

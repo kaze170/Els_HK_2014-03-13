@@ -31,8 +31,8 @@ data/*.kom ──► formats/kom ──► AssetSource (flat, case-insensitive n
 | `src/shared/` | Platform-independent code. It runs in Bun and in the browser, and must not import `node:*`. |
 | `src/shared/formats/` | Binary formats. Each file is a port of the client's reader and cites the original function. |
 | `src/shared/lua/` | LuaJIT 2.0.2 bytecode VM (`bytecode`, `vm`, `types`, `debug`), MSVC number formatting (`number`, `msvcfltout`), and the stdlib (`lib/`). |
-| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI), `npclua` (the NPC scripts' Lua hooks against engine bindings backed by the sim), `randomtable` (CKTDXRandomNumbers' table), `npceffects` (g_pX2Game's effect set / particle / mesh-player / damage-effect managers for the NPCs) and `massfile` (KGCMassFileManager name mapping). |
-| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), and `raster` (CPU reference rasterizer). |
+| `src/shared/engine/` | The client's Lua environment: `luahost` (lua_tinker / KLuaManager semantics), `startup` (LoadLuaEnum and friends), `bindings.json` (engine classes and methods recovered from `x2.exe`), `kluamanager` (KLuaManager value access), `unitmanager` (CX2UnitManager data loaders), `world` / `linemap` (CX2WorldManager, CX2World, CKTDGLineMap), `particles` / `particlesim` (CKTDGParticleSystem), `xmeshplayers` / `xmeshsim` (CKTDGXMeshPlayer, CKTDGXSkinAnim play state), `effectsets` / `effectsetsim` (CX2EffectSet templets and instances), `damageeffects` / `damageeffectsim` (CX2DamageEffect templets and instances), `camerashake` (CKTDGCamera shakes), `effectsetunit` (preview: which character / clip a set belongs to), `dungeon` (CX2DungeonManager, CX2Dungeon, stages, sub-stages, NPC placement), `linequery` (CKTDGLineMap spatial queries), `npcstates` / `npcsim` (CX2GUNPC state data, the state machine and CX2GUNPCAI), `npclua` (the NPC scripts' Lua hooks against engine bindings backed by the sim), `randomtable` (CKTDXRandomNumbers' table), `npceffects` (g_pX2Game's effect set / particle / mesh-player / damage-effect managers for the NPCs), `npchit` (DamageData, collision / attack boxes, KTDXCollision, DamageCheck, GetFinalDamage) and `massfile` (KGCMassFileManager name mapping). |
+| `src/shared/render/` | `math` (D3DX row-major conventions), `model` (one representation for `.x` / KSM / KME), `gpu` (XRenderer.fx in WGSL), `world` (world scene: draw order, sky domes, cameras, units), `dungeon` (stage NPCs in a world scene), `particles` / `particleview` and `xmesh` (mesh-player drawing and preview), `effectset` (effect-set preview with a posed unit), `npcsim` / `npceffects` (the stage view's live NPCs, hits and effects), `debuglines` (collision-box wireframes), and `raster` (CPU reference rasterizer). |
 | `src/node/` | Bun-only adapters: `KomAssets` (reads straight from `.kom`, no extraction), `DirAssets`, headless Dawn device, and PNG writer. |
 | `src/server/main.ts` | Dev server (`bun run dev`, 0.0.0.0:3000). Serves the viewer bundle, `/asset/<name>` (after the mass-file mapping), `/api/search`, `/api/items`, `/api/item/<id>`, `/api/npcs`, `/api/npc/<id>`, `/api/worlds`, `/api/world/<id>`, `/api/dungeons`, `/api/dungeon/<id>`, `/api/dungeon/<id>/stage/<s>?sub=`, `/api/particles`, `/api/particle/<system>/<name>`, `/api/xmeshes`, `/api/xmesh/<player>/<name>`, `/api/effectsets` and `/api/effectset/<ui|game>/<name>`. |
 | `src/client/` | WebGPU viewer: models, equipment, items, NPCs, clips, XRenderer techniques, whole worlds, dungeon stages, particles, mesh players and effect sets. State lives in the URL hash. |
@@ -404,9 +404,10 @@ column-vector form.
   target is a stand-in "player" at the first red-team start position, walked along the lines
   with ←/→. `gpusnap --dungeon ID --npcsim S [--target x,y,z]` renders the stage after S seconds.
 - **Not done:**
-  - Other units: push / pass, damage and HP (no dying), and other NPCs as targets.
+  - Other units: push / pass, and other NPCs as targets (damage, HP and dying: see Hits below).
   - Group AI, AI_FLY, escape / flee, target priorities other than TP_RANDOM, and the remaining
-    condition-table fields (HP / MP, flags, commands, user counts, timers).
+    condition-table fields (MP, flags, commands, user counts, timers; MY_HP_LESS / MORE_THAN_PERCENT
+    and ATTACK_SUCCESS are read).
   - Line-map rects, bungee lines, extra damage (frozen / shock / slow) and triggers.
   - Sounds are reported in the HUD log only.
   - FollowTargetPath's jump / down probes are an approximation of the client's.
@@ -481,8 +482,59 @@ column-vector form.
 - **Preview:** the 副本 tab and `gpusnap --npcsim S` (`--noeffects` turns them off) draw the
   effects; the HUD / log shows the live set / particle / mesh / damage-effect counts.
 - **Not done:** sounds, camera shakes (simulated, not applied to the view), screen clears,
-  damage checks and hit effects, slash traces, weapon particles (AttachWeaponParticle_LUA) and the
+  slash traces, weapon particles (AttachWeaponParticle_LUA) and the
   NPCs' native C++ effects (X2GUNPCFunc.cpp StepSmoke / DownSmoke ...).
+
+### Hits and damage (`engine/npchit.ts`, `render/debuglines.ts`)
+- **Boxes:** `modelCollisionTemplates` is CKTDXDeviceXSkinMesh::AddCollisionData: every frame
+  named COLLISION_* / ATTACK_* (SPHERE<n>[_name], LINE_START<n>[_name] + LINE_END<n>, GUARD at the
+  front of the collision list). The radius is D3DXFrameCalculateBoundingSphere of the frame's
+  helper meshes (on the frame itself, as in Motion_Elsword.x, or on a child frame, as in
+  Motion_Bee_Basic.x); boxes with radius 0 are skipped. `CollisionSet` poses them from the
+  combined frame matrices (point = frame translation, radius × the frame's x scale,
+  GetScaleRadius); SetEnableAttackBox toggles attack boxes by name. Bee: collision 69.28 /
+  103.92 / 51.96, attack Head 69.28 / Bee 60.62; Elsword: Face 46.77, Upbody 44.17, Lowbody
+  51.96, Lfoot / Rfoot 38.97.
+- **Tests:** SphereToSphere (d < r1 + r2, midpoint), LineToSphere (the centre's projection,
+  rejected behind the start or beyond the length), LineToLine (linequery's, eps = rA + rB) and
+  CollisionDataCheck: disabled boxes skipped, a guard contact keeps scanning, the first non-guard
+  contact hits (at the guard point if one was touched), guard only = CT_GUARD.
+- **DamageData:** SetDamageDataFromLUA's keys and defaults (REACT_TYPE, DAMAGE { PHYSIC, MAGIC },
+  BACK_SPEED_X / Y, STOP_TIME_ATT / DEF, RE_ATTACK + HIT_GAP, ENABLE / DISABLE_ATTACKBOX,
+  FORCE_FLY, ARRANGED_FLY, FLIP_DIR, DUNGEON_RATE, ...). `readState` adds DAMAGE_DATA,
+  SUPER_ARMOR_TIME%d (with the global flag), INVINCIBLE { start, end, force, show } and
+  NEVER_DIE_THIS_STATE; INIT_COMPONENT SKY_DIE.
+- **NPC attacks** (`NPCSim`): state start loads the DamageData (attack-box toggles applied, hit
+  list and bHit cleared). After the event intervals, each ATTACK_TIME window whose
+  `start < animTime < end` runs DamageCheck through `hooks.damageCheck`; UnitToUnit skips the own
+  team, the attacker, dead units and the hit list, and calls the defender's DamageReact. A hit
+  sets bHit (ATTACK_SUCCESS), the attacker's STOP_TIME_ATT and, with RE_ATTACK, the hit list
+  decays by HIT_GAP.
+- **NPC reactions** (`NPCSim.damageReact`): NO_DAMAGE when dead or invincible; attacker side from
+  the dir vector (flipped when facing left, ARRANGED_FLY by facing); back speed (FLIP_SAME_DIR,
+  front / back); STOP_TIME_DEF unless super armor; DamageReactStateChange for SMALL / BIG (land
+  when < 210 above the land height, else AIR with BACK_SPEED_Y + 700 / BACK_SPEED_Y), DOWN, UP /
+  FLY (fly count), DRAG_UP and FLIP_DIR; GetFinalDamage's main term
+  (`atk × rate × max(0, 1 − def / (348 + 62 × attacker level)) × DUNGEON_RATE`). Super armor =
+  a SUPER_ARMOR_TIME window, the state flag or the global timer; invincibility = the INVINCIBLE
+  window or its forced time. A stop time freezes DoFrameMove (the queued state change still runs).
+- **Dying:** at HP <= 0 outside DYING_END / NEVER_DIE states, CommonEventProcess goes to
+  DYING_LAND_FRONT / BACK on a line (by the last attacker side), DYING_SKY in the air with
+  SKY_DIE, else waits to land. A DYING_END state plays at DYING_SPEED, fades (alpha −1.5 / s)
+  after its motion, hides and ends in GUSI_DIE; DYING_END_IMMEDIATE ends at once. NPC HP / attack
+  / defence come from NPCStat + hard level × the stage level (`npcLevelStat`, StageUnit.stat).
+- **Stage view** (`StageNPCSim`): each unit gets its model's boxes posed from NPCPose; NPCs attack
+  the stand-in player (Elsword's three collision spheres, HP, knock-back along its line) and other
+  teams. `playerAttack` (Z) swings Elsword's ESSI_COMBO_Z1..Z4 DAMAGE_DATA (checked against
+  Elsword_SwordMan.lua) with a sphere in front of the stand-in; X toggles auto attack, B draws the
+  boxes (`debuglines`: line lists over the scene, collision green, attack red, guard yellow,
+  player blue, swing orange). Impacts create the client's particles: FireDamageImpact* when an NPC
+  hits, DamageImpact* when the user hits (`npcEffectRefs` always includes them). Faded units are
+  hidden (SceneUnit drive `show` / `alpha`). `gpusnap --npcsim S --autoattack --boxes`.
+- **Not done:** hit / evasion rolls, criticals, buffs, enchants, guard reduction, revenge and
+  reflect, DIE_FLY, damage effects as attackers, MP / soul gains, damage numbers, the 2-D
+  ATTACK_TIME projectile sequence, the hit white blink, StopAllUnit lists, camera crash and the
+  stand-in's own motions / reactions.
 
 ## Verification
 
@@ -506,6 +558,7 @@ column-vector form.
 | NPC state machine | `CX2GUNPC` / `CX2GUNPCAI` / `CKTDGLineMap` source | Bee.lua parses (23 states, no missing table or unknown next state). In El_Forest_West_Stage3 it runs deterministically (MSVC rand() seed 1): START → WAIT → WALK → WAIT → ATTACK, then the 10 s random jump (JUMP_UP → JUMP_DOWN → LANDING), never below its line. Every (NPC, world) pair placed by the 229 dungeons (2,653 pairs, 666 scripts) runs 5 s at 60 Hz: no exception and no non-finite position or rotation. 27 states name a clip their model lacks (`test/engine/npc.test.ts`) |
 | NPC Lua hooks | `CX2GUNPC` / `CX2Game` / lua_tinker source | The 2,653 pairs run 20 s at 60 Hz with their Lua hooks (about 1.37 M hook calls): 0 Lua errors, no exception, no non-finite value. 4 pairs leave the line map, the same ones as with the hooks off. In stage 10 of dungeon 32200, WilliamPporu_Hard attacks only with its condition functions (`test/engine/npclua.test.ts`) |
 | NPC effects | `CX2EffectSet` / `CKTDGParticleSystem` / `CKTDGXMeshPlayer` / `CX2DamageEffect` Lua bindings | The 2,653 pairs run 20 s with hooks and effects: 355 effect sets (1,423 set effects; 3 entries name templets that are not shipped), 7,864 particle sequences, 204 mesh instances and 700 damage effects created, no exception, no non-finite particle, 0 Lua errors, no created name missing from the refs. Karuso_Battle_Master's MAGIC_ATTACK_C plays its sets and Lua damage effects deterministically (`test/engine/npceffects.test.ts`) |
+| Hits / damage | `KTDXCollision` / `CX2DamageManager` / `CX2GUNPC` source | Bee and Elsword box radii match AddCollisionData; Bee's DAMAGE_DATA / INVINCIBLE parse; the stand-in combo matches Elsword_SwordMan.lua; the 14 impact particles exist in game major. In El_Forest_West_Stage3 a level-10 Bee (HP 5,354) lunges, hits the stand-in once (DOWN), takes SMALL_DAMAGE from the front, dies in BEE_DYING_LAND, fades and ends in GUSI_DIE. One stage per world (345 worlds, 5,685 units, 43 models without boxes) runs 15 s with Lua, effects and the auto-attacking stand-in: no exception, no non-finite value, 4,426 player hits, 73 NPC hits, 56 kills; 26 Lua errors from script bugs reached only when states are interrupted (a nil global `pDamageEffect` in Lizardman_Older_Black, a missing `MovePos`), one unshipped particle (WALLY_9TH_Spark) (`test/engine/npchit.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
 Oracle notes (Unicorn, 32-bit):

@@ -9,6 +9,7 @@
  *                                                  a dungeon stage (CX2Dungeon) with its sub-stage NPCs placed on the line map
  *                            [--npcsim S] [--target x,y,z]   run the NPCs' CX2GUNPC state machines (npcsim.ts) for S seconds first,
  *                                                  the AI's stand-in target at the player start (or the line point nearest x,y,z)
+ *                            [--autoattack] [--boxes]   the stand-in swings Elsword's combo at NPCs in reach; draw the collision boxes
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
@@ -263,6 +264,12 @@ async function snapWorld(which: string): Promise<void> {
         console.log(`  npcsim effects: ${refs.sets.size} effect sets, ${refs.meshes.size} mesh templets, ${refs.particles.size} particles, ${refs.damage.size} damage effects referenced${se.missing.length ? `; missing ${se.missing.length} resources` : ""}`);
       }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) sim.add(p, sc); });
+      // hits (engine/npchit.ts): --autoattack lets the stand-in swing at NPCs in reach, --boxes draws the collision boxes
+      sim.autoAttack = args.includes("--autoattack");
+      if (args.includes("--boxes")) {
+        const { attachDebugLines } = await import("../shared/render/debuglines.ts");
+        attachDebugLines(scene, device, r.format, r.depthFormat, r.sampleCount, (b) => sim.debugLines(b));
+      }
       const secs = Number(opt("--npcsim"));
       for (let k = 0; k < Math.round(secs * 60); k++) sim.step(1 / 60);
       for (const line of sim.statusLines(99)) console.log(`  npcsim ${line}`);

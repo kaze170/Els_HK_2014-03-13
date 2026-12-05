@@ -25,6 +25,7 @@ import type { World, WorldData } from "../shared/engine/world.ts";
 import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
+import { attachDebugLines } from "../shared/render/debuglines.ts";
 import { NPCLua } from "../shared/engine/npclua.ts";
 import type { LuaTable } from "../shared/lua/types.ts";
 import { browserLua } from "./npclua.ts";
@@ -372,6 +373,8 @@ function frame(now: number) {
 // ---------------------------------------------------------------------------
 // world mode
 
+/** draw the units' collision / attack boxes (B) */
+let showHitBoxes = false;
 let world: { data: WorldData; scene: WorldScene; dungeon?: { info: DungeonInfo; stage: number; sub: number | "all"; units: StageUnit[] }; npcs?: StageNPCSim } | undefined;
 /** NPC scripts for the stage sim (GET /api/npcscript/<id>), by NPC id */
 const npcScripts = new Map<number, Promise<NPCScript | undefined>>();
@@ -385,7 +388,16 @@ function npcScript(id: number): Promise<NPCScript | undefined> {
 }
 /** held arrow keys walk the stage sim's stand-in target */
 const heldKeys = new Set<string>();
-window.addEventListener("keydown", (e: KeyboardEvent) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { heldKeys.add(e.key); if (world?.npcs) e.preventDefault(); } });
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") { heldKeys.add(e.key); if (world?.npcs) e.preventDefault(); }
+  // hits (engine/npchit.ts): Z swings the stand-in's combo, B shows the collision boxes, X toggles auto attack
+  const typing = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement;
+  if (!world?.npcs || typing || e.repeat) return;
+  const k = e.key.toLowerCase();
+  if (k === "z") world.npcs.playerAttack();
+  else if (k === "b") showHitBoxes = !showHitBoxes;
+  else if (k === "x") world.npcs.autoAttack = !world.npcs.autoAttack;
+});
 window.addEventListener("keyup", (e: KeyboardEvent) => heldKeys.delete(e.key));
 window.addEventListener("blur", () => heldKeys.clear());
 interface DungeonInfo { id: number; d: Dungeon & { worldNames: Record<string, string | null> } }
@@ -484,6 +496,8 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
         console.warn("NPC effects unavailable", e);
       }
       placed.forEach((p, i) => { const sc = scripts[i]; if (sc) npcs!.add(p, sc); });
+      const sim = npcs;
+      attachDebugLines(scene, renderer.device, renderer.format, renderer.depthFormat, renderer.sampleCount, (b) => sim.debugLines(b), () => showHitBoxes);
     }
   }
   leaveWorld();

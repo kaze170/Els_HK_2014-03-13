@@ -24,6 +24,7 @@
  * START_POS keeps all candidates. LEVEL <= 0 becomes the dungeon's m_MinLevel, as
  * CX2Dungeon::OpenScriptFile does for the received list.
  */
+import { npcLevelStat, type NPCLevelStat } from "./npchit.ts";
 import type { StringTable } from "../formats/ess.ts";
 import { LuaTable, type LuaValue } from "../lua/types.ts";
 import { KLuaManager } from "./kluamanager.ts";
@@ -627,12 +628,14 @@ export interface StageUnit {
   /** dirDegree + ADD_ROTATE (degrees), objectMatrix order */
   rotateDegree: Vec3;
   scale: number;
+  /** NPCUnitStat at the unit's level (SetHardLevel( LEVEL, true )); undefined without a stat row */
+  stat?: NPCLevelStat;
 }
 
 /** What stageUnits needs from UnitManager. */
 export interface UnitLookup {
   npcMotion(id: number): { motionFileName: string; aniTexXET: string; changeTexXET: string; multiTexXET: string; addRotateDegree: Vec3; unitScale: number; renderType: number } | undefined;
-  npcs: Map<number, { templet: { name: string } }>;
+  npcs: Map<number, { templet: { name: string }; stat?: Parameters<typeof npcLevelStat>[0] }>;
   enumName(e: string, v: number): string | undefined;
 }
 
@@ -669,6 +672,7 @@ export function stageUnits(stage: StageData, lineMap: Parameters<typeof placeNPC
         lineIndex: p.lineIndex, right: n.isRight, dirDegree: p.dirDegree,
         rotateDegree: [p.dirDegree[0] + m.addRotateDegree[0], p.dirDegree[1] + m.addRotateDegree[1], p.dirDegree[2] + m.addRotateDegree[2]],
         scale: n.unitScale === -1 ? m.unitScale : n.unitScale,
+        stat: (() => { const st = units.npcs.get(n.npcID)?.stat; return st ? npcLevelStat(st, n.level) : undefined; })(),
       });
     }
   });

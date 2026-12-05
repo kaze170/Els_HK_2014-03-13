@@ -17,6 +17,7 @@
 import { KLuaManager } from "./kluamanager.ts";
 import type { LuaVM } from "../lua/vm.ts";
 import type { LuaValue } from "../lua/types.ts";
+import { readDamageData, type DamageData } from "./npchit.ts";
 
 /** CX2GameUnit::GAME_UNIT_STATE_ID */
 export const GUSI_NONE = 0, GUSI_LOADING = 1, GUSI_READY = 2, GUSI_PLAY = 3, GUSI_DIE = 4, GUSI_END = 5;
@@ -171,6 +172,16 @@ export interface NPCState {
   attackTimes: { start: number; end: number; projSeqName: string }[];
   /** COOL_TIME (SET_COOL_TIME): CommonStateEnd sets m_fCoolTime, which blocks the WAIT state's events */
   setCoolTime?: number;
+  /** DAMAGE_DATA (SetDamageDataFromLUA at state start; undefined: the default, RT_NO_DAMAGE) */
+  damageData?: DamageData;
+  /** SUPER_ARMOR_TIME%d = { start, end } windows (animation time, inclusive) */
+  superArmorTimes: { start: number; end: number }[];
+  /** a SUPER_ARMOR_TIME entry with its third value true: m_fGlobalTimeSuperArmor = end at state start */
+  globalSuperArmorTime?: number;
+  /** INVINCIBLE = { start, end, force time, show time } (-1: unset) */
+  invincible: [number, number, number, number];
+  /** NEVER_DIE_THIS_STATE */
+  neverDie: boolean;
 }
 
 /** INIT_PHYSIC (CX2GameUnit::InitPhysic; every value defaults to 0) */
@@ -214,6 +225,8 @@ export interface NPCScript {
   ai?: NPCAIData;
   /** INIT_SYSTEM UNIT_SCALE */
   unitScale: number;
+  /** INIT_COMPONENT SKY_DIE: dying starts in the air (DYING_SKY) instead of waiting to land */
+  skyDie: boolean;
   motionFile: string;
   /** state names whose table was missing (LoadStateData fails for them) */
   missingTables: string[];
@@ -370,6 +383,20 @@ function readState(L: KLuaManager, id: number, name: string, init: { start: stri
     }
     return ev;
   });
+  let damageData: DamageData | undefined;
+  if (L.beginTable("DAMAGE_DATA")) { damageData = readDamageData(L); L.endTable(); }
+  const superArmorTimes: { start: number; end: number }[] = [];
+  let globalSuperArmorTime: number | undefined;
+  for (let i = 0; L.beginTable(`SUPER_ARMOR_TIME${i}`); i++) {
+    const start = L.float(1) ?? 0, end = L.float(2) ?? 0;
+    if (L.bool(3)) globalSuperArmorTime = end; else superArmorTimes.push({ start, end });
+    L.endTable();
+  }
+  const invincible: [number, number, number, number] = [-1, -1, -1, -1];
+  if (L.beginTable("INVINCIBLE")) {
+    for (let k = 0; k < 4; k++) invincible[k] = L.float(k + 1) ?? -1;
+    L.endTable();
+  }
   const right = L.bool("RIGHT");
   const speedX = L.float("SPEED_X"), speedY = L.float("SPEED_Y");
   return {
@@ -410,6 +437,8 @@ function readState(L: KLuaManager, id: number, name: string, init: { start: stri
     events,
     attackTimes,
     setCoolTime: L.float("COOL_TIME"),
+    damageData, superArmorTimes, globalSuperArmorTime, invincible,
+    neverDie: b("NEVER_DIE_THIS_STATE", false),
   };
 }
 
@@ -499,8 +528,8 @@ export function readNPCScript(vm: LuaVM, env: LuaValue, file = ""): NPCScript | 
     L.endTable();
   }
 
-  let defaultAnimSpeed = 1;
-  if (L.beginTable("INIT_COMPONENT")) { defaultAnimSpeed = L.float("DEFAULT_ANIM_SPEED") ?? 1; L.endTable(); }
+  let defaultAnimSpeed = 1, skyDie = false;
+  if (L.beginTable("INIT_COMPONENT")) { defaultAnimSpeed = L.float("DEFAULT_ANIM_SPEED") ?? 1; skyDie = L.bool("SKY_DIE") ?? false; L.endTable(); }
   const physic: NPCPhysic = { reloadAccel: 0, gAccel: 0, maxGSpeed: 0, walkSpeed: 0, runSpeed: 0, jumpSpeed: 0, dashJumpSpeed: 0, ignoreLineSpeed: false };
   if (L.beginTable("INIT_PHYSIC")) {
     const f = (k: string) => L.float(k) ?? 0;
@@ -515,7 +544,7 @@ export function readNPCScript(vm: LuaVM, env: LuaValue, file = ""): NPCScript | 
   let motionFile = "";
   if (L.beginTable("INIT_MOTION")) { motionFile = L.string("MOTION_FILE_NAME") ?? ""; L.endTable(); }
   return {
-    file, states, stateIds, stateTypes, commonFrameFunc, defaultAnimSpeed, physic, ai: readAI(L), unitScale, motionFile,
+    file, states, stateIds, stateTypes, commonFrameFunc, defaultAnimSpeed, physic, ai: readAI(L), unitScale, skyDie, motionFile,
     missingTables, unknownNext: [...unknown],
   };
 }

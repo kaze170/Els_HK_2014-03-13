@@ -16,6 +16,7 @@
  * effect (or, ending in "_", prefixes one: names concatenated at run time) — then closed over
  * what those sets / damage effects create (npcEffectRefs).
  */
+import { HIT_PARTICLES } from "./npchit.ts";
 import type { Mat4 } from "../render/math.ts";
 import { CameraShake } from "./camerashake.ts";
 import { damageEffectClosure, type DamageEffectTemplet } from "./damageeffects.ts";
@@ -115,6 +116,8 @@ export function npcEffectRefs(src: NPCEffectSources, script: NPCScript | undefin
   const c = damageEffectClosure(src.damage, damage);
   for (const n of c.meshes) addMesh("gameMajor", n);
   for (const n of c.particles) addParticle("gameMajor", n);
+  // the hit impacts (CX2GUNPC / CX2GUUser AttackResult: FireDamageImpact*, DamageImpact*)
+  for (const n of HIT_PARTICLES) addParticle("gameMajor", n);
   return { sets: [...sets].filter((n) => src.sets.sets.game.has(n)), meshes: [...meshes.values()], particles: [...particles.values()], damage: c.templets.map((t) => t.name) };
 }
 
@@ -263,8 +266,8 @@ export class NPCEffects implements NPCLuaEffects {
   }
   isLiveEffectSet(h: object): boolean { return this.sets.instances.includes(h as EffectSetInstance); }
 
-  createParticle(name: string, pos: Vec3, major: boolean, o: { minEmitRate: number; maxEmitRate: number; triggerCount: number; triggerTime: number }, npc?: NPCSim): SequenceInstance | undefined {
-    const s = this.particles.create(major ? "gameMajor" : "gameMinor", name, pos, { ...o, drawCount: -1 });
+  createParticle(name: string, pos: Vec3, major: boolean, o: { minEmitRate: number; maxEmitRate: number; triggerCount: number; triggerTime: number; drawCount?: number }, npc?: NPCSim): SequenceInstance | undefined {
+    const s = this.particles.create(major ? "gameMajor" : "gameMinor", name, pos, { drawCount: -1, ...o });
     if (!s) { this.stats.particlesMissing.add(name); return undefined; }
     this.stats.particles++;
     // CreateSequence( pKTDGObject ): the owner's scale (GIANT_UNIT_GIANT_EFFECT_TEST) is 1 here
