@@ -277,6 +277,12 @@ async function snapWorld(which: string): Promise<void> {
           const { FLOW_PARTICLES } = await import("../shared/engine/dungeonflow.ts");
           for (const q of FLOW_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.set(`${q.system}:${q.sequence}`, q);
         }
+        // the boss intro (ShowBossNameAtStart): the danger / name particles and the scripts' BOSS_NAME_TEX (ChangeTexForce)
+        {
+          const { BOSS_INTRO_PARTICLES } = await import("../shared/engine/dungeonflow.ts");
+          for (const q of BOSS_INTRO_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.set(`${q.system}:${q.sequence}`, q);
+          (src as { extraTextures?: string[] }).extraTextures = [...new Set(scripts.flatMap((sc) => (sc?.bossGage.nameTex && assets.has(sc.bossGage.nameTex) ? [sc.bossGage.nameTex] : [])))];
+        }
         // the user's skill effects (engine/usereffects.ts userEffectRefs)
         if (!args.includes("--nouser")) {
           const { userEffectRefs } = await import("../shared/engine/usereffects.ts");
@@ -483,6 +489,7 @@ async function snapWorld(which: string): Promise<void> {
           console.log(`  skill slots: icons ${icons}; cool ${cool}; fades ${fades}; glow ${glow}; recharged ${b.created.filter((x) => x.name.endsWith("01")).length}`);
         }
       }
+      if (sim.bossIntros.length) console.log(`  boss intro (ShowBossNameAtStart): ${sim.bossIntros.map((b) => `${b.time.toFixed(2)}s ${b.texture ?? "danger only"}`).join(", ")}`);
       if (se) {
         const st = se.fx.stats;
         console.log(`  npcsim effects created: ${st.sets} sets, ${st.particles} particles, ${st.meshes} meshes, ${st.damage} damage effects (set effects: ${se.fx.sets.stats.created}, failed ${se.fx.sets.stats.failed})`

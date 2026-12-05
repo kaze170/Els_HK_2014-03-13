@@ -54,7 +54,39 @@ export interface FlowNPC {
   /** on the monster team (ally NPCs are not) */
   readonly monster?: boolean;
   readonly dead: boolean;
+  /** GetShowBossName / GetShowSubBossName / GetShowBossNameDelayTime / GetBossNameTexture (ShowBossNameAtStart) */
+  readonly showBossName?: boolean;
+  readonly showSubBossName?: boolean;
+  readonly showBossNameDelayTime?: number;
+  readonly bossNameTexture?: string;
 }
+
+/**
+ * CX2DungeonSubStage::ShowBossNameAtStart( fElapsedTimeSubStage ): once per sub-stage, after
+ * `after` seconds, every NPC in the game's list is checked (the loop does not stop at the first):
+ * a SHOW_BOSS_NAME NPC past its delay plays BOSS_DANGER + BOSS_DANGER_ADD and, with a
+ * BOSS_NAME_TEX, ShowBossName; else a SHOW_SUB_BOSS_NAME NPC plays the danger pair alone.
+ * `show( texture )` is told each (texture undefined: the danger pair alone). Returns the count.
+ */
+export function showBossNameAtStart(sub: { time: number; bossNameWasShown: boolean }, npcs: readonly FlowNPC[], show: (npc: FlowNPC, nameTexture: string | undefined) => void, after = 0.01): number {
+  if (sub.bossNameWasShown || !(sub.time > after)) return 0;
+  let n = 0;
+  for (const npc of npcs) {
+    if (npc.showBossName && sub.time > (npc.showBossNameDelayTime ?? -1)) {
+      show(npc, npc.bossNameTexture || undefined);
+      sub.bossNameWasShown = true;
+      n++;
+    } else if (npc.showSubBossName) {
+      show(npc, undefined);
+      sub.bossNameWasShown = true;
+      n++;
+    }
+  }
+  return n;
+}
+
+/** the boss intro's GameMinorParticle sequences (ShowBossNameAtStart, CX2DungeonGame::ShowBossName) */
+export const BOSS_INTRO_PARTICLES: { system: "gameMinor"; sequence: string }[] = ["BOSS_DANGER", "BOSS_DANGER_ADD", "BOSS_NAME"].map((sequence) => ({ system: "gameMinor" as const, sequence }));
 
 /** a user unit as the flow sees it (the first one is my unit) */
 export interface FlowUser {
@@ -99,6 +131,8 @@ export interface DungeonFlowHooks {
   deleteSubStageNPCs?(sub: number): void;
   /** ClearSubStage with STAGE / STAGE_FORCE (load `next.stage`) or GAME (the dungeon is won) */
   stageClear?(next: NextStage): void;
+  /** ShowBossNameAtStart: the danger particles (+ ShowBossName( texture ) when given) */
+  bossIntro?(npc: FlowNPC, nameTexture: string | undefined): void;
   /** run a trigger function (undefined: not run); `sub` is the now sub-stage */
   trigger?(func: string, sub: SubStageRun): boolean | undefined;
   log?(text: string): void;
@@ -193,6 +227,8 @@ export class SubStageRun {
   doneClear = false;
   /** seconds since Start() */
   time = 0;
+  /** m_bBossNameWasShown */
+  bossNameWasShown = false;
   curtains: CurtainRun[] = [];
   /** per clear condition: met */
   readonly condChecked: boolean[];
@@ -404,6 +440,7 @@ export class DungeonFlow {
     if (now?.started && !this.result) {
       now.time += dt;
       this.checkIfSubStageCleared(now, dt);
+      showBossNameAtStart(now, this.hooks.npcs(), (npc, tex) => { this.hooks.bossIntro?.(npc, tex); this.hooks.log?.(`ShowBossNameAtStart ${npc.npcID}${tex ? ` ${tex}` : ""}`); });
       this.processTriggers(now, dt);
     }
     for (const c of now?.curtains ?? []) c.frameMove(users);

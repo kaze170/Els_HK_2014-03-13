@@ -47,6 +47,8 @@ export interface NPCEffectSources {
   damage: Map<string, DamageEffectTemplet>;
   /** the pic-char texture files that exist (engine/picchar.ts; undefined: assume all do) */
   picCharTextures?: string[];
+  /** textures code puts on particles at run time (ChangeTexForce: the boss names' BOSS_NAME_TEX) */
+  extraTextures?: string[];
 }
 
 export interface NPCEffectRefs {
@@ -137,6 +139,7 @@ export interface NPCEffectBundle {
   particles: Partial<Record<ParticleSystemId, Record<string, ParticleSequence>>>;
   damage: Record<string, DamageEffectTemplet>;
   picCharTextures?: string[];
+  extraTextures?: string[];
 }
 
 export function npcEffectBundle(src: NPCEffectSources, refs: NPCEffectRefs): NPCEffectBundle {
@@ -146,7 +149,7 @@ export function npcEffectBundle(src: NPCEffectSources, refs: NPCEffectRefs): NPC
   for (const m of refs.meshes) { const t = src.players.players[m.player].get(m.name); if (t) (xmeshes[m.player] ??= {})[m.name] = t; }
   const damage: Record<string, DamageEffectTemplet> = {};
   for (const n of refs.damage) { const t = src.damage.get(n); if (t) damage[n] = t; }
-  return { sets, xmeshes, particles: subsetParticleSystems(src.systems, refs.particles), damage, picCharTextures: src.picCharTextures };
+  return { sets, xmeshes, particles: subsetParticleSystems(src.systems, refs.particles), damage, picCharTextures: src.picCharTextures, extraTextures: src.extraTextures };
 }
 
 /** Inverse of npcEffectBundle. */
@@ -159,6 +162,7 @@ export function npcEffectSourcesFromBundle(b: NPCEffectBundle): NPCEffectSources
     players,
     damage: new Map(Object.entries(b.damage)),
     picCharTextures: b.picCharTextures,
+    extraTextures: b.extraTextures,
   };
 }
 

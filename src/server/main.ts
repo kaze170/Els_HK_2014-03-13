@@ -56,7 +56,7 @@ import { TetFile } from "../shared/formats/tet.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
-import { FLOW_PARTICLES } from "../shared/engine/dungeonflow.ts";
+import { BOSS_INTRO_PARTICLES, FLOW_PARTICLES } from "../shared/engine/dungeonflow.ts";
 import { mappedAssets } from "../shared/engine/massfile.ts";
 import { loadXMeshPlayers, type XMeshPlayers, type XMeshPlayerId } from "../shared/engine/xmeshplayers.ts";
 import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
@@ -194,7 +194,10 @@ function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle
     refs.damage.push(...r.damage);
   }
   if (flow) for (const q of FLOW_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.push(q);
-  return npcEffectBundle(src, refs);
+  // the boss intro (ShowBossNameAtStart): the danger / name particles and the scripts' BOSS_NAME_TEX
+  for (const q of BOSS_INTRO_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.push(q);
+  const names = ids.map((id) => npcScript(id)?.bossGage.nameTex).filter((n): n is string => !!n && assets.has(n));
+  return npcEffectBundle({ ...src, extraTextures: [...new Set(names)] }, refs);
 }
 function npcSummary(id: number) {
   const { um, motions } = units;

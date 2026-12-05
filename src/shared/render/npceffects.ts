@@ -54,6 +54,9 @@ export async function buildStageEffects(
   // the pic-char fonts' per-character textures (engine/picchar.ts; not TEXTURE events)
   const picTex = [...new Map((src.picCharTextures ?? picCharTextureNames()).map((n) => [n.toUpperCase(), n])).entries()].filter(([k]) => !res.textures.has(k));
   await Promise.all(picTex.map(async ([k, n]) => res.textures.set(k, await tex(n))));
+  // ChangeTexForce's textures (the boss names)
+  const extra = [...new Map((src.extraTextures ?? []).map((n) => [n.toUpperCase(), n])).entries()].filter(([k]) => !res.textures.has(k));
+  await Promise.all(extra.map(async ([k, n]) => res.textures.set(k, await tex(n))));
   // without the server's list every code is tried, as OpenTexture does: absent files are not "missing"
   const optional = new Set(src.picCharTextures ? [] : picTex.map(([k]) => k));
   const fx = new NPCEffects(src, drawer.resolver, o);

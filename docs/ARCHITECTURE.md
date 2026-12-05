@@ -1064,6 +1064,33 @@ CX2BossGageUI over DLG_BossState_NEW.lua (SERV_BOSS_GAUGE_HP_LINES), one dialog 
 - **Preview:** the gauges draw after the user's gauge and the skill bar. gpusnap `--gage` logs each
   boss gauge, and `--bosshp f` starts the bosses at f × max HP with the gauge shown.
 
+### Boss name intro (`engine/dungeonflow.ts` `showBossNameAtStart`)
+
+CX2DungeonSubStage::ShowBossNameAtStart and CX2DungeonGame::ShowBossName: the 「DANGER」 banner
+and the boss's name image that slide across the screen when a boss sub-stage starts.
+
+- **Data:** the stage NPC data's SHOW_BOSS_NAME, SHOW_SUB_BOSS_NAME and SHOW_BOSS_NAME_DELAY_TIME
+  (default −1; any other value forces SHOW_BOSS_NAME on) are in `DungeonNPC` / `StageUnit`.
+  - The HK scripts have 271 SHOW_BOSS_NAME, 38 SHOW_SUB_BOSS_NAME and 3 delays (16 s, 33200–33202).
+  - The NPC script's BOSS_NAME_TEX is read only for a HAVE_BOSS_GAGE NPC (CX2GUNPC::InitComponent).
+    It becomes `FlowNPC.bossNameTexture`.
+- **When:** the sub-stage's OnFrameMove calls it after the clear check, with its elapsed time. It runs
+  once per sub-stage (m_bBossNameWasShown), after 0.01 s. Every NPC in the game list is checked:
+  - SHOW_BOSS_NAME, past its delay: BOSS_DANGER + BOSS_DANGER_ADD, then BOSS_NAME with a texture.
+  - else SHOW_SUB_BOSS_NAME: the danger pair alone. (A delayed boss that is also a sub-boss gets
+    only this, since the flag is set at once.)
+- **Particles:** all three are GameMinorParticle PT_2D_PLANE screen planes (layer 21,
+  RESOLUTIONCONVERT, lifetime 4 s), created at (0, 0, 0).
+  - The danger pair has emit rate 1000 and trigger count 1. HQ_DANGER.dds blinks between alpha
+    0.2 and 1, flies in from the left, nearly stops at 0.2 s and leaves to the right at 3.5 s.
+  - BOSS_NAME (NoAlphaImage.dds, 488 × 70) mirrors it from the right.
+  - `SequenceInstance.changeTexForce` (ChangeTexForce) swaps every texture to BOSS_NAME_TEX.
+- **Loading:** `BOSS_INTRO_PARTICLES` joins the stage's particle refs (server `/api/npceffects`,
+  gpusnap). The scripts' BOSS_NAME_TEX files travel as `extraTextures`. `buildStageEffects` loads
+  them into the texture table under upper-case keys.
+- **Running:** `StageNPCSim` passes the flow a `bossIntro` hook. Without a flow, the one placed
+  sub-stage counts as started at time 0. gpusnap logs `boss intro (ShowBossNameAtStart)`.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -1094,6 +1121,7 @@ CX2BossGageUI over DLG_BossState_NEW.lua (SERV_BOSS_GAUGE_HP_LINES), one dialog 
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | Skill slot bar | `CKTDGUISlot` / `CX2UISkillTreeNew` / `CX2Game::UpdateSkillCoolTime` / `UpdateElswordSkillSlotEffect` source | DLG_GAME_SKILL_SLOT_NEW.lua builds 23 controls (8 slots) with no script error. The icons and LV.1 pieces, the 45 × 45 slot boxes, the locked B row, the fades / ceil cool times / MP-short fades, the recharge effect and sound, and the vigor / destruction glow follow the source (`test/engine/skillslotui.test.ts`). gpusnap `--gage` shows the blue glow on D / C in vigor and the red glow on A / S in destruction |
 | NPC small gauges / names | `CX2SmallGageUI` / `CX2GUNPC::RenderName` / `InitNameColor` / `CKTDGFreeTypeFont` source | 1847 NPC scripts read: SMALL_HP_BAR yellow 1403, blue 64, red 3; 107 draw the MP bar. The visibility rules, alpha fade, bar layout, MP blink, name bands and the FreeType cell / outline / pen metrics follow the source (`test/engine/smallgage.test.ts`). gpusnap `--gage` on dungeon 32200 shows the hit Bees' yellow bars and orange 「巨蜂」 names (Lv10 against Lv10) and the gauge's text in DFT_P7.TTC |
+| Boss name intro | `CX2DungeonSubStage::ShowBossNameAtStart` / `CX2DungeonGame::ShowBossName` / `CKTDGParticleSystem::ChangeTexForce` source | The timing, the once-only flag, the sub-boss branch, the delay and the stage data counts are tested (`test/engine/bossintro.test.ts`). gpusnap on dungeon 30230 stage 4: at 0.02 s 瓦利７號's intro starts. At 1 s 「DANGER」 (red, blinking) and 「瓦利7號」 sit mid-screen. At 3.7 s they leave to the right and left. |
 | Boss gauge | `CX2BossGageUI` / `CX2GageManager` / `CX2GUNPC::DamageReact` / `DyingStart` source | DLG_BossState_NEW.lua loads with no script error. The line colours (including the wrap past six), bar lengths, the bottom bar, the digits and the show / hide rules follow the source (`test/engine/bossgage.test.ts`). gpusnap on dungeon 30230 stage 4: the user's hits show 瓦利７號's single yellow line. On 30260 stage 3 with `--bosshp 0.62`, 寄生花厄泰拉西亞's four lines show _YG over _O at 267 px and x3 |
 | Gauge UI | `CKTDGUIControl` / `CKTDGUIStatic` / `CX2MyGageUI` / `CX2ElswordMyGageUI` source | DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua build 15 controls and 30 pictures over 6 textures with no script error, and the points and TET pieces match the scripts. HP / MP / soul crops, the MP guide marks, the orbs and their sparkles, the red hyper time, the 劍之道 state pictures / crop / flicker and the full-state particles follow the source (`test/engine/gageui.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |

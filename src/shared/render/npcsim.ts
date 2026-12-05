@@ -43,7 +43,7 @@ import type { UIQuad } from "../engine/uidialog.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
-import { DungeonFlow, GO_ARROW, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
+import { DungeonFlow, GO_ARROW, showBossNameAtStart, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
 import type { DungeonFlowLua } from "../engine/dungeonlua.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
 import { LineQuery } from "../engine/linequery.ts";
@@ -331,6 +331,9 @@ export class StageNPCSim {
       subStage: u.subStage, keyCode: u.keyCode, npcID: u.npcID, active: u.active,
       get monster() { return sim.team !== (self2.user?.sim.team ?? 0); },
       get dead() { return sim.nowHP <= 0 || sim.gameState === GUSI_DIE; },
+      showBossName: u.showBossName, showSubBossName: u.showSubBossName, showBossNameDelayTime: u.showBossNameDelayTime,
+      // BOSS_NAME_TEX is read only for a HAVE_BOSS_GAGE NPC (CX2GUNPC::InitComponent)
+      bossNameTexture: u.hasBossGage ? script.bossGage.nameTex : "",
     };
     // CX2GameUnit::InitComponent: CreateGageUI, SetSmallGage (team: TN_RED with the user, else the monsters' yellow), DRAW_SMALL_MP_BAR
     let smallGage: SmallGageUI | undefined;
@@ -582,6 +585,10 @@ export class StageNPCSim {
       u?.sim.combo.gameScore.onFrameMove(NPC_SIM_STEP);
       if (this.flow) {
         try { this.flow.frameMove(NPC_SIM_STEP); } catch (e) { this.flowError ??= String(e); }
+      } else {
+        // the one placed sub-stage: CX2DungeonSubStage::OnFrameMove's ShowBossNameAtStart( 0.01 )
+        this.noFlowSubStage.time += NPC_SIM_STEP;
+        showBossNameAtStart(this.noFlowSubStage, this.units.filter((x) => this.inGame(x)).map((x) => x.flowNPC), (_n, tex) => this.bossIntro(tex));
       }
     }
     for (const su of this.units) this.place(su);
@@ -720,6 +727,7 @@ export class StageNPCSim {
       },
       deleteSubStageNPCs: (sub) => { for (const u of this.units) if (u.placed.unit.subStage === sub && !u.dormant) u.removed = true; },
       stageClear: (n) => this.onStageClear?.(n),
+      bossIntro: (_npc, tex) => this.bossIntro(tex),
       trigger: this.flowLua ? (f, s) => this.flowLua!.trigger(f, s) : undefined,
     }, opt);
     this.flowLua?.attach(flow);
@@ -727,6 +735,25 @@ export class StageNPCSim {
     flow.start();
     return flow;
   }
+
+  /**
+   * ShowBossNameAtStart's particles in the game minor system: BOSS_DANGER and BOSS_DANGER_ADD
+   * (emit rate 1000, trigger count 1) and, with a texture, CX2DungeonGame::ShowBossName's
+   * BOSS_NAME with ChangeTexForce( texture ).
+   */
+  bossIntro(nameTexture: string | undefined): void {
+    const fx = this.effects;
+    this.bossIntros.push({ time: this.time, texture: nameTexture });
+    if (!fx) return;
+    const o = { minEmitRate: 1000, maxEmitRate: 1000, triggerCount: 1, triggerTime: -1 };
+    fx.createParticle("BOSS_DANGER", [0, 0, 0], false, o);
+    fx.createParticle("BOSS_DANGER_ADD", [0, 0, 0], false, o);
+    if (nameTexture) fx.createParticle("BOSS_NAME", [0, 0, 0], false, { minEmitRate: -1, maxEmitRate: -1, triggerCount: -1, triggerTime: -1 })?.changeTexForce(nameTexture);
+  }
+  /** the boss intros so far (time, BOSS_NAME texture) */
+  readonly bossIntros: { time: number; texture?: string }[] = [];
+  /** without a flow the placed sub-stage counts as started at time 0 (its ShowBossNameAtStart state) */
+  private readonly noFlowSubStage = { time: 0, bossNameWasShown: false };
 
   /** debug: every live NPC in the game dies (HP 0); the number killed */
   killAll(): number {

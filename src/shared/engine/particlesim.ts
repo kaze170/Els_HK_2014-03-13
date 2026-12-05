@@ -391,6 +391,10 @@ export class SequenceInstance {
     if (updateOld) this.oldPosition = [...p];
   }
   setEmitRate(min: number, max: number): void { this.emitRate = [min, max]; }
+  /** ChangeTexForce: every m_TextureMap entry becomes `texture` (the particles keep their texture ids) */
+  changeTexForce(texture: string): void {
+    for (const k of [...this.textures.keys()]) this.textures.set(k, texture);
+  }
   setTriggerCount(n: number): void { this.triggerCount = n; this.count = 0; }
   setTriggerTime(t: number): void { this.triggerTime = t; this.time = 0; }
   setAutoDie(): void { this.setEmitRate(0, 0); this.setTriggerTime(0); }
