@@ -14,7 +14,9 @@
  *   GET /api/userscript/<file> a user class script's state tables (userstates.ts readUserScript: INIT_PHYSIC,
  *                              ESSI_* states), for the client-side CX2GUUser sim (usersim.ts)
  *   GET /api/npceffects?ids=1,2  the effect sets / mesh-player / particle / damage-effect templets those NPCs
- *                              can create (npceffects.ts npcEffectRefs: state EFFECT_SETs + script string constants)
+ *                              can create (npceffects.ts npcEffectRefs: state EFFECT_SETs + script string constants);
+ *                              &user=<script> adds the user's skill effects, &flow=1 the sub-stage flow's particles
+ *                              (dungeonflow.ts FLOW_PARTICLES: curtains, portal magic squares)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
  *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
@@ -45,6 +47,7 @@ import { userEffectRefs } from "../shared/engine/usereffects.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
 import { WorldManager, type World } from "../shared/engine/world.ts";
 import { DungeonManager, stageUnits, type Dungeon } from "../shared/engine/dungeon.ts";
+import { FLOW_PARTICLES } from "../shared/engine/dungeonflow.ts";
 import { mappedAssets } from "../shared/engine/massfile.ts";
 import { loadXMeshPlayers, type XMeshPlayers, type XMeshPlayerId } from "../shared/engine/xmeshplayers.ts";
 import { loadParticleSystems, subsetParticleSystems, type ParticleSystems } from "../shared/engine/particles.ts";
@@ -122,7 +125,7 @@ function skillData(): SkillData {
   return skillDataAll;
 }
 /** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
-function npcEffects(ids: number[], user?: string): NPCEffectBundle {
+function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle {
   const src = { sets: effectSets(), systems: particles(), players: xmeshes(), damage: damageEffects().templets };
   const refs: NPCEffectRefs = { sets: [], meshes: [], particles: [], damage: [] };
   const seen = new Set<string>();
@@ -145,6 +148,7 @@ function npcEffects(ids: number[], user?: string): NPCEffectBundle {
     refs.particles.push(...r.particles);
     refs.damage.push(...r.damage);
   }
+  if (flow) for (const q of FLOW_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.push(q);
   return npcEffectBundle(src, refs);
 }
 function npcSummary(id: number) {
@@ -475,7 +479,7 @@ const server = Bun.serve({
       }
       if (path === "/api/npceffects") {
         const ids = (url.searchParams.get("ids") ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 200);
-        return Response.json(npcEffects(ids, url.searchParams.get("user") ?? undefined));
+        return Response.json(npcEffects(ids, url.searchParams.get("user") ?? undefined, url.searchParams.get("flow") === "1"));
       }
       if (path === "/api/skills") {
         // the class's skill templets + power-rate tables (skillDataForClass), plus `extra` skill IDs

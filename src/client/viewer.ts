@@ -22,7 +22,8 @@ import type { EffectSetData, EffectSetId } from "../shared/engine/effectsets.ts"
 import type { DamageEffectTemplet } from "../shared/engine/damageeffects.ts";
 import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
-import type { Dungeon, StageUnit } from "../shared/engine/dungeon.ts";
+import { ClearType, type Dungeon, type StageUnit } from "../shared/engine/dungeon.ts";
+import { DungeonFlowLua } from "../shared/engine/dungeonlua.ts";
 import { addStageUnits, stageCameraOrbit } from "../shared/render/dungeon.ts";
 import { StageNPCSim, type PlacedStageUnit } from "../shared/render/npcsim.ts";
 import { addUserUnit, ELSWORD_SWORDMAN } from "../shared/render/user.ts";
@@ -411,6 +412,9 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   else if (k === "q") world.npcs.autoAttack = !world.npcs.autoAttack;
   else if (k === "r") world.npcs.user?.sim.revive();
   else if (k === "f") followUser = !followUser;
+  // sub-stage flow debug: N kills every NPC in play, G puts the user on the next sub-stage's start line set
+  else if (k === "n") world.npcs.killAll();
+  else if (k === "g") world.npcs.teleportToNext();
 });
 window.addEventListener("keyup", (e: KeyboardEvent) => { const uk = USER_KEY[e.key.toLowerCase()]; if (uk) world?.npcs?.user?.sim.release(uk); });
 window.addEventListener("blur", () => world?.npcs?.user?.sim.releaseAll());
@@ -487,7 +491,7 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       // the NPCs' effect sets / particles / mesh players / damage effects (engine/npceffects.ts)
       try {
         const ids = [...new Set(placed.map((p) => p.unit.npcID))];
-        const rb = await fetch(`/api/npceffects?ids=${ids.join(",")}&user=${ELSWORD_SWORDMAN.script}`);
+        const rb = await fetch(`/api/npceffects?ids=${ids.join(",")}&user=${ELSWORD_SWORDMAN.script}&flow=1`);
         if (rb.ok) {
           const src = npcEffectSourcesFromBundle((await rb.json()) as NPCEffectBundle);
           const refs = {
@@ -524,6 +528,23 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
         }
       } catch (e) {
         console.warn("user unit unavailable", e);
+      }
+      // the sub-stage flow (engine/dungeonflow.ts) when every sub-stage's units are placed: line sets,
+      // curtains, clear checks and the dungeon script's triggers; a stage clear loads the next stage
+      const stData = dungeon.info.d.stages[dungeon.stage];
+      if (stData && (dungeon.sub === "all" || stData.subStages.length === 1)) {
+        try {
+          const bl = await browserLua();
+          if (await bl.tinker(dungeon.info.d.data.dataFileName)) npcs.flowLua = new DungeonFlowLua(bl.host);
+        } catch (e) {
+          console.warn("dungeon triggers unavailable", e);
+        }
+        const me = npcs;
+        me.onStageClear = (n) => {
+          if (n.clearType === ClearType.GAME || !dungeon.info.d.stages[n.stage]) return;
+          setTimeout(() => { if (world?.npcs === me) void loadDungeon(dungeon.info.id, n.stage, "all"); }, 3000);
+        };
+        npcs.setFlow(dungeon.info.d, dungeon.stage, { rand: msvcRand(2001) });
       }
       const sim = npcs;
       attachDebugLines(scene, renderer.device, renderer.format, renderer.depthFormat, renderer.sampleCount, (b) => sim.debugLines(b), () => showHitBoxes);

@@ -26,8 +26,17 @@
  * Skills (engine/skills.ts, usersim.ts SpecialAttack): with effects set, the user's effect sets /
  * particles / mesh players run on the same NPCEffects (engine/usereffects.ts); GetWeaponBonePos
  * reads the attached weapon's frames (TRACE_START0 ...). STOP_OTHER_UNIT freezes the NPCs.
+ *
+ * Sub-stage flow (engine/dungeonflow.ts, `setFlow`): the units of every sub-stage are placed, but
+ * only the started sub-stages' units are in the game — the others are dormant (hidden, not
+ * stepped, not hit, not seen by the Lua bindings) until their SubStageStart, and a cleared
+ * sub-stage's units are removed at the next start. The line sets follow the flow (the user is
+ * kept in by the disabled lines); curtains, portal magic squares and the GO arrow are drawn
+ * with the game's particles; the dungeon script's triggers run through DungeonFlowLua.
  */
-import type { StageUnit } from "../engine/dungeon.ts";
+import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
+import { DungeonFlow, GO_ARROW, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
+import type { DungeonFlowLua } from "../engine/dungeonlua.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
 import { LineQuery } from "../engine/linequery.ts";
 import { findMoveBone, NPCSim, npcSimStatus, type NPCLuaHooks, type NPCTargetUnit } from "../engine/npcsim.ts";
@@ -63,6 +72,12 @@ export interface StageSimUnit {
   boxes: CollisionSet;
   hitTarget: HitTarget;
   attacker: HitAttacker;
+  /** not in the game yet: its sub-stage has not started (setFlow) */
+  dormant?: boolean;
+  /** deleted with its sub-stage (setFlow) */
+  removed?: boolean;
+  /** the unit as the flow's clear check sees it */
+  flowNPC: FlowNPC;
 }
 
 /** The user unit in the stage: its sim, scene unit (motion + equipment) and boxes. */
@@ -189,7 +204,7 @@ export class StageNPCSim {
     };
     this.luaWorld = {
       lineMap, lq: this.lq,
-      npcs: () => this.units.map((u) => u.sim),
+      npcs: () => this.units.filter((u) => this.inGame(u)).map((u) => u.sim),
       users: () => [this.target],
       time: () => this.time,
       bonePos: (npc, bone) => this.units.find((u) => u.sim === npc)?.pose.bonePos(bone),
@@ -227,7 +242,14 @@ export class StageNPCSim {
     fx?.addUnit(sim, pose, u.scale, u.level);
     const boxes = new CollisionSet(this.templatesOf(placed.model));
     const posed = () => { boxes.update(pose.frames()); return boxes; };
+    const self2 = this;
+    const flowNPC: FlowNPC = {
+      subStage: u.subStage, keyCode: u.keyCode, npcID: u.npcID, active: u.active,
+      get monster() { return sim.team !== (self2.user?.sim.team ?? 0); },
+      get dead() { return sim.nowHP <= 0 || sim.gameState === GUSI_DIE; },
+    };
     su = {
+      flowNPC,
       placed, sim, pose, boxes, addRotate: [u.rotateDegree[0] - u.dirDegree[0], u.rotateDegree[1] - u.dirDegree[1], u.rotateDegree[2] - u.dirDegree[2]],
       hitTarget: {
         get team() { return sim.team; },
@@ -250,10 +272,11 @@ export class StageNPCSim {
         },
       },
     };
+    const me = su;
     placed.scene.drive = () => ({
       clip: sim.anim.clip, seconds: sim.anim.currTime,
       zeroMoveBone: mb && sim.anim.applyMoveBone && sim.anim.applyMotionOffset ? mb.frame : undefined,
-      show: sim.show && sim.gameState !== GUSI_DIE, alpha: sim.alpha,
+      show: sim.show && sim.gameState !== GUSI_DIE && !me.dormant && !me.removed, alpha: sim.alpha,
     });
     this.units.push(su);
     this.place(su);
@@ -272,7 +295,7 @@ export class StageNPCSim {
     const sim = new UserSim(script, this.lq, model.clips, {
       pos: this.spawn.pos, lineIndex: this.spawn.lineIndex, moveBone: mb, rand: msvcRand(this.seed + 777), ...opt,
       hooks: {
-        damageCheck: (_u, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.units.filter((u) => !u.error).map((u) => u.hitTarget)) : []),
+        damageCheck: (_u, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.units.filter((u) => this.inGame(u)).map((u) => u.hitTarget)) : []),
         attackResult: (_u, h) => this.impact(userImpactParticles(h.react), h.impact),
         // the user's effects go to the stage's NPCEffects (wired below, once the sim exists)
         playEffectSet: (u, n, o) => fxHooks?.playEffectSet?.(u, n, o),
@@ -285,7 +308,7 @@ export class StageNPCSim {
         // STOP_OTHER_UNIT (CX2DungeonGame::StopOtherUnit): every other team's unit within `range`
         stopOtherUnit: (_u, time, range) => {
           for (const x of this.units) {
-            if (x.error || x.sim.team === sim.team) continue;
+            if (!this.inGame(x) || x.sim.team === sim.team) continue;
             if (Math.hypot(x.sim.pos[0] - sim.pos[0], x.sim.pos[1] - sim.pos[1], x.sim.pos[2] - sim.pos[2]) <= range) x.sim.stopTime = time;
           }
         },
@@ -385,11 +408,14 @@ export class StageNPCSim {
         }
       }
       for (const su of this.units) {
-        if (su.error || su.sim.gameState === GUSI_DIE) continue;
+        if (!this.inGame(su) || su.sim.gameState === GUSI_DIE) continue;
         try { su.sim.step(NPC_SIM_STEP); } catch (e) { su.error = String(e); }
         this.place(su);
       }
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
+      if (this.flow) {
+        try { this.flow.frameMove(NPC_SIM_STEP); } catch (e) { this.flowError ??= String(e); }
+      }
     }
     for (const su of this.units) this.place(su);
     this.placeUser();
@@ -399,7 +425,103 @@ export class StageNPCSim {
 
   /** everything an attack can hit: the user and the NPCs */
   hitTargets(): HitTarget[] {
-    return [...(this.user && !this.user.error ? [this.user.hitTarget] : []), ...this.units.filter((u) => !u.error).map((u) => u.hitTarget)];
+    return [...(this.user && !this.user.error ? [this.user.hitTarget] : []), ...this.units.filter((u) => this.inGame(u)).map((u) => u.hitTarget)];
+  }
+
+  /** the unit is in the game: no error, its sub-stage started and not deleted */
+  inGame(u: StageSimUnit): boolean { return !u.error && !u.dormant && !u.removed; }
+
+  // --- sub-stage flow -----------------------------------------------------------
+
+  /** the dungeon flow of this stage (setFlow) */
+  flow?: DungeonFlow;
+  flowError?: string;
+  /** the trigger functions' bindings (set before setFlow to run the dungeon script's triggers) */
+  flowLua?: DungeonFlowLua;
+  /** ClearSubStage to another stage / the end of the game */
+  onStageClear?: (next: NextStage) => void;
+  /** a camera shake (UpDownCrashCameraNoReset) */
+  onCameraShake?: (gap: number, time: number) => void;
+  /** flow sounds played (CurtainHit.ogg, GlassChash.ogg, Go.ogg) */
+  readonly flowSounds: string[] = [];
+  private flowUser?: FlowUser;
+
+  /**
+   * Run `dungeon`'s stage `stageIndex` sub-stage flow over these units (placed with every
+   * sub-stage's units, see stageUnits): every unit goes dormant, then StageStart opens and starts
+   * sub-stage 0 (its units wake up).
+   */
+  setFlow(dungeon: Dungeon, stageIndex: number, opt: { rand?: () => number } = {}): DungeonFlow {
+    const self = this;
+    this.flowUser = {
+      get pos() { return self.target.pos; },
+      get lastTouchLine() { return self.user?.sim.lastTouchLine ?? self.spawn.lineIndex; },
+      get footOnLine() { return self.user ? self.user.sim.footOnLine : true; },
+      get dead() { return !!self.user?.sim.dead; },
+    };
+    for (const u of this.units) { u.dormant = true; u.removed = false; }
+    const fx = () => this.effects;
+    const flow = new DungeonFlow(dungeon, stageIndex, this.lq, {
+      npcs: () => this.units.filter((u) => this.inGame(u)).map((u) => u.flowNPC),
+      users: () => [this.flowUser!],
+      createParticle: (p) => {
+        const s = fx()?.createParticle(p.name, p.pos, p.major, { minEmitRate: p.minEmitRate, maxEmitRate: p.maxEmitRate, triggerCount: p.triggerCount, triggerTime: -1, drawCount: p.drawCount });
+        if (s) {
+          if (p.addRotate) s.addRotate = [...p.addRotate];
+          if (p.landPosition !== undefined) s.landPosition = p.landPosition;
+        }
+        return s;
+      },
+      destroyParticle: (h) => { if (h) fx()?.destroyParticle(h as Parameters<NPCEffects["destroyParticle"]>[0]); },
+      sound: (n) => { this.flowSounds.push(n); if (this.flowSounds.length > 50) this.flowSounds.shift(); },
+      cameraShake: (g, t) => this.onCameraShake?.(g, t),
+      subStageStart: (sub, data) => {
+        for (const u of this.units) {
+          if (u.placed.unit.subStage !== sub || !u.dormant) continue;
+          u.dormant = false;
+          // StateChangeForce(KEYCODE_N_START_STATE or the script's start state)
+          const st = data.keyCodeStartState.find(([k]) => k === u.placed.unit.keyCode)?.[1];
+          const id = st !== undefined ? u.sim.script.stateIds[st] : undefined;
+          if (id !== undefined) u.sim.stateChange(id, true);
+        }
+      },
+      deleteSubStageNPCs: (sub) => { for (const u of this.units) if (u.placed.unit.subStage === sub && !u.dormant) u.removed = true; },
+      stageClear: (n) => this.onStageClear?.(n),
+      trigger: this.flowLua ? (f, s) => this.flowLua!.trigger(f, s) : undefined,
+    }, opt);
+    this.flowLua?.attach(flow);
+    this.flow = flow;
+    flow.start();
+    return flow;
+  }
+
+  /** debug: every live NPC in the game dies (HP 0); the number killed */
+  killAll(): number {
+    let n = 0;
+    for (const u of this.units) if (this.inGame(u) && !u.hitTarget.dead) { u.sim.nowHP = 0; n++; }
+    return n;
+  }
+
+  /** debug: put the user on the middle of the first enabled line of the waiting sub-stage's start set (main set when none) */
+  teleportToNext(): boolean {
+    const now = this.flow?.now;
+    if (!now || now.started) return false;
+    const set = now.data.startLineSet >= 0 ? now.data.startLineSet : now.data.mainLineSet;
+    const i = this.lq.lines.findIndex((l) => l.enable && l.lineSet === set);
+    const ld = this.lq.line(i);
+    if (!ld) return false;
+    const p: Vec3 = [(ld.startPos[0] + ld.endPos[0]) / 2, (ld.startPos[1] + ld.endPos[1]) / 2, (ld.startPos[2] + ld.endPos[2]) / 2];
+    if (this.user) { this.user.sim.teleport(p); this.user.sim.lineIndex = i; } else { this.spawn.pos = p; this.spawn.lineIndex = i; }
+    return true;
+  }
+
+  /** HUD line of the flow */
+  flowLine(): string | undefined {
+    const f = this.flow;
+    if (!f) return undefined;
+    const r = f.result;
+    return f.status() + (r?.clearType === ClearType.GAME ? " 🎉" : "") + (this.flowError ? ` · 錯誤 ${this.flowError}` : "")
+      + (f.goEffect !== undefined && f.goEffect !== 0 ? ` · ${GO_ARROW[f.goEffect]} GO!` : "");
   }
 
   private impact(list: ImpactParticle[], pos: Vec3, npc?: NPCSim): void {
@@ -415,7 +537,7 @@ export class StageNPCSim {
     if (s.dead) return;
     let best: StageSimUnit | undefined, bd = 1200;
     for (const u of this.units) {
-      if (u.error || u.hitTarget.dead) continue;
+      if (!this.inGame(u) || u.hitTarget.dead) continue;
       const d = Math.hypot(u.sim.pos[0] - s.pos[0], u.sim.pos[2] - s.pos[2]);
       if (Math.abs(u.sim.pos[1] - s.pos[1]) < 250 && d < bd) { bd = d; best = u; }
     }
@@ -433,7 +555,7 @@ export class StageNPCSim {
       if (d.shape === "line" && d.end) b.capsule(d.start, d.end, d.radius, col); else b.sphere(d.start, d.radius, col);
     };
     for (const u of this.units) {
-      if (u.error || u.sim.gameState === GUSI_DIE || !u.sim.show) continue;
+      if (!this.inGame(u) || u.sim.gameState === GUSI_DIE || !u.sim.show) continue;
       for (const d of u.hitTarget.collisionBoxes()) draw(d, d.guard ? [1, 1, 0, 0.9] : [0.2, 1, 0.3, 0.8]);
       const st = u.sim.state, at = u.sim.anim.currTime;
       const live = !!st?.attackTimes.some((w) => at > w.start && at < w.end);
@@ -473,12 +595,15 @@ export class StageNPCSim {
         + (u.lastDamage && u.time - u.lastDamage.time < 1 ? ` · 受到 ${ReactType[u.lastDamage.react]} ${u.lastDamage.damage.toFixed(0)}` : "")
         + (us.error ? ` · 錯誤 ${us.error}` : ""));
       out.push(this.skillLine(u)
-        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨`);
+        + ` · ←→ 移動（連按衝刺）· ↑ 跳 · ↓ 下跳 · Z / X 攻擊 · A S D C 技能 · Q 自動${this.autoAttack ? "（開）" : ""} · R 復活 · B 碰撞框 · F 鏡頭跟隨${this.flow ? " · N 全滅 · G 傳送到下一區" : ""}`);
     } else {
       const t = this.target;
       out.push(`目標 ${t.pos.map((v) => v.toFixed(0)).join(",")} · 線 ${t.lineIndex}（玩家角色未載入）`);
     }
-    for (const su of this.units.slice(0, max)) {
+    const fl = this.flowLine();
+    if (fl) out.push(fl);
+    const shown = this.flow ? this.units.filter((u) => !u.dormant && !u.removed) : this.units;
+    for (const su of shown.slice(0, max)) {
       const s = npcSimStatus(su.sim);
       out.push(`${su.placed.unit.name || su.placed.unit.enumName} · ${s.state} ${s.stateTime.toFixed(1)}s · ${s.anim}`
         + ` · AI ${s.aiMessage.replace(/^AI_/, "")} / ${s.moveState}${s.target ? " · 鎖定" : s.patrol ? " · 巡邏" : ""}`
@@ -487,7 +612,7 @@ export class StageNPCSim {
         + (su.sim.lastDamage && su.sim.time - su.sim.lastDamage.time < 1 ? ` · 受到 ${ReactType[su.sim.lastDamage.react]} ${su.sim.lastDamage.damage.toFixed(0)}` : "")
         + (s.lua ? ` · Lua ${s.lua}` : ""));
     }
-    if (this.units.length > max) out.push(`…共 ${this.units.length} 隻`);
+    if (shown.length > max) out.push(`…共 ${shown.length} 隻`);
     const fx = this.effects;
     if (fx) {
       const l = fx.live();

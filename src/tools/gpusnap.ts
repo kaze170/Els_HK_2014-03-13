@@ -10,6 +10,9 @@
  *                            [--npcsim S] [--target x,y,z]   run the NPCs' CX2GUNPC state machines (npcsim.ts) for S seconds first,
  *                                                  the AI's stand-in target at the player start (or the line point nearest x,y,z)
  *                            [--autoattack] [--boxes]   the stand-in swings Elsword's combo at NPCs in reach; draw the collision boxes
+ *                            [--flow] [--flowkill t,t] [--flownext t,t]   the sub-stage flow (dungeonflow.ts; --sub defaults to all):
+ *                                                  line sets, curtains, clear checks, triggers; at the --flowkill times every
+ *                                                  NPC in play dies, at the --flownext times the user is put on the next start set
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
@@ -154,7 +157,7 @@ async function snapWorld(which: string): Promise<void> {
     const s = Number(opt("--stage") ?? 0);
     const stage = dungeon.stages[s];
     if (!stage) { console.error(`dungeon ${dungeon.data.dungeonID} has ${dungeon.stages.length} stages`); process.exit(1); }
-    const subArg = opt("--sub") ?? "0";
+    const subArg = opt("--sub") ?? (args.includes("--flow") ? "all" : "0");
     dungeonInfo = { dungeon, stage, s, sub: subArg === "all" ? undefined : Number(subArg) };
     which = String(stage.worldID);
   }
@@ -254,6 +257,11 @@ async function snapWorld(which: string): Promise<void> {
           for (const q of r1.particles) refs.particles.set(`${q.system}:${q.sequence}`, q);
           for (const n of r1.damage) refs.damage.add(n);
         }
+        // the sub-stage flow's particles (curtains, portals)
+        if (args.includes("--flow")) {
+          const { FLOW_PARTICLES } = await import("../shared/engine/dungeonflow.ts");
+          for (const q of FLOW_PARTICLES) if (src.systems.systems[q.system].has(q.sequence)) refs.particles.set(`${q.system}:${q.sequence}`, q);
+        }
         // the user's skill effects (engine/usereffects.ts userEffectRefs)
         if (!args.includes("--nouser")) {
           const { userEffectRefs } = await import("../shared/engine/usereffects.ts");
@@ -310,6 +318,16 @@ async function snapWorld(which: string): Promise<void> {
         const { attachDebugLines } = await import("../shared/render/debuglines.ts");
         attachDebugLines(scene, device, r.format, r.depthFormat, r.sampleCount, (b) => sim.debugLines(b));
       }
+      // the sub-stage flow (engine/dungeonflow.ts) with the dungeon script's triggers (engine/dungeonlua.ts)
+      if (args.includes("--flow") && dungeonInfo) {
+        const { DungeonFlowLua } = await import("../shared/engine/dungeonlua.ts");
+        const { msvcRand } = await import("../shared/engine/particlesim.ts");
+        sim.flowLua = new DungeonFlowLua(host);
+        sim.onStageClear = (n) => console.log(`  flow ${sim.time.toFixed(2)} stage clear: ${n.clearType} -> stage ${n.stage}`);
+        sim.setFlow(dungeonInfo.dungeon, dungeonInfo.s, { rand: msvcRand(Number(opt("--seed") ?? 1) + 2000) });
+      }
+      const timesOf = (k: string) => (opt(k) ?? "").split(",").filter(Boolean).map(Number);
+      const killAt = timesOf("--flowkill"), nextAt = timesOf("--flownext");
       const secs = Number(opt("--npcsim"));
       const tapped: import("../shared/engine/usersim.ts").UserKey[] = [];
       for (let k = 0; k < Math.round(secs * 60); k++) {
@@ -323,7 +341,15 @@ async function snapWorld(which: string): Promise<void> {
             if (e.mode === "tap") tapped.push(e.key);
           }
         }
+        for (let i = killAt.length - 1; i >= 0; i--) if (sim.time + 1e-9 >= killAt[i]!) { console.log(`  flow ${sim.time.toFixed(2)} kill all: ${sim.killAll()}`); killAt.splice(i, 1); }
+        for (let i = nextAt.length - 1; i >= 0; i--) if (sim.time + 1e-9 >= nextAt[i]!) { console.log(`  flow ${sim.time.toFixed(2)} teleport to the next start set: ${sim.teleportToNext()}`); nextAt.splice(i, 1); }
         sim.step(1 / 60);
+      }
+      if (sim.flow) {
+        const { describeEvent } = await import("../shared/engine/dungeonflow.ts");
+        for (const { time, e } of sim.flow.events) console.log(`  flow ${time.toFixed(2)} ${describeEvent(e)}`);
+        if (sim.flowLua?.calls.size) console.log(`  flow triggers: ${[...sim.flowLua.calls].map(([k, v]) => `${k} x${v}`).join(", ")}${sim.flowLua.errors.size ? `; errors ${[...sim.flowLua.errors.keys()].join("; ")}` : ""}`);
+        if (sim.flowSounds.length) console.log(`  flow sounds: ${sim.flowSounds.join(", ")}`);
       }
       if (args.includes("--userlog") && sim.user) for (const l of sim.user.sim.log) console.log(`  user ${l.time.toFixed(2)} ${l.kind} ${l.text}`);
       if (args.includes("--follow") && sim.user) {

@@ -31,6 +31,8 @@ class PrefetchedAssets implements AssetSource {
 export interface BrowserLua extends ClientLua {
   /** the KLuaManager environment of an NPC script (loaded once per file) */
   scriptEnv(file: string): Promise<LuaTable | undefined>;
+  /** LoadLuaTinker(file) on the shared state (a dungeon script's trigger functions), once per file */
+  tinker(file: string): Promise<boolean>;
 }
 
 let pending: Promise<BrowserLua> | undefined;
@@ -51,8 +53,25 @@ export function browserLua(): Promise<BrowserLua> {
       }
       return cl.host.loadManager(file);
     };
+    const tinkers = new Map<string, Promise<boolean>>();
+    const loadTinker = async (file: string): Promise<boolean> => {
+      let ok = false;
+      for (let round = 0; round < 4; round++) {
+        await assets.fetch([file, ...assets.missed]);
+        assets.missed.clear();
+        ok = cl.host.loadLuaTinker(file);
+        if (!assets.missed.size) break;
+      }
+      return ok;
+    };
     return {
       ...cl,
+      tinker(file: string) {
+        const k = file.toLowerCase();
+        let p = tinkers.get(k);
+        if (!p) tinkers.set(k, (p = loadTinker(file)));
+        return p;
+      },
       scriptEnv(file: string) {
         const k = file.toLowerCase();
         let p = envs.get(k);

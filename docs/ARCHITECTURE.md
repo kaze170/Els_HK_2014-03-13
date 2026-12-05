@@ -628,6 +628,61 @@ column-vector form.
   ROLLING (1205, no table), memo / item cool-time changes, slot B, the skill cut-in / camera,
   after images and slash traces, DamagePerSec.
 
+### Dungeon sub-stage flow (`engine/dungeonflow.ts`, `engine/dungeonlua.ts`, `render/npcsim.ts`)
+
+The host's side of CX2DungeonGame / CX2DungeonStage / CX2DungeonSubStage / CX2Curtain, with the
+network handshake collapsed for a single player.
+
+- **Line sets** (KTDGLineMap EnableLineSet / DisableAllLineData): a set's lines toggle `enable`
+  and the line groups are rebuilt; negative sets are ignored. StageStart turns every line off.
+  Each sub-stage has a MAIN, START and END set.
+- **Flow:** StageStart opens sub-stage 0 and starts it at once. SubStageOpen(n) does three things:
+  StartGoEffect with the cleared sub-stage's GO_TYPE, before = now, and line-set changes (before's
+  END set off, then now's START set on; in the shipped maps they are the same set). Sub-stage n > 0
+  starts when my unit's last-touched line is in its START set (MAIN when it has none). That runs
+  CloseBeforeSubStage, then now.CreateCurtain, then SubStageStart. SubStageStart breaks before's
+  curtains, turns its sets off and deletes its NPCs, turns now's START / MAIN / END sets on, stops
+  the GO effect, wakes the sub-stage's NPCs (KEYCODE_N_START_STATE), counts them for the clear
+  check and forgets the killed key codes.
+- **Clear check** (CheckIfSubStageCleared): the first enabled condition that is met counts, then
+  waits its DELAY. Conditions:
+  - KILL_ALL_ACTIVE_NPC.
+  - PORTAL_AFTER_KILL_ALL_ACTIVE_NPC: the magic squares appear once, then a user must stand on a
+    portal line.
+  - KILL_KEYCODE_NPC / KILL_NPC_TYPE: there were some at the start and none is left alive.
+  - KILL_KEYCODE_NPC_ANY.
+  - KILL_KEYCODE_NPC_COUNT: the killed key codes.
+  - TIME.
+
+  After the delay: ChangeLineTypeAfterStageClear (with a magic square on each line), then a
+  `rand() % 100` roll over the NEXT_STAGE rates. The last entry is the fallback; a solo party
+  takes the normal entry of STAGE_SECRET. ClearSubStage opens the next sub-stage, or reports
+  STAGE / STAGE_FORCE (load another stage) or GAME (won).
+- **Triggers:** every INTERVAL, CONDITION_FUNC(g_pKTDXApp, dungeonGame, subStage) runs, then
+  REACT_FUNC if it returned true (once for ONE_TIME triggers). DungeonFlowLua runs them on the
+  dungeon script's globals (LoadLuaTinker). It binds CX2DungeonGame ClearSubStage / GetDungeon
+  and the counters, CX2Dungeon / CX2DungeonStage (GetNowSubStage, Start/Stop/IsGoEffectOn) and
+  CX2DungeonSubStage (ClearSubStage, GetChecked/DoneClearSubStage, GetStarted, WinWhenTimeOut).
+  The unit queries come from NPCLua.
+- **Curtains:** CurtainRing / CurtainRingCounter (±5 along the line) and CurtainCenter (z + 45)
+  sit at the line's start or end, +200 y, turned dirDegree.y + 90 ± 20. A user within 10 (xz) /
+  200 (y) hits a curtain once until moving 15 away: CurtainHitTick (land at the line), Circle, a
+  camera shake, CurtainHit.ogg. Breaking it plays CurtainBreakSlash / 1–3 / Circle,
+  GlassChash.ogg. Curtains only look like walls: the disabled sets are what keep units in.
+- **Stage view** (`StageNPCSim.setFlow`): every sub-stage's units are placed (`--sub all`).
+  Units of sub-stages that have not started are dormant: hidden, not stepped, not hit, invisible
+  to Lua. Units of a cleared sub-stage are removed when the next one starts. The flow steps after
+  the units and effects in each 60 Hz frame; its particles go through the stage's NPCEffects
+  (`FLOW_PARTICLES` preloaded, `/api/npceffects?flow=1`). The HUD shows the stage, sub-stage,
+  conditions, monsters left and GO arrow, and the viewer loads the next stage 3 s after a stage
+  clear. N kills everything in play and G puts the user on the next start set (debug).
+  `gpusnap --flow [--flowkill t,…] [--flownext t,…]` does the same headless.
+- **Not done:** party timers (the 20 s go-next wait, loading handshakes), the GO screen particles
+  (UI major: SubStageGoRight … at screen positions; shown as HUD text), boss names / ending
+  speech / the end-of-game delay and result, secret / elite stage choice, PlayGuide, the
+  rebirth position, NPCs created by triggers (CreateNPCReq_LUA / PushCreateNPCReq_Lua are
+  stubs), sounds (logged only), the camera shake (reported, not applied to the stage camera).
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -652,6 +707,7 @@ column-vector form.
 | NPC effects | `CX2EffectSet` / `CKTDGParticleSystem` / `CKTDGXMeshPlayer` / `CX2DamageEffect` Lua bindings | The 2,653 pairs run 20 s with hooks and effects: 355 effect sets (1,423 set effects; 3 entries name templets that are not shipped), 7,864 particle sequences, 204 mesh instances and 700 damage effects created, no exception, no non-finite particle, 0 Lua errors, no created name missing from the refs. Karuso_Battle_Master's MAGIC_ATTACK_C plays its sets and Lua damage effects deterministically (`test/engine/npceffects.test.ts`) |
 | Hits / damage | `KTDXCollision` / `CX2DamageManager` / `CX2GUNPC` source | Bee and Elsword box radii match AddCollisionData; Bee's DAMAGE_DATA / INVINCIBLE parse; the stand-in combo matches Elsword_SwordMan.lua; the 14 impact particles exist in game major. In El_Forest_West_Stage3 a level-10 Bee (HP 5,354) lunges, hits the stand-in once (DOWN), takes SMALL_DAMAGE from the front, dies in BEE_DYING_LAND, fades and ends in GUSI_DIE. One stage per world (345 worlds, 5,685 units, 43 models without boxes) runs 15 s with Lua, effects and the auto-attacking stand-in: no exception, no non-finite value, 4,426 player hits, 73 NPC hits, 56 kills; 26 Lua errors from script bugs reached only when states are interrupted (a nil global `pDamageEffect` in Lizardman_Older_Black, a missing `MovePos`), one unshipped particle (WALLY_9TH_Spark) (`test/engine/npchit.test.ts`) |
 | Skills | `CX2SkillTree` / `CX2GUUser::SpecialAttack` / `CX2GUElsword_SwordMan` / `CX2DamageEffect` source | 544 templets, power-rate tables 0–4, 1,393 tree entries, 52 classes' defaults, no script error; Elsword's skills 1000 / 1001 / 1200 / 1201 / 1204 / 1206 have the MP / cool times of the scripts. A S D C cast from WAIT and from COMBO_Z1 (SKILL_CANCEL_AFTER), spend MP, start the cool time and fail on cool time / MP / in the air; STOP_OTHER_UNIT, the code-played and EFFECT_SET_LIST_EX sets, KICK's force-down, FATAL_FURY's three impacts and mesh. A damage effect's attack boxes hit the other team on its HIT_GAP with the power-rate-scaled DAMAGE_DATA and give the owner HIT_ADD_MP; in El_Forest_West_Stage3 FLAME_GEYSER's pillar hits the Bees and returns MP (`test/engine/usersim.test.ts`, `test/engine/damageeffect.test.ts`) |
+| Dungeon flow | `CX2DungeonGame` / `CX2DungeonStage` / `CX2DungeonSubStage` / `CX2Curtain` / `CKTDGLineMap` source | EnableLineSet with group rebuild; the open → start → clear → open → go next → start sequence with its line sets, GO effect, curtains (create, hit range and re-arm, break) and the condition delay; all seven clear conditions, the rate roll / fallback / STAGE_SECRET and ChangeLineTypeAfterStageClear. Elder Wally Castle Lab stage 2 walks its three sub-stages through line sets {0,1} → {1,2,3} → {3,4}. Altera Below Tunnel's trigger turns the GO arrow on at y ≥ 19,000 with no Lua error. With instant kills, 162 dungeons' first stages play to their end; the other 67 have no clear condition (46), a portal to step on (6) or only trigger-made NPCs (15) (`test/engine/dungeonflow.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -682,6 +738,9 @@ Oracle notes (Unicorn, 32-bit):
   flares: these are loaded but not drawn. No frustum culling.
 - **Player:** one class (Elsword sword man, basic equipment), six skills without hyper mode; no
   climbing, push, guard; no other users / PvP.
+- **Dungeon flow:** single player only (no party timers or handshakes). There are no boss names,
+  ending speech, results or secret-stage choice. Trigger-created NPCs and the GO screen particles
+  are missing.
 - **Damage effects:** hits are checked against units only (not other damage effects, no
   reflect); no lock-on, black holes or follow-line.
 - **Data managers:** Items, units, NPCs, worlds and dungeons are done. Skill and quest templets still load
