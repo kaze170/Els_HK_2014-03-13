@@ -34,6 +34,7 @@
  * kept in by the disabled lines); curtains, portal magic squares and the GO arrow are drawn
  * with the game's particles; the dungeon script's triggers run through DungeonFlowLua.
  */
+import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
 import { DungeonFlow, GO_ARROW, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
 import type { DungeonFlowLua } from "../engine/dungeonlua.ts";
@@ -95,6 +96,10 @@ export interface StageUser {
   itemBoxes: { item: NonNullable<SceneUnit["items"]>[number]; boxes: CollisionSet; world: Float32Array }[];
   hitTarget: HitTarget;
   attacker: HitAttacker;
+  /** CX2GameUnit::Weapon's sword trail (engine/slashtrace.ts) when the weapon model has TRACE_START0 / TRACE_END0 */
+  slash?: WeaponSlashTrace;
+  /** the frame positions it reads (world space) */
+  slashFrames?: () => { up?: Vec3; down?: Vec3 };
   error?: string;
 }
 
@@ -304,7 +309,7 @@ export class StageNPCSim {
    * Put the user unit in: a CX2GUUser sim over `script` at `spawn`, driving `scene` (its motion
    * model, with the equipment in `scene.items`; attached items' ATTACK_LINEs become attack boxes).
    */
-  setUser(scene: SceneUnit, script: UserScript, opt: Partial<UserSimOptions> & { boxModel?: Model } = {}): StageUser {
+  setUser(scene: SceneUnit, script: UserScript, opt: Partial<UserSimOptions> & { boxModel?: Model; slashTraceColors?: Partial<SlashTraceColors> } = {}): StageUser {
     const model = scene.model;
     const mb = findMoveBone(model.frames);
     let su: StageUser | undefined;
@@ -371,8 +376,12 @@ export class StageNPCSim {
       for (const x of itemBoxes) if (itemWorld(x.item, model, w, x.world)) x.boxes.update(x.world);
       return boxes;
     };
+    // Weapon::LoadDataForUser: the slash traces on the weapon model's TRACE_START0 / TRACE_END0
+    const hasTrace = weapon && weapon.model.frames.some((f) => f.name === SLASH_TRACE_TOP_BONE) && weapon.model.frames.some((f) => f.name === SLASH_TRACE_BOTTOM_BONE);
+    const slash = hasTrace ? new WeaponSlashTrace({ myUnit: true, colors: opt.slashTraceColors }) : undefined;
+    const slashFrames = () => ({ up: bones.weaponFramePos!(SLASH_TRACE_TOP_BONE), down: bones.weaponFramePos!(SLASH_TRACE_BOTTOM_BONE) });
     su = {
-      sim, scene, pose, boxes, itemBoxes,
+      sim, scene, pose, boxes, itemBoxes, slash, slashFrames,
       hitTarget: {
         get team() { return sim.team; },
         get dead() { return sim.dead; },
@@ -416,6 +425,25 @@ export class StageNPCSim {
     su.pose.invalidate();
   }
 
+  /** Weapon::OnFrameMove's trace part: fade, then the blade of this frame inside the state's SLASH_TRACE window */
+  private slashFrameMove(u: StageUser, dt: number): void {
+    const t = u.slash;
+    if (!t) return;
+    const s = u.sim;
+    const st = s.script.states[s.nowState];
+    const visible = s.show && s.gameState !== GUSI_DIE;
+    const f = visible ? u.slashFrames!() : {};
+    t.frameMove(dt, {
+      ...f, animTime: s.anim.currTime, window: st?.slashTraces[0], tipWide: st?.slashTraceTipWide ?? 4, visible,
+      lineDir: s.dirVector, spinePos: () => u.pose.bonePos("Bip01_Spine") ?? s.pos,
+    });
+  }
+
+  /** the slash traces to draw (render/slashtrace.ts) */
+  slashTraces(): SlashTrace[] {
+    return this.user?.slash ? this.user.slash.traces.filter((t) => t.drawable) : [];
+  }
+
   /** the user's matrix: RotateDegree(dirDegree) · Move(pos) (unit scale 1) */
   private placeUser(): void {
     const u = this.user;
@@ -436,6 +464,7 @@ export class StageNPCSim {
         if (this.autoAttack) this.autoInput(u.sim);
         try { u.sim.step(NPC_SIM_STEP); } catch (e) { u.error = String(e); }
         this.placeUser();
+        this.slashFrameMove(u, NPC_SIM_STEP);
         if (u.sim.gameState === GUSI_DIE && this.autoRevive) {
           if (this.deadTime < 0) this.deadTime = this.time;
           else if (this.time - this.deadTime > 2) { u.sim.revive(); this.deadTime = -1; }

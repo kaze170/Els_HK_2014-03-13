@@ -31,6 +31,7 @@ import type { UserKey, UserSkillTables } from "../shared/engine/usersim.ts";
 import { ELSWORD_DEFAULT_SLOTS, UC_ELSWORD_SWORDMAN } from "../shared/engine/skills.ts";
 import type { UserScript } from "../shared/engine/userstates.ts";
 import { attachDebugLines } from "../shared/render/debuglines.ts";
+import { attachSlashTraces } from "../shared/render/slashtrace.ts";
 import { NPCLua } from "../shared/engine/npclua.ts";
 import type { LuaTable } from "../shared/lua/types.ts";
 import { browserLua } from "./npclua.ts";
@@ -563,6 +564,7 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
       }
       const sim = npcs;
       attachDebugLines(scene, renderer.device, renderer.format, renderer.depthFormat, renderer.sampleCount, (b) => sim.debugLines(b), () => showHitBoxes);
+      attachSlashTraces(scene, renderer.device, renderer.format, renderer.depthFormat, renderer.sampleCount, () => sim.slashTraces());
     }
   }
   leaveWorld();

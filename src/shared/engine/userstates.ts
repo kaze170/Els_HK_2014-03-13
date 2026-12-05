@@ -19,6 +19,7 @@
  * plus INIT_PHYSIC and INIT_SYSTEM's UNIT_WIDTH / UNIT_HEIGHT. The result is plain JSON (the
  * viewer gets it from GET /api/userscript/<file>).
  */
+import type { SlashTraceTime, SlashTraceType } from "./slashtrace.ts";
 import { KLuaManager } from "./kluamanager.ts";
 import { readDamageData, type DamageData } from "./npchit.ts";
 import { readEffectSetList, XAnimPlayType, type NPCEffectSetToPlay } from "./npcstates.ts";
@@ -69,6 +70,10 @@ export interface UserState {
   deleteEffectSetOnCustomState: boolean;
   hyperEffectSet: boolean;
   effectSetLifeTime: number;
+  /** SLASH_TRACE = { start, end, type } (weapon 0) and SLASH_TRACE%d = { start, end, weapon, type }: animation-time windows of the sword trail */
+  slashTraces: Record<number, SlashTraceTime>;
+  /** SLASH_TRACE_TIP_WIDE (default 4) */
+  slashTraceTipWide: number;
 }
 
 /** CX2GameUnit::EFFECT_SET_DELETE_CONDITION (EFFECT_SET_LIST_EX's third and later values) */
@@ -165,6 +170,15 @@ function readUserState(L: KLuaManager, name: string): UserState {
     if (t !== -1) stopOtherUnit.push({ time: t, stopTime: L.float(2) ?? -1 });
     L.endTable();
   }
+  const slashTraces: Record<number, SlashTraceTime> = {};
+  if (L.beginTable("SLASH_TRACE")) {
+    slashTraces[0] = { start: L.float(1) ?? -1, end: L.float(2) ?? -1, type: (L.int(3) ?? 0) as SlashTraceType };
+    L.endTable();
+  }
+  for (let i = 0; L.beginTable(`SLASH_TRACE${i}`); i++) {
+    slashTraces[L.int(3) ?? 0] = { start: L.float(1) ?? -1, end: L.float(2) ?? -1, type: (L.int(4) ?? 0) as SlashTraceType };
+    L.endTable();
+  }
   return {
     name,
     animName: L.string("ANIM_NAME") ?? "",
@@ -197,6 +211,7 @@ function readUserState(L: KLuaManager, name: string): UserState {
     deleteEffectSetOnCustomState: b("DELETE_EFFECT_SET_ON_CUSTOM_STATE", false),
     hyperEffectSet: b("HYPER_EFFECT_SET", false),
     effectSetLifeTime: f("EFFECT_SET_LIFE_TIME", -1),
+    slashTraces, slashTraceTipWide: f("SLASH_TRACE_TIP_WIDE", 4),
   };
 }
 

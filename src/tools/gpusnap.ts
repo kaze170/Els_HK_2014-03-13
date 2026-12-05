@@ -326,6 +326,11 @@ async function snapWorld(which: string): Promise<void> {
       });
       // hits (engine/npchit.ts): --autoattack lets the user walk up to NPCs and press Z, --boxes draws the collision boxes
       sim.autoAttack = args.includes("--autoattack");
+      // the sword trails (engine/slashtrace.ts, render/slashtrace.ts); --noslash: without
+      if (!args.includes("--noslash")) {
+        const { attachSlashTraces } = await import("../shared/render/slashtrace.ts");
+        attachSlashTraces(scene, device, r.format, r.depthFormat, r.sampleCount, () => sim.slashTraces());
+      }
       if (args.includes("--boxes")) {
         const { attachDebugLines } = await import("../shared/render/debuglines.ts");
         attachDebugLines(scene, device, r.format, r.depthFormat, r.sampleCount, (b) => sim.debugLines(b));
@@ -374,6 +379,9 @@ async function snapWorld(which: string): Promise<void> {
       if (sim.rollCounts.critical || sim.rollCounts.miss) console.log(`  npcsim rolls: ${sim.rollCounts.critical} critical, ${sim.rollCounts.miss} miss${sim.unitSounds.length ? `; sounds ${sim.unitSounds.length} x ${[...new Set(sim.unitSounds)].join(", ")}` : ""}`);
       // UpDownCrashCamera moves the camera on the frames its time gap runs out (every 0.05 s)
       if (shakenFrames) console.log(`  npcsim camera shake: ${shakenFrames} frames moved; last frame eye ${shake.eye.map((v) => v.toFixed(1)).join(",")}`);
+      // the sword trail: frames inside SLASH_TRACE windows, vertices still visible
+      const slash = sim.user?.slash;
+      if (slash) console.log(`  slash trace: ${slash.visibleFrames} frames traced; visible now: trace ${slash.trace.visibleVertexCount()} / ${slash.trace.vertexNum}, tip ${slash.tip.visibleVertexCount()} / ${slash.tip.vertexNum}`);
       // CX2ComboManager: combos, interjections and the delayed combo score
       const combo = sim.user?.sim.combo;
       if (combo && combo.events.length) {

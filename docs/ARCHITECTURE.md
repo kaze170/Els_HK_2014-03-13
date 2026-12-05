@@ -790,6 +790,43 @@ C++ flow.
 - **Preview:** gpusnap logs `combo:` (hits, max, finished combos, score), the interjections and the
   combo ends. The viewer HUD shows 連擊 · 連擊點數 · 最高 · 分數.
 
+### Slash traces (`engine/slashtrace.ts`, `engine/userstates.ts`, `render/slashtrace.ts`, `render/npcsim.ts`)
+
+The port of CKTDGSlashTrace and the trace part of CX2GameUnit::Weapon (the weapon swing trails).
+The `slashtrace.ts` header has the C++ flow.
+
+- **SlashTrace** is the vertex ring: each add pushes a pair, so `start = (start + N − 2) % N`,
+  `[start] = up` and `[start + 1] = down`. It is drawn as one triangle strip of N − 2 primitives
+  from `start`, wrapping round. The SMOOTH curve (the default) keeps four spline points. When the
+  blade moves more than 20 between the two inner points, it inserts Catmull-Rom samples (at most 50).
+  Because of this, the trail lags one spline point behind the blade. The up vertex keeps the colour's
+  alpha; the down vertex gets alpha / 10 (colour gradation). `onFrameMove` fades every alpha byte by
+  `dt / disableTime`, rounding the way D3DXCOLOR → D3DCOLOR does. The first visible add after
+  everything has faded seeds the ring by collapsing every vertex onto `up`. Straight-line,
+  constant-width and circular adds are ported too.
+- **WeaponSlashTrace** holds the two traces Weapon::LoadDataForUser makes:
+  - the trace: 400 vertices for my unit (150 for others), fading in 0.4 s, drawn once;
+  - the tip: fading in 0.5 s, drawn 3 times.
+
+  Default colours are 0xcc5555ff (hyper 0xccff3333 / tip 0xffff3333); `ItemTemplet.slashTraceColors`
+  can override them. Each frame both traces fade. Then, inside the state's `SLASH_TRACE {start, end, type}`
+  window (start ≤ animation time < end), the blade TRACE_START0 → TRACE_END0 is added. The tip is
+  `up → up + dir · SLASH_TRACE_TIP_WIDE` (default 4). Outside the window, invisible black pairs keep
+  the ring moving.
+- **States:** `readUserState` parses SLASH_TRACE / SLASH_TRACE%d and SLASH_TRACE_TIP_WIDE into
+  `UserState.slashTraces` / `slashTraceTipWide`. Elsword's combos, dash / jump attacks and stand-up
+  attacks use {0, 100}, COMBO_Z1 uses {0.07, 100} and the skills use {0.1, 100}.
+- **Driving:** `NPCStageSim.setUser` creates the trace when the weapon model has both bones. After
+  each user step (Weapon::OnFrameMove runs after DoFrameMove), `slashFrameMove` reads the weapon's
+  frame positions in world space and feeds the state's window. `slashTraces()` lists the
+  drawable traces.
+- **Render** (`attachSlashTraces`, the akRSICKTDGSlashTrace states): there is no texture, so the
+  colour is the vertex colour. Alpha is the vertex alpha + 0.5 (ADDSIGNED). Blending is src-alpha /
+  one (DESTALPHA reads 1 on the X8R8G8B8 back buffer). The depth test is less-equal with no depth
+  write and no culling. Each trace is one alpha entry on layer 14 (XL_EFFECT_0).
+- **Preview:** gpusnap logs `slash trace:` (frames traced, visible vertices); `--noslash` turns
+  the trails off. The viewer draws them with the user.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -835,6 +872,10 @@ Oracle notes (Unicorn, 32-bit):
 - **Damage numbers:** there is no heal / drain text.
 - **Combo counter:** the summon (owned NPC) path, PvP rate, the dungeon-result combo / score
   screens and the rank are not wired; NPCs keep counters but never show them.
+- **Slash traces:**
+  - The textured trace (enchant / custom textures), DOUBLE_TIP and NPC traces (USE_SLASH_TRACE)
+    are not ported.
+  - Hyper mode colours exist but nothing turns hyper mode on.
 - **Hit / crit rolls:**
   - Buffs, passives and class skills that change the six stats are not modelled (their factors
     stay neutral).
