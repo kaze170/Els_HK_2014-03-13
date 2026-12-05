@@ -951,11 +951,49 @@ The player's gauge: CX2MyGageUI / CX2ElswordMyGageUI (X2GageUI.cpp) on the KTDGU
   plays elswrod_vitality / demolition_UI_01..03 at the full icon's centre (over UI, resolution
   converted). UIFrameMoveElswordWSP crops the bar (and the effect strip) to wsp / threshold.
 - **Text:** the viewer draws the statics' strings as spans over the canvas (`client/uitext.ts`).
-  The font is DFT_P7U.TTF ("DFPPOP1W7U-B5"). CONFIG_HK_SERVICE.LUA maps UI font 0 → 17 px and
-  1 → 13 px. FS_SHELL is an outline, SORT_FLAG is the alignment, and `#CRRGGBB` codes colour runs.
-  gpusnap does not draw text.
+  The font is DFT_P7U.TTF ("DFPPOP1W7U-B5"). A string's FONT_INDEX is a UK font (USE_UK_FONT,
+  default true; CONFIG_HK_SERVICE.LUA: 0 → 13 px, 1 → 15, 2 → 17, 3 → 23, 4 → 33); with
+  USE_UK_FONT false it is a UI font (MapUIFontToUKFont: 0 → 17 px, 1 → 13 px). Colours multiply by
+  the dialog and control colours. FS_SHELL is an outline, SORT_FLAG is the alignment, and
+  `#CRRGGBB` codes colour runs. gpusnap does not draw text.
 - **Preview:** the viewer shows the gauge in 副本 with the user unit (U hides the UI and the WSP
   particles). gpusnap takes `--gage` and prints the shown pictures, strings and created sequences.
+
+### Skill slot bar (`engine/skillslotui.ts`)
+
+REFORM_UI_SKILLSLOT: CX2UISkillTreeNew's DLG_GAME_SKILL_SLOT_NEW.lua dialog (CX2Game's
+m_pDLGSkillSlot) and the code that edits it.
+
+- **Slots:** `uidialog.ts` loads CKTDGUISlot (`CreateSlot`, SetItemTex / SetItemTex2,
+  SetMouseOverTex, SetPoint, SetMouseOverPoint). The normal point's corners are fixed when SetPoint
+  runs: LEFT_TOP + the "invisible" item's 1 × 1 size + ADD_SIZE 44, so the icons are 45 × 45. A
+  slot draws its item over that point, then its additional pictures in key order. `addAtlasPiece`
+  puts the textures code sets at run time into the dialog's atlas
+  (`GET /api/dialog?…&pieces=FILE:KEY,…`; `skillSlotPieces` lists them).
+- **Layout:** SetSkillUIType( true ) (type A, the option's default): the dialog at (0, 0), no slot
+  guide, the hot keys from CX2KeyPad's defaults (A S D C / Q W E R), and no swap offsets. Slot B is
+  not expanded: the LOCK pictures and the buy-guide button show, and SkillHotKeyEx is at alpha 0.5.
+- **Icons:** CX2EquippedSkillSlotData::UpdateUI runs when the equipped ids / levels change. The
+  item is the templet's `m_wstrIconTextureName` / `PieceName` (`skills.ts` iconTexture /
+  iconPiece). With m_bShowSkillLevel, the "LV.n" piece of DLG_UI_Common_Texture_NewSkill_01.tga
+  is drawn at 25 × 14, 30 px lower. A disabled B slot gets HQ_ImpossibleEqip.tga at alpha 0.3.
+- **Cool time:** UpdateSkillCoolTime runs every frame:
+  - Slot frames are at alpha 0.3, and 1 when the slot has a skill.
+  - While a slot cools down: its black fade and ceil( left ).
+  - While MP is short (`UserSim.actualMPConsume`, × 0.7 for a vigor skill in VIGOR): the fade
+    alone.
+  - When a fade clears (not right after a slot change): UI-major OutBox_Skill_Recharge01 / 02
+    (latency 0.1) at the slot's centre, over the UI, and Skill_Refresh.ogg (logged).
+- **劍之道 glow:** the gauge's `onWayOfSwordStateUpdated` is the end of UpdateUIElswordWSP's
+  changed branch. StageNPCSim links it to `updateElswordSkillSlotEffect`, which is
+  UpdateElswordSkillSlotEffect:
+  - In VIGOR, vigor skills (m_iWOSType 2) show SKII_B_EFFECT.
+  - In DESTRUCTION, destruction skills (1) show SKII_R_EFFECT.
+  - Both use SetFlicker( 0.4, 1, 0.1 ).
+  - The B statics are shown and then hidden again, because slot B is not enabled.
+- **Preview:** the viewer draws the bar under the gauge's U toggle, and its keys / cool times go
+  through `client/uitext.ts`. gpusnap `--gage` adds it and prints the icons, cool strings,
+  fades, glows and recharges.
 
 ## Verification
 
@@ -985,6 +1023,7 @@ The player's gauge: CX2MyGageUI / CX2ElswordMyGageUI (X2GageUI.cpp) on the KTDGU
 | Damage numbers | `CKTDGPicChar` / `CX2Data::LoadPicChar*` / `CX2GUNPC` / `CX2GUUser::DamageReact` source | All five damage templets ship. The PC_ group opens 75 of its 93 codes (lower case through the case-insensitive KOM names). AT_LEFT / RIGHT / CENTER positions, dir.y = 0, width −1 = size.x, the red font's width 26, SetColor, gap-time drawing, and the hop / squash / fade over the 0.8 s lifetime match. The font sequences outlive their particles. In dungeon 32200 the bees' hits on Elsword and his combo hits on the bees draw their truncated damage above the heads (`test/engine/picchar.test.ts`, `npceffects.test.ts`) |
 | Hit / crit rolls | `CX2AdditionalStatByBuff` / `CX2DamageManager` / `CX2GUNPC` / `CX2GUUser::DamageReact` / `KTDGCamera` source, SocketOptionForm.lua | socketFormula matches CalculateFinalCritical / Evade / AnitEvadePercent run on the client's Lua state at 18 sample points to 1e-6 (finalCriticalPercent(100, 10) = 0.043478). The basic stats, the update formulas, the miss / critical conditions, the multiplier rules and the NO_MISS / HP_PERCENT_UP bypasses are tested with forced table indices. A miss joins the hit list without DamageReact. A Bee's CRITICAL_RATE 2 hit does ×1.5. In dungeon 32200 at Lv10 with percent critical 1000 and evade 100000, Elsword's combo lands 7 crits in 9 s (red numbers, CRITICAL burst, Critical_Hit.wav, camera crash) and 1 of the bees' 5 hits misses (「閃啊」) (`test/engine/combatstat.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
+| Skill slot bar | `CKTDGUISlot` / `CX2UISkillTreeNew` / `CX2Game::UpdateSkillCoolTime` / `UpdateElswordSkillSlotEffect` source | DLG_GAME_SKILL_SLOT_NEW.lua builds 23 controls (8 slots) with no script error. The icons and LV.1 pieces, the 45 × 45 slot boxes, the locked B row, the fades / ceil cool times / MP-short fades, the recharge effect and sound, and the vigor / destruction glow follow the source (`test/engine/skillslotui.test.ts`). gpusnap `--gage` shows the blue glow on D / C in vigor and the red glow on A / S in destruction |
 | Gauge UI | `CKTDGUIControl` / `CKTDGUIStatic` / `CX2MyGageUI` / `CX2ElswordMyGageUI` source | DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua build 15 controls and 30 pictures over 6 textures with no script error, and the points and TET pieces match the scripts. HP / MP / soul crops, the MP guide marks, the orbs and their sparkles, the red hyper time, the 劍之道 state pictures / crop / flicker and the full-state particles follow the source (`test/engine/gageui.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -1030,6 +1069,10 @@ Oracle notes (Unicorn, 32-bit):
   party check, CrashMyStateGageUI's shake, the right-click menu and other classes' portraits /
   gauges are not ported. HyperBallTick's BlackHole / LookPoint are ignored, and gpusnap draws no
   text.
+- **Skill slot bar:** slot B (the expansion item, SKILL_SLOT_UI_TYPE_B and the A / B swap), the
+  mouse (drag, right-click, glow, guide descriptions), other classes' icon swaps and resource
+  checks, the hyper skill's El essence check, and entangle / silence fades (the user sim has no
+  such states) are not ported.
 - **Player:** one class (Elsword sword man, basic equipment), the scripted skills (with their _HYPER versions); no
   climbing, push, guard; no other users / PvP.
 - **Dungeon flow:** single player only (no party timers or handshakes). There are no boss names,

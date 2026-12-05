@@ -13,6 +13,7 @@ import type { DamageData, HitResult } from "./npchit.ts";
 import { npcEffectRefs, type NPCBones, type NPCEffectRefs, type NPCEffects, type NPCEffectSources } from "./npceffects.ts";
 import type { SequenceInstance } from "./particlesim.ts";
 import { GAGE_UI_PARTICLES } from "./gageui.ts";
+import { SKILL_SLOT_UI_PARTICLES } from "./skillslotui.ts";
 import { USER_EFFECT_NAMES, type UserSim, type UserSimHooks } from "./usersim.ts";
 import type { UserScript } from "./userstates.ts";
 import type { XMeshInstance } from "./xmeshsim.ts";
@@ -105,5 +106,8 @@ export function userEffectRefs(src: NPCEffectSources, script: UserScript): NPCEf
   // the user's gauge (gageui.ts) creates its sequences on the same game-minor system
   const names = new Set<string>([...USER_EFFECT_NAMES, ...GAGE_UI_PARTICLES]);
   for (const st of Object.values(script.states)) for (const e of st.effectSets) names.add(e.name);
-  return npcEffectRefs(src, undefined, names);
+  const refs = npcEffectRefs(src, undefined, names);
+  // the skill slot bar's recharge sequences (skillslotui.ts) on the UI-major system
+  for (const n of SKILL_SLOT_UI_PARTICLES) if (src.systems.systems.uiMajor?.has(n) && !refs.particles.some((q) => q.system === "uiMajor" && q.sequence === n)) refs.particles.push({ system: "uiMajor", sequence: n });
+  return refs;
 }

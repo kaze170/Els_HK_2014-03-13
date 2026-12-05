@@ -110,6 +110,11 @@ export class MyGageUI {
   private readonly destFx: (SequenceInstance | undefined)[] = [];
   /** the sequences the gauge created (newest last) for tests and logs */
   readonly created: { name: string; pos: [number, number, number] }[] = [];
+  /**
+   * g_pX2Game->UpdateElswordSkillSlotEffect(): called at the end of UpdateUIElswordWSP when the
+   * state changed (skillslotui.ts SkillSlotUI.updateElswordSkillSlotEffect)
+   */
+  onWayOfSwordStateUpdated?: () => void;
 
   constructor(dialog: UIDialog, readonly opt: MyGageUIOptions = {}) {
     this.dialog = dialog;
@@ -282,6 +287,11 @@ export class MyGageUI {
   /** UpdateUIElswordWSP: which pictures show for the state (when it changed) */
   private updateUIElswordWSP(): void {
     if (!this.wssChanged) return;
+    this.updateUIElswordWSPState();
+    this.onWayOfSwordStateUpdated?.();
+  }
+
+  private updateUIElswordWSPState(): void {
     this.stopUIEffectElswordWS();
     const V = this.vigor, D = this.dest;
     const show = (st: UIControl | undefined, flags: (boolean | undefined)[]) => flags.forEach((b, i) => { if (b !== undefined) st?.getPicture(i)?.setShow(b); });

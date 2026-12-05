@@ -19,6 +19,7 @@
  *                              (dungeonflow.ts FLOW_PARTICLES: curtains, portal magic squares)
  *   GET /api/dialog?scripts=a.lua,b.lua   a KTDGUI dialog built by DLG scripts (uidialog.ts loadDialog: controls,
  *                              pictures with their points and TET pieces, strings), e.g. the user's gauge (gageui.ts)
+ *                              &pieces=FILE:KEY,FILE  extra atlas entries code sets at run time (the skill slots' icons)
  *   GET /api/worlds?q=         WorldData.lua entries (name, WI_ enum, file or ID)
  *   GET /api/dungeons?q=       DungeonData.lua entries (name, file or ID)
  *   GET /api/dungeon/<id>      CX2Dungeon: DungeonData + STAGE_LIST (stages, sub-stages, NPC_GROUP) + DUNGEON_MAP
@@ -49,7 +50,7 @@ import { loadSkillData, skillDataForClass, type SkillData } from "../shared/engi
 import { buffDataFor, loadBuffData, type BuffData } from "../shared/engine/buffs.ts";
 import { loadWayOfSword, WAY_OF_SWORD_DEFAULTS, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
 import { userEffectRefs } from "../shared/engine/usereffects.ts";
-import { loadDialog, uiTextureResolver, type DialogData } from "../shared/engine/uidialog.ts";
+import { addAtlasPiece, loadDialog, uiTextureResolver, type DialogData } from "../shared/engine/uidialog.ts";
 import { imageSize } from "../shared/formats/image.ts";
 import { TetFile } from "../shared/formats/tet.ts";
 import { UnitManager, type NPCMotion } from "../shared/engine/unitmanager.ts";
@@ -156,13 +157,14 @@ function wayOfSword(): WayOfSwordConsts {
 /** a KTDGUI dialog built from DLG scripts (engine/uidialog.ts loadDialog), cached per script list */
 const dialogCache = new Map<string, DialogData>();
 const uiTextures = uiTextureResolver((n) => assets.read(n), imageSize, (b) => new TetFile(b));
-function dialog(scripts: string[]): DialogData {
-  const k = scripts.join(",").toUpperCase();
+function dialog(scripts: string[], pieces: [string, string?][] = []): DialogData {
+  const k = `${scripts.join(",")}|${pieces.map((p) => p.join(":")).join(",")}`.toUpperCase();
   let d = dialogCache.get(k);
   if (!d) {
     const r = loadDialog(createClientLua(assets, { record: false }).host, scripts, uiTextures);
     if (r.errors.length) console.log(`[server] dialog ${k}: ${r.errors.join("; ")}`);
     d = r.dialog;
+    for (const [f, key] of pieces) addAtlasPiece(d, uiTextures, f, key);
     dialogCache.set(k, d);
   }
   return d;
@@ -539,7 +541,9 @@ const server = Bun.serve({
         // DLG_*.lua scripts run in order on one dialog (CKTDGUIDialog + OpenScriptFile): its controls, pictures, atlas pieces
         const scripts = (url.searchParams.get("scripts") ?? "").split(",").filter((n) => /^[\w.-]+\.lua$/i.test(n)).slice(0, 8);
         if (!scripts.length) return new Response("scripts= missing", { status: 400 });
-        return Response.json(dialog(scripts));
+        const pieces = (url.searchParams.get("pieces") ?? "").split(",").filter(Boolean).slice(0, 64)
+          .map((x) => x.split(":") as [string, string?]).filter(([f]) => /^[\w.-]+$/.test(f));
+        return Response.json(dialog(scripts, pieces));
       }
       if (path.startsWith("/api/userscript/")) {
         const s = userScript(decodeURIComponent(path.slice(16)));

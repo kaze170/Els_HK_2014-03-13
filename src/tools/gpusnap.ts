@@ -325,7 +325,7 @@ async function snapWorld(which: string): Promise<void> {
           });
           // --gage: the user's in-game gauge (engine/gageui.ts CX2ElswordMyGageUI over DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua)
           if (args.includes("--gage")) {
-            const { loadDialog, uiTextureResolver, UIDialog } = await import("../shared/engine/uidialog.ts");
+            const { loadDialog, uiTextureResolver, UIDialog, addAtlasPiece } = await import("../shared/engine/uidialog.ts");
             const { MyGageUI, MY_GAGE_DLG, ELSWORD_WOS_DLG } = await import("../shared/engine/gageui.ts");
             const { imageSize } = await import("../shared/formats/image.ts");
             const { TetFile } = await import("../shared/formats/tet.ts");
@@ -338,9 +338,17 @@ async function snapWorld(which: string): Promise<void> {
             sim.gage = gage;
             sim.gageNickname = opt("--usernick") ?? "Elsword";
             const ui = new UIRenderer(r, (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } });
-            await ui.preload([dialog]);
-            attachUI(scene, ui, () => [gage.dialog.data]);
+            // the skill slot bar (engine/skillslotui.ts over DLG_GAME_SKILL_SLOT_NEW.lua) with the slots' icon pieces
+            const { SkillSlotUI, SKILL_SLOT_DLG, skillSlotPieces } = await import("../shared/engine/skillslotui.ts");
+            const res = uiTextureResolver((n) => assets.read(n), imageSize, (b) => new TetFile(b));
+            const sd = loadDialog(createClientLua(assets, { record: false }).host, [SKILL_SLOT_DLG], res);
+            for (const [f, k] of skillSlotPieces(skillData.templets, slots)) addAtlasPiece(sd.dialog, res, f, k);
+            const bar = new SkillSlotUI(new UIDialog(sd.dialog), skillData.templets, { particles: se?.fx.particles, elsword: true });
+            sim.skillSlot = bar;
+            await ui.preload([dialog, sd.dialog]);
+            attachUI(scene, ui, () => [gage.dialog.data, bar.dialog.data]);
             console.log(`  gage: ${dialog.controls.length} controls, ${dialog.controls.reduce((n, c) => n + c.pictures.length, 0)} pictures, ${Object.keys(dialog.atlas).length} textures${errors.length ? `; errors ${errors.join("; ")}` : ""}${ui.missing.size ? `; missing ${[...ui.missing].join(", ")}` : ""}`);
+            console.log(`  skill slots: ${sd.dialog.controls.length} controls, ${Object.keys(sd.dialog.atlas).length} textures${sd.errors.length ? `; errors ${sd.errors.join("; ")}` : ""}`);
           }
           const c = us.sim.combat;
           console.log(`  npcsim user combat: Lv${c.level} accuracy ${c.accuracyPercent.toFixed(4)} avoidance ${c.avoidancePercent.toFixed(4)} critical ${c.criticalRatePercent.toFixed(4)} x${c.criticalAttackValue.toFixed(2)}`);
@@ -437,6 +445,14 @@ async function snapWorld(which: string): Promise<void> {
         const strs = sim.gage.dialog.controls.flatMap((c) => c.d.strings.filter((x) => x.msg).map((x) => `${c.name}="${x.msg}"`));
         const shown = sim.gage.dialog.controls.filter((c) => c.show).flatMap((c) => c.pictures.filter((p) => p.show && p.d.point).map((p) => p.d.tex?.key ?? "?"));
         console.log(`  gage pictures: ${shown.join(" ")}; strings ${strs.join(" ")}; created ${sim.gage.created.map((x) => x.name).join(", ") || "-"}`);
+        if (sim.skillSlot) {
+          const b = sim.skillSlot;
+          const cool = b.dialog.getControl("Static_Skill_Cool_Time")?.d.strings.map((x) => x.msg || "·").join(" ");
+          const fades = b.dialog.getControl("Static_Skill_Cool_Time_Fade")?.pictures.map((p) => (p.show ? "■" : "□")).join("");
+          const glow = ["Static_EL_SKILL_B", "Static_EL_SKILL_R"].map((n) => { const c = b.dialog.getControl(n); return `${n.slice(-1)}:${c?.show ? c.pictures.map((p) => (p.show ? "1" : "0")).join("") : "hidden"}`; }).join(" ");
+          const icons = [1, 2, 3, 4].map((i) => b.dialog.getControl(`SlotA${i}`)?.d.slot?.itemTex?.key ?? "?").join(" ");
+          console.log(`  skill slots: icons ${icons}; cool ${cool}; fades ${fades}; glow ${glow}; recharged ${b.created.filter((x) => x.name.endsWith("01")).length}`);
+        }
       }
       if (se) {
         const st = se.fx.stats;

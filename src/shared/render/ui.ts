@@ -45,7 +45,14 @@ export class UIRenderer {
   /** load the dialogs' textures (their atlas entries) */
   async preload(dialogs: DialogData[]): Promise<void> {
     const names = new Map<string, string>();
-    for (const d of dialogs) for (const c of d.controls) for (const p of c.pictures) if (p.tex) names.set(p.tex.file.toUpperCase(), p.tex.file);
+    for (const d of dialogs) {
+      for (const c of d.controls) {
+        for (const p of c.pictures) if (p.tex) names.set(p.tex.file.toUpperCase(), p.tex.file);
+        if (c.slot?.itemTex) names.set(c.slot.itemTex.file.toUpperCase(), c.slot.itemTex.file);
+      }
+      // the atlas: textures code sets at run time (skill icons) — the names are case-insensitive
+      for (const k of Object.keys(d.atlas)) if (!names.has(k)) names.set(k, k);
+    }
     await Promise.all([...names].filter(([k]) => !this.textures.has(k)).map(async ([k, n]) => {
       let g: GPUTexture | undefined;
       try {

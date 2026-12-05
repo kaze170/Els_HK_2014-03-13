@@ -1858,8 +1858,7 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     if (!state || !this.script.states[state] || !this.fns[state]) return false;
     if (!checkSkillUseCondition(use, t)) { this.lastSkillFail = { time: this.time, slot: k, reason: "condition" }; return false; }
     const lvl = Math.max(1, slot.level);
-    // GetActualMPConsume; in vigor, vigor skills (m_iWOSType 2) x0.7
-    const mp = skillMP(t, lvl) * (this.wayOfSword && this.wayOfSwordState === WayOfSwordState.VIGOR && t.wosType === WOS_SKILL_VIGOR ? 0.7 : 1);
+    const mp = this.actualMPConsume(k);
     if (slot.coolTimeLeft > 0) { this.lastSkillFail = { time: this.time, slot: k, reason: "cool" }; return false; }
     if (this.nowMP < mp) { this.lastSkillFail = { time: this.time, slot: k, reason: "mp" }; return false; }
     this.nowMP -= mp;
@@ -1869,6 +1868,13 @@ export class UserSim implements BuffUnit, HyperModeUnit {
     this.specialAttackDone = true;
     this.note("skill", `${t.name || slot.id} (slot ${"ASDC"[k]}, Lv ${lvl}, MP -${mp}, power ${skillPowerRate(tables, t, lvl).toFixed(3)})`);
     return true;
+  }
+
+  /** slot k's MP: GetActualMPConsume, in vigor a vigor skill's (m_iWOSType 2) x0.7 (0 for an empty slot) */
+  actualMPConsume(k: number): number {
+    const sl = this.slots[k], t = sl && this.skillTables?.templets[sl.id];
+    if (!sl || !t) return 0;
+    return skillMP(t, Math.max(1, sl.level)) * (this.wayOfSword && this.wayOfSwordState === WayOfSwordState.VIGOR && t.wosType === WOS_SKILL_VIGOR ? 0.7 : 1);
   }
 
   /** the slot's cool-time fraction left (0 ready .. 1 just used) */

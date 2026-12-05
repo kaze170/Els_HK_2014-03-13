@@ -35,6 +35,7 @@
  * with the game's particles; the dungeon script's triggers run through DungeonFlowLua.
  */
 import { userGageData, type MyGageUI } from "../engine/gageui.ts";
+import { userSkillSlotUnit, type SkillSlotUI } from "../engine/skillslotui.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
@@ -194,6 +195,19 @@ export class StageNPCSim {
   /** the user's in-game gauge (engine/gageui.ts), stepped after the units */
   gage?: MyGageUI;
   gageNickname = "";
+  /** the user's skill slot bar (engine/skillslotui.ts), stepped after the gauge */
+  get skillSlot(): SkillSlotUI | undefined { return this._skillSlot; }
+  set skillSlot(v: SkillSlotUI | undefined) {
+    this._skillSlot = v;
+    this.linkSkillSlot();
+  }
+  private _skillSlot?: SkillSlotUI;
+  /** the gauge's way of the sword change calls the bar's UpdateElswordSkillSlotEffect */
+  linkSkillSlot(): void {
+    const g = this.gage, b = this._skillSlot;
+    if (!g) return;
+    g.onWayOfSwordStateUpdated = b ? () => { const u = this.user?.sim; if (u) b.updateElswordSkillSlotEffect(u.slots, u.wayOfSword ? u.wayOfSwordState : 0); } : undefined;
+  }
   /** the user attacks on its own: faces the nearest live NPC in reach and presses Z (gpusnap, demos) */
   autoAttack = false;
   /** the user comes back with full HP 2 s after it died */
@@ -495,7 +509,10 @@ export class StageNPCSim {
         this.place(su);
       }
       // CX2GageManager: the user's gauge (CX2MyGageUI::OnFrameMove)
+      if (this.gage && this._skillSlot && !this.gage.onWayOfSwordStateUpdated) this.linkSkillSlot();
       if (this.gage && u && !u.error) this.gage.frameMove(userGageData(u.sim, this.gageNickname), NPC_SIM_STEP);
+      // CX2Game::UpdateSkillCoolTime and the skill slot dialog (engine/skillslotui.ts)
+      if (this.skillSlot && u && !u.error) this.skillSlot.frameMove(userSkillSlotUnit(u.sim), NPC_SIM_STEP, u.sim.wayOfSword ? u.sim.wayOfSwordState : undefined);
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
       // CX2World::OnFrameMove: the colour fade
       this.worldColor.frameMove(NPC_SIM_STEP);

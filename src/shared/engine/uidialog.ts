@@ -58,9 +58,26 @@ export interface UIPictureData {
   flicker?: { time: number; maxAlpha: number; minAlpha: number; remain: number; gain: boolean; loop: boolean };
 }
 
-/** CKTDGUIControl::UIStringData (kept, not drawn) */
+/** CKTDGUIControl::UIStringData (drawn by the client's text overlay) */
 export interface UIStringData {
   msg: string; pos: Vec2; fontIndex: number; fontStyle: number; sortFlag: number; color: RGBA; outlineColor: RGBA;
+  /** USE_UK_FONT (default true): GetUKFont( fontIndex ), else the font mapped by MapUIFontToUKFont */
+  useUkFont?: boolean;
+}
+
+/**
+ * CKTDGUISlot (NEW_SKILL_TREE_UI): the item texture drawn over the normal point (whose corners
+ * are fixed when SetPoint runs: LEFT_TOP + the item texture's size then + ADD_SIZE), the mouse-over
+ * texture / point (kept; no mouse here), and the additional pictures by key (AddPicture( key ),
+ * drawn in key order after the item).
+ */
+export interface UISlotData {
+  itemTex?: UITextureData;
+  point?: UIPointData;
+  mouseOverTex?: UITextureData;
+  mouseOverPoint?: UIPointData;
+  enable: boolean;
+  pictures: (UIPictureData | undefined)[];
 }
 
 export interface UIControlData {
@@ -73,6 +90,8 @@ export interface UIControlData {
   /** a static's pictures; a button's normal picture */
   pictures: UIPictureData[];
   strings: UIStringData[];
+  /** a CKTDGUISlot's own data */
+  slot?: UISlotData;
 }
 
 /** a texture's size and the atlas pieces the dialog uses (GetTexUV keys, upper case) */
@@ -95,6 +114,8 @@ export interface UITextureInfo { width: number; height: number; uv(key: string):
 export type UITextureResolver = (file: string) => UITextureInfo | undefined;
 
 const v2 = (x = 0, y = 0): Vec2 => ({ x, y });
+/** CKTDGUISlot::SetItemTex's fallback texture */
+export const SLOT_NO_IMAGE = "HQ_Shop_Ui_Noimage.dds";
 const WHITE = (): RGBA => [1, 1, 1, 1];
 const D3DBLEND_SRCALPHA = 5, D3DBLEND_INVSRCALPHA = 6;
 
@@ -125,14 +146,75 @@ function setAutoPointByTextureSize(p: UIPointData, tex: UITextureData | undefine
   return true;
 }
 
+/**
+ * CKTDGUIControl::SetTexureData_ over the dialog's atlas: the piece `key` of `file` (its TET UV
+ * when known), undefined when the texture is not in the atlas (OpenTexture failed).
+ */
+export function atlasTexData(atlas: Record<string, UIAtlasData>, file: string, key: string): UITextureData | undefined {
+  const a = atlas[file.toUpperCase()];
+  if (!a) return undefined;
+  const z = (): Corners => [v2(), v2(), v2(), v2()];
+  const t: UITextureData = { file, key, uvOrg: z(), uv: z(), texSize: v2() };
+  const uv = a.uvs[key.toUpperCase()];
+  if (uv) {
+    t.uvOrg = [v2(uv.leftTop.x, uv.leftTop.y), v2(uv.rightTop.x, uv.rightTop.y), v2(uv.leftBottom.x, uv.leftBottom.y), v2(uv.rightBottom.x, uv.rightBottom.y)];
+    t.texSize = v2(uv.rectSize.x, uv.rectSize.y);
+    setTextureUV(t, a);
+  }
+  return t;
+}
+
+/** CPictureData::SetTex( file ) / CKTDGUISlot::SetItemTex( file ): the whole texture */
+export function atlasTexWhole(atlas: Record<string, UIAtlasData>, file: string): UITextureData | undefined {
+  const a = atlas[file.toUpperCase()];
+  if (!a) return undefined;
+  const t: UITextureData = { file, key: "", uvOrg: [v2(0, 0), v2(a.width, 0), v2(0, a.height), v2(a.width, a.height)], uv: [v2(), v2(), v2(), v2()], texSize: v2(a.width, a.height) };
+  setTextureUV(t, a);
+  return t;
+}
+
+const copyPoint = (p: UIPointData): UIPointData => ({
+  ...p, leftTop: v2(p.leftTop.x, p.leftTop.y), rightTop: v2(p.rightTop.x, p.rightTop.y), leftBottom: v2(p.leftBottom.x, p.leftBottom.y),
+  rightBottom: v2(p.rightBottom.x, p.rightBottom.y), color: [...p.color] as RGBA, addSize: v2(p.addSize.x, p.addSize.y),
+});
+
+/** CPictureData::SetPoint( point ): the point's texture is the picture's; pos / size (and the originals) from its corners */
+function pictureSetPoint(pic: UIPictureData, p: UIPointData): void {
+  pic.point = p;
+  setAutoPointByTextureSize(p, pic.tex, !!pic.tex);
+  pic.pos = v2(p.leftTop.x, p.leftTop.y);
+  pic.size = v2(p.rightTop.x - p.leftTop.x, p.rightBottom.y - p.leftTop.y);
+  pic.originalPos = v2(pic.pos.x, pic.pos.y);
+  pic.originalSize = v2(pic.size.x, pic.size.y);
+}
+
 // ---------------------------------------------------------------------------
 // the runtime wrappers
 
 /** CKTDGUIControl::CPictureData over its data */
 export class UIPicture {
-  constructor(readonly d: UIPictureData, private readonly dialog: UIDialog) {}
+  constructor(readonly d: UIPictureData, readonly dialog: UIDialog) {}
   get show(): boolean { return this.d.show; }
   setShow(b: boolean): void { this.d.show = b; }
+  /** SetColor: the point's colour */
+  setColor(c: RGBA): void { if (this.d.point) this.d.point.color = [...c] as RGBA; }
+  /** SetPos: the corners from the new position and the size */
+  setPos(p: Vec2): void {
+    const d = this.d;
+    d.pos = v2(p.x, p.y);
+    const q = d.point;
+    if (!q) return;
+    q.leftTop = v2(d.pos.x, d.pos.y);
+    q.rightTop = v2(d.pos.x + d.size.x, d.pos.y);
+    q.leftBottom = v2(d.pos.x, d.pos.y + d.size.y);
+    q.rightBottom = v2(d.pos.x + d.size.x, d.pos.y + d.size.y);
+  }
+  /** SetTex( file, key ) (false when the texture does not open) / SetTex( file ) with no key */
+  setTex(file: string, key?: string): boolean {
+    const t = key === undefined ? atlasTexWhole(this.dialog.data.atlas, file) : atlasTexData(this.dialog.data.atlas, file, key);
+    this.d.tex = t;
+    return !!t;
+  }
   getPos(): Vec2 { return this.d.pos; }
   getSize(): Vec2 { return this.d.size; }
   getOriginalSize(): Vec2 { return this.d.originalSize; }
@@ -200,8 +282,43 @@ export class UIPicture {
 
 export class UIControl {
   readonly pictures: UIPicture[];
-  constructor(readonly d: UIControlData, dialog: UIDialog) {
+  constructor(readonly d: UIControlData, readonly dialog: UIDialog) {
     this.pictures = d.pictures.map((p) => new UIPicture(p, dialog));
+  }
+  /** SetColor (the control colour: pictures and strings multiply by it) */
+  setColor(c: RGBA): void { this.d.color = [...c] as RGBA; }
+  /** CKTDGUIButton::SetShowEnable( show, enable ) (no input here: the show part) */
+  setShowEnable(show: boolean, _enable: boolean): void { this.d.show = show; }
+
+  // CKTDGUISlot
+  /** CKTDGUISlot::SetItemTex( file, key ): a texture that does not open becomes HQ_Shop_Ui_Noimage.dds */
+  setItemTex(file: string, key?: string): void {
+    const s = this.d.slot;
+    if (!s) return;
+    const atlas = this.dialog.data.atlas;
+    s.itemTex = (key === undefined ? atlasTexWhole(atlas, file) : atlasTexData(atlas, file, key))
+      ?? (file !== SLOT_NO_IMAGE ? atlasTexWhole(atlas, SLOT_NO_IMAGE) : undefined);
+  }
+  /** GetNowPoint (the normal point: no mouse-over / drag states here) */
+  getNowPoint(): UIPointData | undefined { return this.d.slot?.point; }
+  get enable(): boolean { return this.d.slot?.enable ?? true; }
+  setEnable(b: boolean): void { if (this.d.slot) this.d.slot.enable = b; }
+  /** CKTDGUISlot::GetPicture( key ) */
+  getSlotPicture(key: number): UIPicture | undefined {
+    const p = this.d.slot?.pictures[key];
+    return p ? new UIPicture(p, this.dialog) : undefined;
+  }
+  /**
+   * new CPictureData; SetPoint( new UIPointData( GetNowPoint() ) ); AddPicture( key ): the copied
+   * point keeps the slot's corners (the picture has no texture yet, so no auto size).
+   */
+  addSlotPicture(key: number): UIPicture | undefined {
+    const s = this.d.slot, now = s?.point;
+    if (!s || !now) return undefined;
+    const pic = newPicture();
+    pictureSetPoint(pic, copyPoint(now));
+    s.pictures[key] = pic;
+    return new UIPicture(pic, this.dialog);
   }
   get name(): string { return this.d.name; }
   get show(): boolean { return this.d.show; }
@@ -233,7 +350,11 @@ export class UIDialog {
   /** the statics' OnFrameMove (pictures' flicker) */
   frameMove(dt: number): void {
     if (!this.data.show) return;
-    for (const c of this.controls) if (c.show) for (const p of c.pictures) p.frameMove(dt);
+    for (const c of this.controls) {
+      if (!c.show) continue;
+      for (const p of c.pictures) p.frameMove(dt);
+      for (const p of c.d.slot?.pictures ?? []) if (p?.show) new UIPicture(p, this).frameMove(dt);
+    }
   }
 }
 
@@ -310,41 +431,16 @@ export function loadDialog(host: LuaHost, scripts: string[], textures: UITexture
     if (!info) return undefined;
     return (d.atlas[k] = { width: info.width, height: info.height, uvs: {} });
   };
-  /** CKTDGUIControl::SetTexureData_ (OpenTexture + GetTexUV( upper-case key )) */
   const texData = (file: string, key: string): UITextureData | undefined => {
-    const a = atlasOf(file);
-    if (!a) return undefined;
-    const K = key.toUpperCase();
-    const z = (): Corners => [v2(), v2(), v2(), v2()];
-    const t: UITextureData = { file, key, uvOrg: z(), uv: z(), texSize: v2() };
-    let uv: TexUV | undefined = a.uvs[K];
-    if (!uv) { uv = textures(file)?.uv(K); if (uv) a.uvs[K] = uv; }
-    if (uv) {
-      t.uvOrg = [v2(uv.leftTop.x, uv.leftTop.y), v2(uv.rightTop.x, uv.rightTop.y), v2(uv.leftBottom.x, uv.leftBottom.y), v2(uv.rightBottom.x, uv.rightBottom.y)];
-      t.texSize = v2(uv.rectSize.x, uv.rectSize.y);
-      setTextureUV(t, a);
-    }
-    return t;
+    if (!atlasOf(file)) return undefined;
+    addAtlasPiece(d, textures, file, key);
+    return atlasTexData(d.atlas, file, key);
   };
-  /** CPictureData::SetTex( file ): the whole texture */
-  const texWhole = (file: string): UITextureData | undefined => {
-    const a = atlasOf(file);
-    if (!a) return undefined;
-    const t: UITextureData = { file, key: "", uvOrg: [v2(0, 0), v2(a.width, 0), v2(0, a.height), v2(a.width, a.height)], uv: [v2(), v2(), v2(), v2()], texSize: v2(a.width, a.height) };
-    setTextureUV(t, a);
-    return t;
-  };
+  const texWhole = (file: string): UITextureData | undefined => (atlasOf(file) ? atlasTexWhole(d.atlas, file) : undefined);
   const pictureSetTex = (pic: UIPictureData, t: UITextureData | undefined) => { pic.tex = t; };
-  /** CPictureData::SetPoint_LUA */
-  const pictureSetPoint = (pic: UIPictureData, p: UIPointData) => {
-    pic.point = p;
-    setAutoPointByTextureSize(p, pic.tex, !!pic.tex);
-    pic.pos = v2(p.leftTop.x, p.leftTop.y);
-    pic.size = v2(p.rightTop.x - p.leftTop.x, p.rightBottom.y - p.leftTop.y);
-    pic.originalPos = v2(pic.pos.x, pic.pos.y);
-    pic.originalSize = v2(pic.size.x, pic.size.y);
-  };
-  const newControl = (cls: string): EngineObject => new EngineObject(cls, { ctl: { cls, name: "", show: true, offsetPos: v2(), color: WHITE(), pictures: [], strings: [] } satisfies UIControlData });
+  const newControl = (cls: string): EngineObject => new EngineObject(cls, {
+    ctl: { cls, name: "", show: true, offsetPos: v2(), color: WHITE(), pictures: [], strings: [], ...(cls === "CKTDGUISlot" ? { slot: { enable: true, pictures: [] } } : {}) } satisfies UIControlData,
+  });
   const ctl = (o: EngineObject) => (o.impl as Ctl).ctl;
   const pic = (o: EngineObject) => (o.impl as Pic).pic;
   const tableArg = (raw: LuaValue[], i = 0) => (raw[i] instanceof LuaTable ? (raw[i] as LuaTable) : undefined);
@@ -359,6 +455,7 @@ export function loadDialog(host: LuaHost, scripts: string[], textures: UITexture
     SetColor: (_s, _a, raw) => { const c = vecOf(raw[0], 4); if (c) d.color = [c[0]!, c[1]!, c[2]!, c[3]!]; },
     CreateStatic: () => newControl("CKTDGUIStatic"),
     CreateButton: () => newControl("CKTDGUIButton"),
+    CreateSlot: () => newControl("CKTDGUISlot"),
     CreatePicture: () => new EngineObject("CKTDGUIControl::CPictureData", { pic: newPicture() } satisfies Pic),
     AddControl: (_s, [c]) => { if (c instanceof EngineObject && (c.impl as Ctl).ctl) d.controls.push(ctl(c)); },
   });
@@ -375,6 +472,7 @@ export function loadDialog(host: LuaHost, scripts: string[], textures: UITexture
       ctl(s).strings.push({
         msg: tstr(t, "MSG"), pos: tv2(t, "POS"), fontIndex: tnum(t, "FONT_INDEX", 0), fontStyle: tnum(t, "FONT_STYLE", 0),
         sortFlag: tnum(t, "SORT_FLAG", 0), color: tcolor(t, "COLOR"), outlineColor: tcolor(t, "OUTLINE_COLOR"),
+        useUkFont: tbool(t, "USE_UK_FONT", true),
       });
     },
   });
@@ -402,6 +500,17 @@ export function loadDialog(host: LuaHost, scripts: string[], textures: UITexture
     if (!c.pictures[0]) c.pictures[0] = newPicture();
     return c.pictures[0];
   };
+  const slot = (s: EngineObject): UISlotData => ctl(s).slot!;
+  /** SetItemTex: a texture that does not open becomes HQ_Shop_Ui_Noimage.dds */
+  const slotItemTex = (s: EngineObject, t: UITextureData | undefined) => { slot(s).itemTex = t ?? texWhole(SLOT_NO_IMAGE); };
+  host.implement("CKTDGUISlot", {
+    SetItemTex: (s, [f, k]) => slotItemTex(s, texData(String(f ?? ""), String(k ?? ""))),
+    SetItemTex2: (s, [f]) => slotItemTex(s, texWhole(String(f ?? ""))),
+    SetMouseOverTex: (s, [f, k]) => { slot(s).mouseOverTex = texData(String(f ?? ""), String(k ?? "")); },
+    // SetPoint_LUA: the corners from the item texture's size now (SetAutoPointByTextureSize), kept when the item changes
+    SetPoint: (s, _a, raw) => { const p = pointFromTable(tableArg(raw)); setAutoPointByTextureSize(p, slot(s).itemTex, !!slot(s).itemTex); slot(s).point = p; },
+    SetMouseOverPoint: (s, _a, raw) => { const p = pointFromTable(tableArg(raw)); setAutoPointByTextureSize(p, slot(s).mouseOverTex, !!slot(s).mouseOverTex); slot(s).mouseOverPoint = p; },
+  });
   host.implement("CKTDGUIButton", {
     SetNormalTex: (s, [f, k]) => pictureSetTex(buttonPic(s), texData(String(f ?? ""), String(k ?? ""))),
     SetNormalPoint: (s, _a, raw) => pictureSetPoint(buttonPic(s), pointFromTable(tableArg(raw))),
@@ -420,6 +529,25 @@ export function loadDialog(host: LuaHost, scripts: string[], textures: UITexture
     G.setStr("g_pUIDialog", prev);
   }
   return { dialog: d, errors };
+}
+
+/**
+ * Put a texture (and its TET piece `key`) in the dialog's atlas so code can set it at run time
+ * (a skill slot's icon, CKTDGUISlot::SetItemTex). False when the texture does not open.
+ */
+export function addAtlasPiece(d: DialogData, textures: UITextureResolver, file: string, key?: string): boolean {
+  const k = file.toUpperCase();
+  let a = d.atlas[k];
+  if (!a) {
+    const info = textures(file);
+    if (!info) return false;
+    a = d.atlas[k] = { width: info.width, height: info.height, uvs: {} };
+  }
+  if (key) {
+    const K = key.toUpperCase();
+    if (!a.uvs[K]) { const uv = textures(file)?.uv(K); if (uv) a.uvs[K] = uv; }
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -446,20 +574,30 @@ export function dialogQuads(d: DialogData, scale: readonly [number, number] = [1
   if (!d.show) return out;
   for (const c of d.controls) {
     if (!c.show) continue;
-    for (const p of c.pictures) {
-      const pt = p.point, t = p.tex;
-      if (!p.show || !pt || !t || !d.atlas[t.file.toUpperCase()]) continue;
-      const corner = (q: Vec2): Vec2 => v2(
-        Math.trunc((q.x + d.pos.x + c.offsetPos.x) * scale[0]) - 0.5,
-        Math.trunc((q.y + d.pos.y + c.offsetPos.y) * scale[1]) - 0.5,
-      );
+    const corner = (q: Vec2): Vec2 => v2(
+      Math.trunc((q.x + d.pos.x + c.offsetPos.x) * scale[0]) - 0.5,
+      Math.trunc((q.y + d.pos.y + c.offsetPos.y) * scale[1]) - 0.5,
+    );
+    const quad = (pt: UIPointData, t: UITextureData, color = pt.color, blend = true) => {
+      if (!d.atlas[t.file.toUpperCase()]) return;
       out.push({
         file: t.file,
         pos: [corner(pt.leftTop), corner(pt.rightTop), corner(pt.leftBottom), corner(pt.rightBottom)],
         uv: t.uv.map((u) => v2(u.x, u.y)) as Corners,
-        color: [0, 1, 2, 3].map((i) => pt.color[i]! * d.color[i]! * c.color[i]!) as RGBA,
-        srcBlend: pt.srcBlend, destBlend: pt.destBlend, drawCount: pt.drawCount,
+        color: [0, 1, 2, 3].map((i) => color[i]! * d.color[i]! * c.color[i]!) as RGBA,
+        // CKTDGUISlot's item: RenderVertex( m_Vertex, m_NowPoint ) with the default blend
+        srcBlend: blend ? pt.srcBlend : D3DBLEND_SRCALPHA, destBlend: blend ? pt.destBlend : D3DBLEND_INVSRCALPHA, drawCount: blend ? pt.drawCount : 1,
       });
+    };
+    const s = c.slot;
+    if (s) {
+      // CKTDGUISlot::OnFrameRender: the item over the now point, then the additional pictures by key
+      if (s.point && s.itemTex) quad(s.point, s.itemTex, s.point.color, false);
+      for (const p of s.pictures) if (p?.show && p.point && p.tex) quad(p.point, p.tex);
+      continue;
+    }
+    for (const p of c.pictures) {
+      if (p.show && p.point && p.tex) quad(p.point, p.tex);
     }
   }
   return out;

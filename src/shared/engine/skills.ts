@@ -46,6 +46,11 @@ export interface SkillTemplet {
   abilities: Record<string, number[]>;
   /** m_iWOSType (m_usWOSType): the way of the sword type — 1 destruction, 2 vigor (0 none) */
   wosType: number;
+  /** m_wstrIconTextureName / m_wstrIconTexturePieceName: the slot icon (TET piece) */
+  iconTexture?: string;
+  iconPiece?: string;
+  /** m_bShowSkillLevel: the slot shows the skill level */
+  showSkillLevel?: boolean;
 }
 
 export interface SkillTreeEntry { unitClass: number; skillId: number; row: number; column: number; masterLevel: number }
@@ -90,6 +95,9 @@ export function loadSkillData(host: LuaHost): SkillData {
           coolTime: nums(t.m_SkillCoolTime), mp: nums(t.m_MPConsumption), requireLevel: nums(t.m_RequireCharacterLevel),
           powerRateType: (t.m_ePowerRate as number) ?? 0, useCondition: (t.m_eActiveSkillUseCondtion as number) ?? 0, abilities,
           wosType: typeof t.m_usWOSType === "number" ? t.m_usWOSType : 0,
+          iconTexture: typeof t.m_wstrIconTextureName === "string" ? t.m_wstrIconTextureName : undefined,
+          iconPiece: typeof t.m_wstrIconTexturePieceName === "string" ? t.m_wstrIconTexturePieceName : undefined,
+          showSkillLevel: t.m_bShowSkillLevel === true || t.m_bShowSkillLevel === 1 ? true : undefined,
         };
         break;
       }

@@ -1,13 +1,17 @@
 /**
  * The dialogs' strings (CKTDGUIStatic's UIStringData: the gauge's MP numbers, level and name, hyper
- * mode time) as positioned spans over the canvas. The fonts are the HK client's
- * (CONFIG_HK_SERVICE.LUA: CreateNewUIUKFont "DFPPOP1W7U-B5" weight 600 with an outline;
- * MapUIFontToUKFont maps UI font 0 to the 17 px and 1 to the 13 px one), loaded from DFT_P7U.TTF.
+ * mode time; the skill slots' keys and cool times) as positioned spans over the canvas. The fonts
+ * are the HK client's (CONFIG_HK_SERVICE.LUA: CreateNewUIUKFont "DFPPOP1W7U-B5" weight 600 with an
+ * outline), loaded from DFT_P7U.TTF. A string's FONT_INDEX is a UK font (USE_UK_FONT, the default:
+ * XUF_DODUM_11_NORMAL 13 px, _13_SEMIBOLD 15, _15_BOLD 17, _20_BOLD 23, HEADLINE_30 33, the mapped
+ * 11 / 15 13 and 17) or, with USE_UK_FONT false, a UI font (MapUIFontToUKFont: 0 -> 17 px, 1 -> 13 px).
+ * Colours multiply by the dialog's and the control's (CKTDGUIStatic::OnFrameRender).
  * FONT_STYLE: FS_SHADOW 1, FS_SHELL 2 (outline); SORT_FLAG: DT_LEFT 0, DT_CENTER 1, DT_RIGHT 2.
  * "#CRRGGBB" in a message switches the colour (CKTDGFontManager's colour codes).
  */
 import type { DialogData, RGBA } from "../shared/engine/uidialog.ts";
 
+const UK_FONT_SIZE: Record<number, number> = { 0: 13, 1: 15, 2: 17, 3: 23, 4: 33, 6: 13, 7: 17 };
 const UI_FONT_SIZE: Record<number, number> = { 0: 17, 1: 13 };
 const FONT_FAMILY = "DFPPOP1W7U-B5";
 let fontRequested = false;
@@ -24,6 +28,7 @@ function loadFont(): void {
 }
 
 const css = (c: RGBA) => `rgba(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)},${c[3]})`;
+const mul = (a: RGBA, b: RGBA, c: RGBA): RGBA => [a[0] * b[0] * c[0], a[1] * b[1] * c[1], a[2] * b[2] * c[2], a[3] * b[3] * c[3]];
 
 /** "#CFF0000abc" → [["#FF0000", "abc"]] (text before a code keeps the string's colour) */
 function colourRuns(msg: string, base: string): [string, string][] {
@@ -53,7 +58,8 @@ export function drawDialogStrings(el: HTMLElement, dialogs: DialogData[], size: 
         if (!s.msg) continue;
         items.push({
           x: (s.pos.x + d.pos.x + c.offsetPos.x) * sx, y: (s.pos.y + d.pos.y + c.offsetPos.y) * sy, sort: s.sortFlag,
-          px: (UI_FONT_SIZE[s.fontIndex] ?? 13) * sy, style: s.fontStyle, color: css(s.color), outline: css(s.outlineColor), msg: s.msg,
+          px: (((s.useUkFont ?? true) ? UK_FONT_SIZE[s.fontIndex] : UI_FONT_SIZE[s.fontIndex]) ?? 13) * sy, style: s.fontStyle,
+          color: css(mul(s.color, d.color, c.color)), outline: css(mul(s.outlineColor, d.color, c.color)), msg: s.msg,
         });
       }
     }

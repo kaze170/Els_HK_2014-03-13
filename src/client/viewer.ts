@@ -43,6 +43,7 @@ import type { BuffData } from "../shared/engine/buffs.ts";
 import { WAY_OF_SWORD_STATE_NAMES, wayOfSwordGauge, type WayOfSwordConsts } from "../shared/engine/wayofsword.ts";
 import { UIDialog, type DialogData } from "../shared/engine/uidialog.ts";
 import { ELSWORD_WOS_DLG, MY_GAGE_DLG, MyGageUI } from "../shared/engine/gageui.ts";
+import { SKILL_SLOT_DLG, SkillSlotUI, skillSlotPieces } from "../shared/engine/skillslotui.ts";
 import { attachUI, UIRenderer } from "../shared/render/ui.ts";
 import { drawDialogStrings } from "./uitext.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
@@ -377,7 +378,8 @@ function frame(now: number) {
   }
   // the dialogs' strings (CKTDGUIStatic's UIStringData) over the canvas; the HUD moves below the gauge
   const gage = world?.npcs?.gage;
-  drawDialogStrings(uiText, gage && gage.dialog.show ? [gage.dialog.data] : [], [canvas.clientWidth, canvas.clientHeight]);
+  const bar = world?.npcs?.skillSlot;
+  drawDialogStrings(uiText, [gage, bar].filter((x) => x && x.dialog.show).map((x) => x!.dialog.data), [canvas.clientWidth, canvas.clientHeight]);
   hud.style.top = gage?.dialog.show ? `${Math.round(100 * canvas.clientHeight / 768) + 8}px` : "";
   if (world) {
     tlabel.textContent = `${worldTime.toFixed(1)}s`;
@@ -441,7 +443,7 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   else if (k === "q") world.npcs.autoAttack = !world.npcs.autoAttack;
   else if (k === "r") world.npcs.user?.sim.revive();
   else if (k === "f") followUser = !followUser;
-  else if (k === "u") { showUI = !showUI; world.npcs.gage?.setShow(showUI); }
+  else if (k === "u") { showUI = !showUI; world.npcs.gage?.setShow(showUI); world.npcs.skillSlot?.dialog.setShow(showUI); }
   // sub-stage flow debug: N kills every NPC in play, G puts the user on the next sub-stage's start line set
   else if (k === "n") world.npcs.killAll();
   else if (k === "g") world.npcs.teleportToNext();
@@ -584,9 +586,15 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
                 gage.setShow(showUI);
                 npcs.gage = gage;
                 npcs.gageNickname = "Elsword";
+                // the skill slot bar (engine/skillslotui.ts over DLG_GAME_SKILL_SLOT_NEW.lua) with the slots' icon pieces
+                const pieces = sk ? skillSlotPieces(sk.templets, ELSWORD_DEFAULT_SLOTS).map(([f, k]) => (k ? `${f}:${k}` : f)).join(",") : "";
+                const sd = await fetch(`/api/dialog?scripts=${SKILL_SLOT_DLG}&pieces=${encodeURIComponent(pieces)}`).then((r) => (r.ok ? (r.json() as Promise<DialogData>) : undefined)).catch(() => undefined);
+                const bar = sd && sk ? new SkillSlotUI(new UIDialog(sd), sk.templets, { particles: npcs.effects?.particles, elsword: true }) : undefined;
+                bar?.dialog.setShow(showUI);
+                npcs.skillSlot = bar;
                 const ui = new UIRenderer(renderer, (n) => loadTexture(n));
-                await ui.preload([d]);
-                attachUI(scene, ui, () => [gage.dialog.data]);
+                await ui.preload(bar ? [d, bar.dialog.data] : [d]);
+                attachUI(scene, ui, () => (bar ? [gage.dialog.data, bar.dialog.data] : [gage.dialog.data]));
               }
             } catch (e) {
               console.warn("gauge unavailable", e);
