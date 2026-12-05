@@ -36,6 +36,7 @@
  *   GET /asset/<name>          raw member bytes (client's flat, case-insensitive name lookup), after the
  *                              KGCMassFileManager mapping (MassFileMappingList_HK.lua at the build date)
  */
+import { picCharTextureNames } from "../shared/engine/picchar.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { KomAssets } from "../node/komassets.ts";
@@ -126,7 +127,7 @@ function skillData(): SkillData {
 }
 /** the effect templets the given NPCs (and the user script `user`) can create (engine/npceffects.ts npcEffectRefs / npcEffectBundle) */
 function npcEffects(ids: number[], user?: string, flow = false): NPCEffectBundle {
-  const src = { sets: effectSets(), systems: particles(), players: xmeshes(), damage: damageEffects().templets };
+  const src = { sets: effectSets(), systems: particles(), players: xmeshes(), damage: damageEffects().templets, picCharTextures: picCharTextureNames().filter((n) => assets.has(n)) };
   const refs: NPCEffectRefs = { sets: [], meshes: [], particles: [], damage: [] };
   const seen = new Set<string>();
   for (const id of ids) {

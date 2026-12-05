@@ -63,6 +63,24 @@ describe.skipIf(!KOM)("NPC effects (npceffects.ts)", () => {
     expect(back.damage.size).toBe(refs.damage.length);
     for (const p of refs.particles) expect(back.systems.systems[p.system].has(p.sequence)).toBe(true);
     for (const m of refs.meshes) expect(back.players.players[m.player].has(m.name)).toBe(true);
+    // the damage-number fonts (engine/picchar.ts) ride along on the UI-major system
+    for (const q of ["PicCharDamage", "PicCharRed", "PicCharBlue", "PicCharGreen", "PicCharYellow"]) {
+      expect(refs.particles).toContainEqual({ system: "uiMajor", sequence: q });
+    }
+  });
+
+  test("the damage fonts: NPCEffects.picChars draws through the same particle engine", () => {
+    const fx = new NPCEffects({ ...src, picCharTextures: ["PC_1.dds", "PC_2.dds"] }, () => ({ clips: [] }), { rand: msvcRand(1) });
+    expect([...fx.picChars.fonts.keys()]).toEqual(["damage", "red", "blue", "green", "yellow"]);
+    const dmg = fx.picChars.get("damage")!;
+    // only the listed files are opened
+    expect([...dmg.seq!.textures.keys()]).toEqual([49, 50]);
+    fx.picChars.draw("damage", 12, [0, 100, 0], [1, 0, 0]);
+    fx.step(1 / 60);
+    expect(dmg.seq!.particles.length).toBe(2);
+    for (let i = 0; i < 60; i++) fx.step(1 / 60);
+    expect(dmg.seq!.particles.length).toBe(0);
+    expect(fx.particles.live.uiMajor.length).toBe(5);
   });
 
   const { host: h2 } = createClientLua(assets, { record: false });

@@ -43,6 +43,7 @@ import { findMoveBone, NPCSim, npcSimStatus, type NPCLuaHooks, type NPCTargetUni
 import type { NPCLuaWorld } from "../engine/npclua.ts";
 import type { NPCScript } from "../engine/npcstates.ts";
 import { msvcRand } from "../engine/particlesim.ts";
+import { AlignType, damageNumber } from "../engine/picchar.ts";
 import { CollisionSet, damageCheck, modelCollisionTemplates, npcImpactParticles, ReactType, userImpactParticles, type CollisionData, type CollisionTemplate, type HitAttacker, type HitTarget, type ImpactParticle } from "../engine/npchit.ts";
 import { GUSI_DIE } from "../engine/npcstates.ts";
 import { UserSim, userSimStatus, type UserSimOptions } from "../engine/usersim.ts";
@@ -235,6 +236,12 @@ export class StageNPCSim {
         ...fx?.simHooks(() => self),
         damageCheck: (_npc, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.hitTargets()) : []),
         attackResult: (npc, h) => this.impact(npcImpactParticles(h.react), h.impact, npc),
+        // CX2GUNPC::DamageReact's number: Bip01_Head (or pos + 150) + 75
+        damaged: (npc, _h, _r, damage) => {
+          const hb = su?.pose.bonePos("Bip01_Head");
+          const p: Vec3 = hb && (hb[0] !== 0 || hb[1] !== 0 || hb[2] !== 0) ? [hb[0], hb[1] + 75, hb[2]] : [npc.pos[0], npc.pos[1] + 150 + 75, npc.pos[2]];
+          this.showDamage(damage, false, p, npc.dirVector);
+        },
       },
     });
     self = sim;
@@ -313,6 +320,12 @@ export class StageNPCSim {
           }
         },
         ...opt.hooks,
+        // CX2GUUser::DamageReact's number: Bip01_Head + 70
+        damaged: (u, h, r, damage) => {
+          const hb = su?.pose.bonePos("Bip01_Head") ?? [u.pos[0], u.pos[1] + 150, u.pos[2]];
+          this.showDamage(damage, false, [hb[0], hb[1] + 70, hb[2]], u.dirVector);
+          opt.hooks?.damaged?.(u, h, r, damage);
+        },
       },
     });
     const pose = new UnitPose(model, sim, () => scene.matrix, mb?.frame);
@@ -522,6 +535,12 @@ export class StageNPCSim {
     const r = f.result;
     return f.status() + (r?.clearType === ClearType.GAME ? " 🎉" : "") + (this.flowError ? ` · 錯誤 ${this.flowError}` : "")
       + (f.goEffect !== undefined && f.goEffect !== 0 ? ` · ${GO_ARROW[f.goEffect]} GO!` : "");
+  }
+
+  /** the damage number (engine/picchar.ts damageNumber): red for critical / double attacks */
+  private showDamage(damage: number, red: boolean, pos: Vec3, dir: Vec3): void {
+    const n = damageNumber(damage, red);
+    if (n) this.effects?.picChars.draw(n.font, n.text, pos, dir, AlignType.AT_CENTER);
   }
 
   private impact(list: ImpactParticle[], pos: Vec3, npc?: NPCSim): void {

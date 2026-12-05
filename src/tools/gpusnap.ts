@@ -13,6 +13,8 @@
  *                            [--flow] [--flowkill t,t] [--flownext t,t]   the sub-stage flow (dungeonflow.ts; --sub defaults to all):
  *                                                  line sets, curtains, clear checks, triggers; at the --flowkill times every
  *                                                  NPC in play dies, at the --flownext times the user is put on the next start set
+ *                            [--pictext "t:font:text|…"]   pic-char text (engine/picchar.ts; font damage|red|blue|green|yellow)
+ *                                                  drawn AT_CENTER above the user (or the target) at time t
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
@@ -246,6 +248,7 @@ async function snapWorld(which: string): Promise<void> {
           systems: particles?.systems ?? loadParticleSystems((n) => assets.read(n)),
           players: loadXMeshPlayers((n) => assets.read(n)),
           damage: loadDamageEffects(createClientLua(assets, { record: false }).host).templets,
+          picCharTextures: (await import("../shared/engine/picchar.ts")).picCharTextureNames().filter((n) => assets.has(n)),
         };
         const refs = { sets: new Set<string>(), meshes: new Map<string, { player: import("../shared/engine/xmeshplayers.ts").XMeshPlayerId; name: string }>(), particles: new Map<string, { system: import("../shared/engine/particles.ts").ParticleSystemId; sequence: string }>(), damage: new Set<string>() };
         for (const sc of scripts) {
@@ -328,6 +331,11 @@ async function snapWorld(which: string): Promise<void> {
       }
       const timesOf = (k: string) => (opt(k) ?? "").split(",").filter(Boolean).map(Number);
       const killAt = timesOf("--flowkill"), nextAt = timesOf("--flownext");
+      // --pictext "3.5:green:HP+ 120|3.6:blue:MP+ 30": CX2Data's damage fonts above the user
+      const picText = (opt("--pictext") ?? "").split("|").filter(Boolean).map((e) => {
+        const [tt, font, ...rest] = e.split(":");
+        return { t: Number(tt), font: font as import("../shared/engine/picchar.ts").PicCharId, text: rest.join(":"), done: false };
+      });
       const secs = Number(opt("--npcsim"));
       const tapped: import("../shared/engine/usersim.ts").UserKey[] = [];
       for (let k = 0; k < Math.round(secs * 60); k++) {
@@ -343,8 +351,15 @@ async function snapWorld(which: string): Promise<void> {
         }
         for (let i = killAt.length - 1; i >= 0; i--) if (sim.time + 1e-9 >= killAt[i]!) { console.log(`  flow ${sim.time.toFixed(2)} kill all: ${sim.killAll()}`); killAt.splice(i, 1); }
         for (let i = nextAt.length - 1; i >= 0; i--) if (sim.time + 1e-9 >= nextAt[i]!) { console.log(`  flow ${sim.time.toFixed(2)} teleport to the next start set: ${sim.teleportToNext()}`); nextAt.splice(i, 1); }
+        for (const e of picText) {
+          if (e.done || sim.time + 1e-9 < e.t) continue;
+          e.done = true;
+          const p = sim.user?.sim.pos ?? sim.target.pos;
+          se?.fx.picChars.draw(e.font, e.text, [p[0], p[1] + 300 - 55 * picText.indexOf(e), p[2]], sim.user?.sim.dirVector ?? [1, 0, 0]);
+        }
         sim.step(1 / 60);
       }
+      if (se) for (const [id, f] of se.fx.picChars.fonts) if (f.log.length) console.log(`  pic chars ${id}: ${f.log.map((l) => `${l.time.toFixed(2)} "${l.text}"`).join(", ")}`);
       if (sim.flow) {
         const { describeEvent } = await import("../shared/engine/dungeonflow.ts");
         for (const { time, e } of sim.flow.events) console.log(`  flow ${time.toFixed(2)} ${describeEvent(e)}`);

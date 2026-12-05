@@ -683,6 +683,40 @@ network handshake collapsed for a single player.
   rebirth position, NPCs created by triggers (CreateNPCReq_LUA / PushCreateNPCReq_Lua are
   stubs), sounds (logged only), the camera shake (reported, not applied to the stage camera).
 
+### Damage numbers (`engine/picchar.ts`, `engine/npceffects.ts`, `render/npceffects.ts`, `render/npcsim.ts`)
+
+CKTDGPicChar draws text as particles, one particle per character.
+
+- **Fonts** (CX2Data::LoadPicChar1..10, `PIC_CHARS`): each pic char owns one sequence instance of
+  a UI-major templet. Emit rate 0 and no trigger keep the instance alive; only DrawText creates
+  particles. The damage fonts are "PC_" on PicCharDamage (width 30, gold, 0.8 s), and copies on
+  PicCharRed (26, 1.5 s), PicCharBlue, PicCharGreen and PicCharYellow (30). The score and combo
+  fonts (HQ_CPC_ / HQ_Combo_ with a char list) are defined, but nothing draws them yet.
+- **Textures** (LoadPicCharGroup): the instance's m_TextureMap is keyed by character code, not
+  by TEXTURE event. It opens `<group><c>.dds` for c = 32..124, or each character of the list,
+  and each particle gets SetTextureID(code). If a file does not open, that code has no entry, so
+  its particle is not drawn but still takes up a cell. The KOM names are case-insensitive, so
+  "Miss!" finds PC_M / PC_I / PC_S / PC_!. The server sends the files that exist
+  (`/api/npceffects` → `picCharTextures`). The stage effects preload them next to the templets'
+  textures.
+- **DrawText:** dir.y is set to 0 (not renormalized). The pen advances dir · width per character,
+  using SetWidth, or the particle's size.x when the width is -1. AT_RIGHT and AT_CENTER shift the
+  start back by width · len and width · len / 2. With a gap time, the first character is drawn
+  now and OnFrameMove draws one more each time the gap has elapsed. DrawText(int) is `_itow`
+  (truncated). SetColor overrides each new particle's colour. A non-ASCII UTF-16 unit is one
+  undrawn cell.
+- **Where:** the five damage fonts live on the stage's NPCEffects (`fx.picChars`). They step
+  before the particle systems, like CX2Game::OnFrameMove. The billboards draw with the world
+  camera on layer 21 with no z test, so they are always on top. A damaged NPC shows its final
+  damage at Bip01_Head + 75 (pos + 150 + 75 without a head bone). The user shows it at Bip01_Head
+  + 70. Both use the unit's line direction, centred, in the normal font. Red (critical / double
+  attack) is wired through `damageNumber` but never fires yet, because crits are not rolled.
+- `gpusnap --pictext "t:font:text|…"` draws any font above the user, and the log lists every
+  string each font drew.
+- **Not done:** critical hits (red numbers, CriticalHit01, the camera crash), "Miss!" (hit
+  rolls), HP+ / MP+ from drain / heal / sockets, the combo counter and score fonts
+  (CX2ComboManager), and the game option that limits numbers to my unit's hits.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -708,6 +742,7 @@ network handshake collapsed for a single player.
 | Hits / damage | `KTDXCollision` / `CX2DamageManager` / `CX2GUNPC` source | Bee and Elsword box radii match AddCollisionData; Bee's DAMAGE_DATA / INVINCIBLE parse; the stand-in combo matches Elsword_SwordMan.lua; the 14 impact particles exist in game major. In El_Forest_West_Stage3 a level-10 Bee (HP 5,354) lunges, hits the stand-in once (DOWN), takes SMALL_DAMAGE from the front, dies in BEE_DYING_LAND, fades and ends in GUSI_DIE. One stage per world (345 worlds, 5,685 units, 43 models without boxes) runs 15 s with Lua, effects and the auto-attacking stand-in: no exception, no non-finite value, 4,426 player hits, 73 NPC hits, 56 kills; 26 Lua errors from script bugs reached only when states are interrupted (a nil global `pDamageEffect` in Lizardman_Older_Black, a missing `MovePos`), one unshipped particle (WALLY_9TH_Spark) (`test/engine/npchit.test.ts`) |
 | Skills | `CX2SkillTree` / `CX2GUUser::SpecialAttack` / `CX2GUElsword_SwordMan` / `CX2DamageEffect` source | 544 templets, power-rate tables 0–4, 1,393 tree entries, 52 classes' defaults, no script error; Elsword's skills 1000 / 1001 / 1200 / 1201 / 1204 / 1206 have the MP / cool times of the scripts. A S D C cast from WAIT and from COMBO_Z1 (SKILL_CANCEL_AFTER), spend MP, start the cool time and fail on cool time / MP / in the air; STOP_OTHER_UNIT, the code-played and EFFECT_SET_LIST_EX sets, KICK's force-down, FATAL_FURY's three impacts and mesh. A damage effect's attack boxes hit the other team on its HIT_GAP with the power-rate-scaled DAMAGE_DATA and give the owner HIT_ADD_MP; in El_Forest_West_Stage3 FLAME_GEYSER's pillar hits the Bees and returns MP (`test/engine/usersim.test.ts`, `test/engine/damageeffect.test.ts`) |
 | Dungeon flow | `CX2DungeonGame` / `CX2DungeonStage` / `CX2DungeonSubStage` / `CX2Curtain` / `CKTDGLineMap` source | EnableLineSet with group rebuild; the open → start → clear → open → go next → start sequence with its line sets, GO effect, curtains (create, hit range and re-arm, break) and the condition delay; all seven clear conditions, the rate roll / fallback / STAGE_SECRET and ChangeLineTypeAfterStageClear. Elder Wally Castle Lab stage 2 walks its three sub-stages through line sets {0,1} → {1,2,3} → {3,4}. Altera Below Tunnel's trigger turns the GO arrow on at y ≥ 19,000 with no Lua error. With instant kills, 162 dungeons' first stages play to their end; the other 67 have no clear condition (46), a portal to step on (6) or only trigger-made NPCs (15) (`test/engine/dungeonflow.test.ts`) |
+| Damage numbers | `CKTDGPicChar` / `CX2Data::LoadPicChar*` / `CX2GUNPC` / `CX2GUUser::DamageReact` source | All five damage templets ship. The PC_ group opens 75 of its 93 codes (lower case through the case-insensitive KOM names). AT_LEFT / RIGHT / CENTER positions, dir.y = 0, width −1 = size.x, the red font's width 26, SetColor, gap-time drawing, and the hop / squash / fade over the 0.8 s lifetime match. The font sequences outlive their particles. In dungeon 32200 the bees' hits on Elsword and his combo hits on the bees draw their truncated damage above the heads (`test/engine/picchar.test.ts`, `npceffects.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -723,6 +758,8 @@ Oracle notes (Unicorn, 32-bit):
 `test/formats/fixtures/kacopt.json`, keep those checks running without Unicorn.
 
 ## Known gaps
+- **Damage numbers:** only the normal font fires. There are no crits, Miss, heal / drain text or
+  combo counter.
 - **Lua VM:**
   - Source-text chunks are unsupported (the client ships none).
   - `xpcall` runs its handler after unwinding.

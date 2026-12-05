@@ -34,6 +34,7 @@ import type { XMeshPlayerId, XMeshPlayers } from "./xmeshplayers.ts";
 import { XMeshEngine, type XMeshInstance, type XMeshResolver } from "./xmeshsim.ts";
 import type { XMeshTemplet } from "../formats/xmeshplayer.ts";
 import { readBytecode, type Proto } from "../lua/bytecode.ts";
+import { picCharParticles, PicChars } from "./picchar.ts";
 import type { ParticleSequence } from "../formats/particle.ts";
 
 /** The templet catalogues the effects come from. */
@@ -42,6 +43,8 @@ export interface NPCEffectSources {
   systems: ParticleSystems;
   players: XMeshPlayers;
   damage: Map<string, DamageEffectTemplet>;
+  /** the pic-char texture files that exist (engine/picchar.ts; undefined: assume all do) */
+  picCharTextures?: string[];
 }
 
 export interface NPCEffectRefs {
@@ -118,6 +121,8 @@ export function npcEffectRefs(src: NPCEffectSources, script: NPCScript | undefin
   for (const n of c.particles) addParticle("gameMajor", n);
   // the hit impacts (CX2GUNPC / CX2GUUser AttackResult: FireDamageImpact*, DamageImpact*)
   for (const n of HIT_PARTICLES) addParticle("gameMajor", n);
+  // the damage numbers (CX2Data's PicChar fonts: UI-major PicCharDamage / Red / …)
+  for (const q of picCharParticles()) addParticle(q.system, q.sequence);
   return { sets: [...sets].filter((n) => src.sets.sets.game.has(n)), meshes: [...meshes.values()], particles: [...particles.values()], damage: c.templets.map((t) => t.name) };
 }
 
@@ -127,6 +132,7 @@ export interface NPCEffectBundle {
   xmeshes: Partial<Record<XMeshPlayerId, Record<string, XMeshTemplet>>>;
   particles: Partial<Record<ParticleSystemId, Record<string, ParticleSequence>>>;
   damage: Record<string, DamageEffectTemplet>;
+  picCharTextures?: string[];
 }
 
 export function npcEffectBundle(src: NPCEffectSources, refs: NPCEffectRefs): NPCEffectBundle {
@@ -136,7 +142,7 @@ export function npcEffectBundle(src: NPCEffectSources, refs: NPCEffectRefs): NPC
   for (const m of refs.meshes) { const t = src.players.players[m.player].get(m.name); if (t) (xmeshes[m.player] ??= {})[m.name] = t; }
   const damage: Record<string, DamageEffectTemplet> = {};
   for (const n of refs.damage) { const t = src.damage.get(n); if (t) damage[n] = t; }
-  return { sets, xmeshes, particles: subsetParticleSystems(src.systems, refs.particles), damage };
+  return { sets, xmeshes, particles: subsetParticleSystems(src.systems, refs.particles), damage, picCharTextures: src.picCharTextures };
 }
 
 /** Inverse of npcEffectBundle. */
@@ -148,6 +154,7 @@ export function npcEffectSourcesFromBundle(b: NPCEffectBundle): NPCEffectSources
     systems: particleSystemsFromSubset(b.particles),
     players,
     damage: new Map(Object.entries(b.damage)),
+    picCharTextures: b.picCharTextures,
   };
 }
 
@@ -218,6 +225,8 @@ export class NPCEffects implements NPCLuaEffects {
   readonly camera: CameraShake;
   readonly damage: DamageEffectEngine;
   readonly sets: EffectSetEngine;
+  /** CX2Data's damage fonts (GetPicChar / Red / Blue / Green / Yellow) on the UI-major system */
+  readonly picChars: PicChars;
   readonly stats: NPCEffectsStats = { sets: 0, setsMissing: new Set(), particles: 0, particlesMissing: new Set(), meshes: 0, meshesMissing: new Set(), damage: 0, damageMissing: new Set() };
   private readonly units = new Map<NPCSim, NPCEffectUnit>();
 
@@ -232,6 +241,8 @@ export class NPCEffects implements NPCLuaEffects {
       isMyUnit: o.isMyUnit ?? (() => false), isFocusUnit: o.isMyUnit ?? (() => false),
     });
     this.sets = new EffectSetEngine(src.sets, this.particles, this.xmeshes, this.camera, o.myUnitPos ?? (() => undefined), this.damage);
+    const have = src.picCharTextures && new Set(src.picCharTextures.map((n) => n.toUpperCase()));
+    this.picChars = new PicChars(this.particles, undefined, have ? (n) => have.has(n.toUpperCase()) : undefined);
   }
 
   /** register an NPC (its bones, UNIT_SCALE and level) */
@@ -317,6 +328,7 @@ export class NPCEffects implements NPCLuaEffects {
     this.sets.step(dt);
     this.damage.step(dt);
     this.xmeshes.step(dt);
+    this.picChars.onFrameMove(dt);
     this.particles.step(dt);
     this.camera.update(dt, eye, lookAt);
   }

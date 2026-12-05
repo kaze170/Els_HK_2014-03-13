@@ -7,6 +7,7 @@
  * opens its mesh synchronously: a templet whose resources did not load is not created (NULL),
  * as in the client when a file is missing.
  */
+import { picCharTextureNames } from "../engine/picchar.ts";
 import { NPCEffects, type NPCEffectRefs, type NPCEffectSources, type NPCEffectsOptions } from "../engine/npceffects.ts";
 import type { XMeshTemplet } from "../formats/xmeshplayer.ts";
 import type { XetFile } from "../formats/xet.ts";
@@ -48,6 +49,11 @@ export async function buildStageEffects(
     } catch { return undefined; }
   };
   const res = await loadParticleResources(r, { systems: src.systems, rand: o.rand, xet: loadXet }, refs.particles, loadModel, loadTexture, tex);
+  // the pic-char fonts' per-character textures (engine/picchar.ts; not TEXTURE events)
+  const picTex = [...new Map((src.picCharTextures ?? picCharTextureNames()).map((n) => [n.toUpperCase(), n])).entries()].filter(([k]) => !res.textures.has(k));
+  await Promise.all(picTex.map(async ([k, n]) => res.textures.set(k, await tex(n))));
+  // without the server's list every code is tried, as OpenTexture does: absent files are not "missing"
+  const optional = new Set(src.picCharTextures ? [] : picTex.map(([k]) => k));
   const fx = new NPCEffects(src, drawer.resolver, o);
   fx.xmeshes.onCreate = (inst) => {
     if (!inst.skin) return;
@@ -58,7 +64,7 @@ export async function buildStageEffects(
     engine: fx.particles, objects: [], renderer: new ParticleRenderer(r.device, r.format, r.depthFormat, r.sampleCount),
     textures: res.textures, meshes: res.meshes, meshAssets: res.meshAssets, step: () => {},
   };
-  const missing = [...new Set([...drawer.missing, ...res.missing, ...[...res.textures].filter(([, g]) => !g).map(([n]) => n)])];
+  const missing = [...new Set([...drawer.missing, ...res.missing, ...[...res.textures].filter(([n, g]) => !g && !optional.has(n)).map(([n]) => n)])];
   return {
     fx, drawer, particles, missing,
     entries(pass, cam, count) {
