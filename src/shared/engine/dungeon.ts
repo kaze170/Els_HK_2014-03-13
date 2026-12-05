@@ -612,6 +612,9 @@ export interface StageUnit {
   keyCode: number;
   active: boolean;
   boss: boolean;
+  /** HAVE_BOSS_GAGE and BOSS_GAUGE_HP_LINES (SetHasBossGage / SetNumOfGage) */
+  hasBossGage: boolean;
+  bossGaugeHPLines: number;
   rate: number;
   startKey: number;
   /** model and XETs (INIT_MOTION) */
@@ -666,7 +669,7 @@ export function stageUnits(stage: StageData, lineMap: Parameters<typeof placeNPC
       out.push({
         subStage: si, group: n.group, npcID: n.npcID, enumName: units.enumName("NPC_UNIT_ID", n.npcID),
         name: units.npcs.get(n.npcID)?.templet.name ?? "", classType: units.npcs.get(n.npcID)?.templet.classType ?? 0, level: n.level, keyCode: n.keyCode, active: n.active,
-        boss: n.hasBossGage || n.showBossName, rate: n.rate, startKey: key,
+        boss: n.hasBossGage || n.showBossName, hasBossGage: n.hasBossGage, bossGaugeHPLines: n.bossGaugeHPLines, rate: n.rate, startKey: key,
         motionFileName: m.motionFileName, aniTexXET: m.aniTexXET, changeTexXET: m.changeTexXET, multiTexXET: m.multiTexXET,
         renderType: m.renderType,
         pos: p.pos,

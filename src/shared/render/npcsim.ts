@@ -36,6 +36,8 @@
  */
 import { userGageData, type MyGageUI } from "../engine/gageui.ts";
 import { userSkillSlotUnit, type SkillSlotUI } from "../engine/skillslotui.ts";
+import { BossGageUI } from "../engine/bossgage.ts";
+import type { UIDialog } from "../engine/uidialog.ts";
 import { NPC_NAME_CAMERA_DISTANCE, npcHasSmallGage, npcNameColor, npcNameText, SMALL_MP_BAR_TEXTURE, SmallGageUI, smallGageVisible, smallHpTexture, type ProjectedText } from "../engine/smallgage.ts";
 import type { UIQuad } from "../engine/uidialog.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
@@ -94,9 +96,15 @@ export interface StageSimUnit {
   smallGage?: SmallGageUI;
   /** m_bShowSmallGageAndName (UpdateVisibilitySmallGageAndName, every frame) */
   showSmallGageAndName?: boolean;
+  /** CX2BossGageUI (HAVE_BOSS_GAGE NPCs with a BOSS_GAGE_FACE_TEX, engine/bossgage.ts; made by attachBossGages) */
+  bossGage?: BossGageUI;
+  bossDyingSeen?: boolean;
   /** InitNameColor's colours (set when the user is put in; white / none before) */
   nameColor: { color: number; outline: number };
 }
+
+/** CX2GameUnit::IsDamagedReaction's false cases (NEW_SKILL_2010_11's REFLECT; no SERV_ADD_CHUNG_SHELLING_GUARDIAN) */
+const BOSS_NOT_DAMAGED_REACTS: ReadonlySet<number> = new Set([ReactType.NO_DAMAGE, ReactType.SENSOR, ReactType.REVENGE, ReactType.REFLECT, ReactType.THROW]);
 
 /** The user unit in the stage: its sim, scene unit (motion + equipment) and boxes. */
 export interface StageUser {
@@ -216,6 +224,33 @@ export class StageNPCSim {
     if (!g) return;
     g.onWayOfSwordStateUpdated = b ? () => { const u = this.user?.sim; if (u) b.updateElswordSkillSlotEffect(u.slots, u.wayOfSword ? u.wayOfSwordState : 0); } : undefined;
   }
+  /** CX2StateMenu::GetShowUI: false keeps the boss gauges hidden (ShowBossGageUIByUID…'s check) */
+  showUI = true;
+  /** the boss gauges (CX2GageManager's m_vecBossGageUIList), in creation order */
+  get bossGages(): BossGageUI[] { return this.units.flatMap((u) => (u.bossGage ? [u.bossGage] : [])); }
+  /**
+   * CX2GageManager::CreateAndInsertBossGageUI for the units with HAVE_BOSS_GAGE and the script's
+   * BOSS_GAGE_FACE_TEX / _PIECE: `dialog` makes each gauge's own DLG_BossState_NEW.lua dialog (with
+   * bossGagePieces in its atlas). Returns the number made.
+   */
+  attachBossGages(dialog: (faceTex: string, faceTexPiece: string) => UIDialog | undefined): number {
+    let n = 0;
+    for (const u of this.units) {
+      const f = u.sim.script.bossGage;
+      if (u.bossGage || !u.placed.unit.hasBossGage || !f.faceTex || !f.faceTexPiece) continue;
+      const d = dialog(f.faceTex, f.faceTexPiece);
+      if (!d) continue;
+      u.bossGage = new BossGageUI(d, u.placed.unit.bossGaugeHPLines, u.sim.uid);
+      u.bossGage.setBossGageTexture(f.faceTex, f.faceTexPiece);
+      n++;
+    }
+    return n;
+  }
+  /** ShowBossGageUIByUIDAndNotShowOtherBossGageUI( uid, show ) */
+  showBossGage(su: StageSimUnit | undefined, show = true): void {
+    if (show && !this.showUI) return;
+    for (const u of this.units) if (u.bossGage) u.bossGage.setShow(u === su ? show : false);
+  }
   /** the user attacks on its own: faces the nearest live NPC in reach and presses Z (gpusnap, demos) */
   autoAttack = false;
   /** the user comes back with full HP 2 s after it died */
@@ -274,7 +309,9 @@ export class StageNPCSim {
         damageCheck: (_npc, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.hitTargets()) : []),
         attackResult: (npc, h) => this.impact(npcImpactParticles(h.react), h.impact, npc),
         // CX2GUNPC::DamageReact's number: Bip01_Head (or pos + 150) + 75
-        damaged: (npc, _h, _r, damage, critical) => {
+        damaged: (npc, h, r, damage, critical) => {
+          // CX2GUNPC::DamageReact: IsDamagedReaction && !m_bNoDamage shows this boss's gauge
+          if (su?.bossGage && !h.data.noDamage && !BOSS_NOT_DAMAGED_REACTS.has(r)) this.showBossGage(su);
           const hb = su?.pose.bonePos("Bip01_Head");
           const p: Vec3 = hb && (hb[0] !== 0 || hb[1] !== 0 || hb[2] !== 0) ? [hb[0], hb[1] + 75, hb[2]] : [npc.pos[0], npc.pos[1] + 150 + 75, npc.pos[2]];
           if (critical) this.criticalHit(p, npc.pos, npc);
@@ -528,10 +565,14 @@ export class StageNPCSim {
         // CX2GameUnit::OnFrameMove's end: UpdateVisibilitySmallGageAndName, the gauge's SetShow / OnFrameMove
         su.showSmallGageAndName = this.smallGageVisible(su);
         if (su.smallGage) { su.smallGage.show = su.showSmallGageAndName; su.smallGage.frameMove(NPC_SIM_STEP); }
+        // CX2GUNPC::DyingStart (MODIFY_DUNGEON_STAGING): ShowBossGageUIByUID( uid, false ) hides every boss gauge
+        if (su.bossGage && su.sim.dyingStart && !su.bossDyingSeen) { su.bossDyingSeen = true; this.showBossGage(su, false); }
       }
       // CX2GageManager: the user's gauge (CX2MyGageUI::OnFrameMove)
       if (this.gage && this._skillSlot && !this.gage.onWayOfSwordStateUpdated) this.linkSkillSlot();
       if (this.gage && u && !u.error) this.gage.frameMove(userGageData(u.sim, this.gageNickname), NPC_SIM_STEP);
+      // then the boss gauges (CX2BossGageUI::OnFrameMove, shown ones only)
+      for (const su of this.units) su.bossGage?.frameMove(su.sim.nowHP, su.sim.maxHP);
       // CX2Game::UpdateSkillCoolTime and the skill slot dialog (engine/skillslotui.ts)
       if (this.skillSlot && u && !u.error) this.skillSlot.frameMove(userSkillSlotUnit(u.sim), NPC_SIM_STEP, u.sim.wayOfSword ? u.sim.wayOfSwordState : undefined);
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }

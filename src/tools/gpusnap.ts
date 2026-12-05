@@ -10,6 +10,7 @@
  *                            [--npcsim S] [--target x,y,z]   run the NPCs' CX2GUNPC state machines (npcsim.ts) for S seconds first,
  *                                                  the AI's stand-in target at the player start (or the line point nearest x,y,z)
  *                            [--autoattack] [--boxes]   the stand-in swings Elsword's combo at NPCs in reach; draw the collision boxes
+ *                            [--bosshp f]  (with --gage: the boss gauge NPCs start at f x max HP, their gauge shown as if hit)
  *                            [--flow] [--flowkill t,t] [--flownext t,t]   the sub-stage flow (dungeonflow.ts; --sub defaults to all):
  *                                                  line sets, curtains, clear checks, triggers; at the --flowkill times every
  *                                                  NPC in play dies, at the --flownext times the user is put on the next start set
@@ -349,9 +350,24 @@ async function snapWorld(which: string): Promise<void> {
             for (const [f, k] of skillSlotPieces(skillData.templets, slots)) addAtlasPiece(sd.dialog, res, f, k);
             const bar = new SkillSlotUI(new UIDialog(sd.dialog), skillData.templets, { particles: se?.fx.particles, elsword: true });
             sim.skillSlot = bar;
-            await ui.preload([dialog, sd.dialog]);
-            attachUI(scene, ui, () => [gage.dialog.data, bar.dialog.data]);
-            textDialogs = () => [gage.dialog.data, bar.dialog.data];
+            // the boss gauges (engine/bossgage.ts CX2BossGageUI over DLG_BossState_NEW.lua), one dialog each
+            const { BOSS_GAGE_DLG, bossGagePieces } = await import("../shared/engine/bossgage.ts");
+            const bossDialogs: import("../shared/engine/uidialog.ts").DialogData[] = [];
+            const nBoss = sim.attachBossGages((face, piece) => {
+              const bd = loadDialog(createClientLua(assets, { record: false }).host, [BOSS_GAGE_DLG], res);
+              for (const [f, k] of bossGagePieces(face, piece)) addAtlasPiece(bd.dialog, res, f, k);
+              bossDialogs.push(bd.dialog);
+              return new UIDialog(bd.dialog);
+            });
+            await ui.preload([dialog, sd.dialog, ...bossDialogs]);
+            // CKTDGUIDialogManager: layer, then the order they were added (the gauge, the skill bar, then the bosses')
+            const allDialogs = () => [gage.dialog.data, bar.dialog.data, ...sim.bossGages.map((b) => b.dialog.data)];
+            attachUI(scene, ui, allDialogs);
+            textDialogs = allDialogs;
+            // --bosshp f: the boss gauge NPCs start with f x their max HP (to see the gauge's other lines)
+            const bossHp = opt("--bosshp");
+            if (bossHp) for (const u of sim.units) if (u.bossGage) { u.sim.nowHP = u.sim.maxHP * Number(bossHp); sim.showBossGage(u); }
+            if (nBoss) console.log(`  boss gauges: ${nBoss} (${sim.units.filter((u) => u.bossGage).map((u) => `${u.placed.unit.name} ${u.placed.unit.bossGaugeHPLines} lines, face ${u.sim.script.bossGage.faceTexPiece} at ${u.sim.pos.map((x) => x.toFixed(0)).join(",")}`).join(", ")}); user at ${sim.user?.sim.pos.map((x) => x.toFixed(0)).join(",")}`);
             // the NPCs' small gauges (engine/smallgage.ts CX2SmallGageUI), drawn before the dialogs
             const { attachScreenQuads } = await import("../shared/render/ui.ts");
             const { SMALL_GAGE_TEXTURES } = await import("../shared/engine/smallgage.ts");
@@ -497,6 +513,10 @@ async function snapWorld(which: string): Promise<void> {
     drawTextRuns(img, projectedTextRuns(names), fonts);
     const n = textDialogs ? drawTextRuns(img, dialogTextRuns(textDialogs(), [w, h]), fonts) : 0;
     const gs = gageSim?.units.filter((u) => u.smallGage).map((u) => `${u.placed.unit.name}:${u.showSmallGageAndName ? "shown" : "hidden"} a${u.smallGage!.alpha.toFixed(0)} ${u.sim.nowHP.toFixed(0)}/${u.sim.maxHP.toFixed(0)}`) ?? [];
+    for (const su of gageSim?.units ?? []) {
+      const b = su.bossGage;
+      if (b) console.log(`  boss gauge ${su.placed.unit.name}: ${b.show ? "shown" : "hidden"} HP ${su.sim.nowHP.toFixed(0)}/${su.sim.maxHP.toFixed(0)}${b.last ? ` · colour ${b.last.color}${b.last.bottomColor !== undefined ? ` over ${b.last.bottomColor}` : ""} · length ${b.last.length.toFixed(1)} · x${b.last.barNumber}` : ""}`);
+    }
     console.log(`  text: ${n} dialog strings, ${names.length} NPC names (${names.map((t) => `${t.text}@${t.x},${t.y}`).join(" ")}); small gauges ${gs.join(", ") || "-"}`);
   }
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;

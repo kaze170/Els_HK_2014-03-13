@@ -48,6 +48,7 @@ import { attachScreenQuads, attachUI, UIRenderer } from "../shared/render/ui.ts"
 import { drawTextRunsOnCanvas } from "./uitext.ts";
 import { dialogTextRuns, projectedTextRuns, type TextRun } from "../shared/engine/freetypefont.ts";
 import { SMALL_GAGE_TEXTURES } from "../shared/engine/smallgage.ts";
+import { BOSS_GAGE_DLG, bossGagePieces } from "../shared/engine/bossgage.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -385,7 +386,7 @@ function frame(now: number) {
   // the dialogs' strings (CKTDGUIStatic's UIStringData) over the canvas; the HUD moves below the gauge
   const gage = world?.npcs?.gage;
   const bar = world?.npcs?.skillSlot;
-  const dialogs = [gage, bar].filter((x) => x && x.dialog.show).map((x) => x!.dialog.data);
+  const dialogs = [gage, bar, ...(world?.npcs?.bossGages ?? [])].filter((x) => x && x.dialog.show).map((x) => x!.dialog.data);
   uiText.style.width = `${canvas.clientWidth}px`;
   uiText.style.height = `${canvas.clientHeight}px`;
   drawTextRunsOnCanvas(uiText, [...nameRuns, ...dialogTextRuns(dialogs, [canvas.width, canvas.height])], canvas.width, canvas.height);
@@ -452,7 +453,7 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
   else if (k === "q") world.npcs.autoAttack = !world.npcs.autoAttack;
   else if (k === "r") world.npcs.user?.sim.revive();
   else if (k === "f") followUser = !followUser;
-  else if (k === "u") { showUI = !showUI; world.npcs.gage?.setShow(showUI); world.npcs.skillSlot?.dialog.setShow(showUI); }
+  else if (k === "u") { showUI = !showUI; world.npcs.gage?.setShow(showUI); world.npcs.skillSlot?.dialog.setShow(showUI); world.npcs.showUI = showUI; if (!showUI) world.npcs.showBossGage(undefined, false); }
   // sub-stage flow debug: N kills every NPC in play, G puts the user on the next sub-stage's start line set
   else if (k === "n") world.npcs.killAll();
   else if (k === "g") world.npcs.teleportToNext();
@@ -601,9 +602,22 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
                 const bar = sd && sk ? new SkillSlotUI(new UIDialog(sd), sk.templets, { particles: npcs.effects?.particles, elsword: true }) : undefined;
                 bar?.dialog.setShow(showUI);
                 npcs.skillSlot = bar;
+                // the boss gauges (engine/bossgage.ts CX2BossGageUI): one DLG_BossState_NEW.lua dialog per boss with its face piece
+                const faces = new Map<string, DialogData>();
+                for (const u of npcs.units) {
+                  const f = u.sim.script.bossGage;
+                  if (!u.placed.unit.hasBossGage || !f.faceTex || !f.faceTexPiece) continue;
+                  const key = `${f.faceTex}:${f.faceTexPiece}`;
+                  if (faces.has(key)) continue;
+                  const pieces = bossGagePieces(f.faceTex, f.faceTexPiece).map(([pf, k]) => (k ? `${pf}:${k}` : pf)).join(",");
+                  const bd = await fetch(`/api/dialog?scripts=${BOSS_GAGE_DLG}&pieces=${encodeURIComponent(pieces)}`).then((r) => (r.ok ? (r.json() as Promise<DialogData>) : undefined)).catch(() => undefined);
+                  if (bd) faces.set(key, bd);
+                }
+                npcs.attachBossGages((ft, fp) => { const bd = faces.get(`${ft}:${fp}`); return bd ? new UIDialog(structuredClone(bd)) : undefined; });
+                npcs.showUI = showUI;
                 const ui = new UIRenderer(renderer, (n) => loadTexture(n));
-                await ui.preload(bar ? [d, bar.dialog.data] : [d]);
-                attachUI(scene, ui, () => (bar ? [gage.dialog.data, bar.dialog.data] : [gage.dialog.data]));
+                await ui.preload([d, ...(bar ? [bar.dialog.data] : []), ...faces.values()]);
+                attachUI(scene, ui, () => [gage.dialog.data, ...(bar ? [bar.dialog.data] : []), ...(npcs?.bossGages ?? []).map((b) => b.dialog.data)]);
                 // the NPCs' small gauges (engine/smallgage.ts), before the dialogs (DIALOG_SHOW_TOGGLE hides the names, not these)
                 const sg = new UIRenderer(renderer, (n) => loadTexture(n));
                 await sg.preloadTextures(SMALL_GAGE_TEXTURES);
