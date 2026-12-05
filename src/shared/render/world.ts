@@ -559,6 +559,15 @@ export function drawWorld(pass: GPURenderPassEncoder, r: XRenderer, scene: World
 }
 
 /** Free orbit around `center` with the world's projection (viewer): yaw 0 looks toward +Z. */
+/** The camera moved by a shake's offsets (CKTDGCamera::UpdateCameraShake's MoveRel / LookAtRel) */
+export function shakenCamera(cam: WorldCamera, s: { eye: Vec3; lookAt: Vec3 }): WorldCamera {
+  if (!s.eye.some((v) => v !== 0) && !s.lookAt.some((v) => v !== 0)) return cam;
+  const eye: Vec3 = [cam.eye[0] + s.eye[0], cam.eye[1] + s.eye[1], cam.eye[2] + s.eye[2]];
+  const lookAt: Vec3 = [cam.lookAt[0] + s.lookAt[0], cam.lookAt[1] + s.lookAt[1], cam.lookAt[2] + s.lookAt[2]];
+  const view = lookAtLH(new Float32Array(16), eye, lookAt, [0, 1, 0]);
+  return { ...cam, eye, lookAt, view, viewProj: mul(new Float32Array(16), view, cam.proj) };
+}
+
 export function orbitWorldCamera(world: World, aspect: number, center: Vec3, distance: number, yaw: number, pitch: number): WorldCamera {
   const { proj, fovy, near, far } = worldProjection(world, aspect);
   const eye: Vec3 = [

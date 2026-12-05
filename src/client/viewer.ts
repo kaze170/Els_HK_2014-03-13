@@ -20,7 +20,7 @@ import { LifeType, MeshType, type XMeshTemplet } from "../shared/formats/xmeshpl
 import { buildEffectSetPreview, type EffectSetPreview } from "../shared/render/effectset.ts";
 import type { EffectSetData, EffectSetId } from "../shared/engine/effectsets.ts";
 import type { DamageEffectTemplet } from "../shared/engine/damageeffects.ts";
-import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
+import { buildWorldScene, drawWorld, orbitFromEye, orbitWorldCamera, shakenCamera, worldCamera, type WorldScene } from "../shared/render/world.ts";
 import type { World, WorldData } from "../shared/engine/world.ts";
 import { ClearType, type Dungeon, type StageUnit } from "../shared/engine/dungeon.ts";
 import { DungeonFlowLua } from "../shared/engine/dungeonlua.ts";
@@ -288,6 +288,7 @@ function frame(now: number) {
   if (esview && playing) esview.pv.step(Math.min(dt * speed, 0.1));
   if (world && playing) {
     world.npcs?.step(dt * speed);
+    worldShakeDt += dt * speed;
     // the camera follows the user unit (F toggles)
     const up = world.npcs?.user?.sim.pos;
     if (up && followUser) {
@@ -314,7 +315,11 @@ function frame(now: number) {
     ({ drawn, particles: particleCount } = drawParticlePreview(pass, pview.pv, previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch)));
   } else if (world) {
     world.scene.update(worldTime);
-    const wc = orbitWorldCamera(world.scene.world, w / h, cam.center, cam.distance, cam.yaw, cam.pitch);
+    const wc0 = orbitWorldCamera(world.scene.world, w / h, cam.center, cam.distance, cam.yaw, cam.pitch);
+    // KTDGCamera's crash / shake timers (critical hits, the flow's CameraShake) move the camera
+    const shake = world.npcs && worldShakeDt > 0 ? world.npcs.shakeCamera(worldShakeDt, wc0.eye, wc0.lookAt) : undefined;
+    worldShakeDt = 0;
+    const wc = shake ? shakenCamera(wc0, shake) : wc0;
     ({ drawn, particles: particleCount } = drawWorld(pass, renderer, world.scene, wc));
   } else {
     const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
@@ -369,6 +374,7 @@ function frame(now: number) {
       + (world.scene.particles ? `\n粒子 ${world.scene.particles.engine.instances().length} 序列 · ${particleCount} 顆` : "")
       + (sk ? `\n未繪製：${sk}` : "") + (world.scene.missing.length ? `\n缺少：${world.scene.missing.join(", ")}` : "")
       + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`
+      + (world.npcs && (world.npcs.rollCounts.critical || world.npcs.rollCounts.miss) ? `\n爆擊 ${world.npcs.rollCounts.critical} · 閃避 ${world.npcs.rollCounts.miss}` : "")
       + (world.npcs?.units.length ? `\nNPC 狀態機 ${world.npcs.units.length} 隻 · ${world.npcs.time.toFixed(1)}s\n` + world.npcs.statusLines().join("\n") : "");
     requestAnimationFrame(frame);
     return;
@@ -421,6 +427,9 @@ window.addEventListener("blur", () => world?.npcs?.user?.sim.releaseAll());
 interface DungeonInfo { id: number; d: Dungeon & { worldNames: Record<string, string | null> } }
 let dungeonInfo: DungeonInfo | undefined;
 let worldTime = 0;
+let worldShakeDt = 0;
+/** the user's socket hit / crit options from the #sock hash parameter (kept by saveHash) */
+const userSocketHash = new URLSearchParams(location.hash.slice(1)).get("sock") ?? "";
 
 function resetWorldCamera() {
   if (!world) return;
@@ -524,7 +533,9 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
           scene.missing.push(...added.missing);
           // the skills (GET /api/skills: engine/skills.ts tables for the class, A S D C = ELSWORD_DEFAULT_SLOTS)
           const sk = await fetch(`/api/skills?class=${UC_ELSWORD_SWORDMAN}&extra=${ELSWORD_DEFAULT_SLOTS.join(",")}`).then((r) => (r.ok ? (r.json() as Promise<UserSkillTables>) : undefined)).catch(() => undefined);
-          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS } });
+          // #sock=percentCritical:1000,evadePercent:100000 — m_SocketData's hit / crit options (engine/combatstat.ts)
+          const socket = Object.fromEntries(userSocketHash.split(",").filter(Boolean).map((kv) => { const [k, v] = kv.split(":"); return [k!, Number(v)]; }));
+          if (added.unit) npcs.setUser(added.unit, us, { boxModel: added.boxModel, mp: 300, skills: sk && { tables: sk, slots: ELSWORD_DEFAULT_SLOTS }, socket });
         }
       } catch (e) {
         console.warn("user unit unavailable", e);
@@ -981,6 +992,7 @@ function saveHash() {
     h.set("d", String(world.dungeon.info.id));
     h.set("s", String(world.dungeon.stage));
     h.set("ss", String(world.dungeon.sub));
+    if (userSocketHash) h.set("sock", userSocketHash);
     history.replaceState(null, "", `#${h.toString()}`);
     return;
   }

@@ -46,6 +46,8 @@ import { msvcRand } from "../engine/particlesim.ts";
 import { AlignType, damageNumber } from "../engine/picchar.ts";
 import { CollisionSet, damageCheck, modelCollisionTemplates, npcImpactParticles, ReactType, userImpactParticles, type CollisionData, type CollisionTemplate, type HitAttacker, type HitTarget, type ImpactParticle } from "../engine/npchit.ts";
 import { GUSI_DIE } from "../engine/npcstates.ts";
+import { CameraShake, type ShakeOffset } from "../engine/camerashake.ts";
+import { LIMIT_DISTANCE_SQ } from "../engine/effectsets.ts";
 import { UserSim, userSimStatus, type UserSimOptions } from "../engine/usersim.ts";
 import { skillMP } from "../engine/skills.ts";
 import type { UserScript } from "../engine/userstates.ts";
@@ -59,6 +61,8 @@ import { itemWorld, objectMatrix, type SceneUnit } from "./world.ts";
 
 const DEG = Math.PI / 180;
 export const NPC_SIM_STEP = 1 / 60;
+/** CreateSequence( obj, name, pos )'s defaults (emit rates / trigger count / time -1: the templet's) */
+const CREATE_SEQUENCE_DEFAULTS = { minEmitRate: -1, maxEmitRate: -1, triggerCount: -1, triggerTime: -1 };
 
 /** a stage unit as addStageUnits placed it */
 export interface PlacedStageUnit { unit: StageUnit; model: Model; scene: SceneUnit }
@@ -231,17 +235,20 @@ export class StageNPCSim {
       pos: u.pos, lineIndex: u.lineIndex, right: u.right, dirDegree: u.dirDegree,
       rand: msvcRand(this.seed + this.units.length), targets: [this.target], moveBone: mb,
       lua: this.lua?.(script), npcId: u.npcID, uid: this.units.length + 1, keyCode: u.keyCode,
-      hp: u.stat?.maxHP, stat: u.stat,
+      hp: u.stat?.maxHP, stat: u.stat, level: u.level,
       hooks: {
         ...fx?.simHooks(() => self),
         damageCheck: (_npc, data) => (this.hits && su ? damageCheck(su.attacker, data, sim.hitList, this.hitTargets()) : []),
         attackResult: (npc, h) => this.impact(npcImpactParticles(h.react), h.impact, npc),
         // CX2GUNPC::DamageReact's number: Bip01_Head (or pos + 150) + 75
-        damaged: (npc, _h, _r, damage) => {
+        damaged: (npc, _h, _r, damage, critical) => {
           const hb = su?.pose.bonePos("Bip01_Head");
           const p: Vec3 = hb && (hb[0] !== 0 || hb[1] !== 0 || hb[2] !== 0) ? [hb[0], hb[1] + 75, hb[2]] : [npc.pos[0], npc.pos[1] + 150 + 75, npc.pos[2]];
-          this.showDamage(damage, false, p, npc.dirVector);
+          if (critical) this.criticalHit(p, npc.pos, npc);
+          this.showDamage(damage, critical, p, npc.dirVector);
         },
+        // UnitToUnit's miss: EvasionHit01 at the defender's head + 70
+        evaded: (npc) => this.evasion(su?.pose.bonePos("Bip01_Head") ?? [npc.pos[0], npc.pos[1] + 150, npc.pos[2]], npc),
       },
     });
     self = sim;
@@ -264,6 +271,8 @@ export class StageNPCSim {
         get pos() { return sim.pos; },
         collisionBoxes: () => posed().collision,
         damageReact: (h) => sim.damageReact(h),
+        combat: sim,
+        evaded: (h) => sim.evaded(h),
       },
       attacker: {
         get team() { return sim.team; },
@@ -272,6 +281,7 @@ export class StageNPCSim {
         get atkPhysic() { return sim.stat.atkPhysic; },
         get atkMagic() { return sim.stat.atkMagic; },
         level: u.level,
+        combat: sim,
         attackBoxes: () => {
           const b = posed().attack;
           for (const d of b) d.enable = sim.attackBoxEnabled.get(d.name) ?? true;
@@ -321,10 +331,16 @@ export class StageNPCSim {
         },
         ...opt.hooks,
         // CX2GUUser::DamageReact's number: Bip01_Head + 70
-        damaged: (u, h, r, damage) => {
+        damaged: (u, h, r, damage, critical) => {
           const hb = su?.pose.bonePos("Bip01_Head") ?? [u.pos[0], u.pos[1] + 150, u.pos[2]];
-          this.showDamage(damage, false, [hb[0], hb[1] + 70, hb[2]], u.dirVector);
-          opt.hooks?.damaged?.(u, h, r, damage);
+          const p: Vec3 = [hb[0], hb[1] + 70, hb[2]];
+          if (critical) this.criticalHit(p, u.pos);
+          this.showDamage(damage, critical, p, u.dirVector);
+          opt.hooks?.damaged?.(u, h, r, damage, critical);
+        },
+        evaded: (u, h) => {
+          this.evasion(su?.pose.bonePos("Bip01_Head") ?? [u.pos[0], u.pos[1] + 150, u.pos[2]]);
+          opt.hooks?.evaded?.(u, h);
         },
       },
     });
@@ -361,6 +377,8 @@ export class StageNPCSim {
         get pos() { return sim.pos; },
         collisionBoxes: () => posed().collision,
         damageReact: (h) => sim.damageReact(h),
+        combat: sim,
+        evaded: (h) => sim.evaded(h),
       },
       attacker: {
         get team() { return sim.team; },
@@ -369,6 +387,7 @@ export class StageNPCSim {
         get atkPhysic() { return sim.stat.atkPhysic; },
         get atkMagic() { return sim.stat.atkMagic; },
         get level() { return sim.level; },
+        combat: sim,
         attackBoxes: () => {
           posed();
           const b = [...boxes.attack, ...itemBoxes.flatMap((x) => x.boxes.attack)];
@@ -457,6 +476,14 @@ export class StageNPCSim {
   onCameraShake?: (gap: number, time: number) => void;
   /** flow sounds played (CurtainHit.ogg, GlassChash.ogg, Go.ogg) */
   readonly flowSounds: string[] = [];
+  /** the units' sounds played here (Critical_Hit.wav) */
+  readonly unitSounds: string[] = [];
+  /** the game camera's shakes (CKTDGCamera): the flow's UpDownCrashCameraNoReset, criticals' UpDownCrashCamera */
+  readonly cameraShake = new CameraShake();
+  /** criticals / misses so far (HUD, gpusnap) */
+  readonly rollCounts = { critical: 0, miss: 0 };
+  /** UpdateCameraShake: this frame's offsets for a camera at (eye, lookAt) — see render/world.ts shakenCamera */
+  shakeCamera(dt: number, eye: Vec3, lookAt: Vec3): ShakeOffset { return this.cameraShake.update(dt, eye, lookAt); }
   private flowUser?: FlowUser;
 
   /**
@@ -487,7 +514,7 @@ export class StageNPCSim {
       },
       destroyParticle: (h) => { if (h) fx()?.destroyParticle(h as Parameters<NPCEffects["destroyParticle"]>[0]); },
       sound: (n) => { this.flowSounds.push(n); if (this.flowSounds.length > 50) this.flowSounds.shift(); },
-      cameraShake: (g, t) => this.onCameraShake?.(g, t),
+      cameraShake: (g, t) => { this.cameraShake.upDownCrashNoReset(g, t); this.onCameraShake?.(g, t); },
       subStageStart: (sub, data) => {
         for (const u of this.units) {
           if (u.placed.unit.subStage !== sub || !u.dormant) continue;
@@ -535,6 +562,27 @@ export class StageNPCSim {
     const r = f.result;
     return f.status() + (r?.clearType === ClearType.GAME ? " 🎉" : "") + (this.flowError ? ` · 錯誤 ${this.flowError}` : "")
       + (f.goEffect !== undefined && f.goEffect !== 0 ? ` · ${GO_ARROW[f.goEffect]} GO!` : "");
+  }
+
+  /**
+   * DamageReact's critical effects for a defender at `unitPos` whose number is at `numPos`:
+   * CriticalHit01 (game major) at numPos + 60 for an NPC (CX2GUNPC: head + 75, + 40 + 20) and
+   * numPos + 20 for a user (CX2GUUser: head + 70, + 20), UpDownCrashCamera( 40, 0.3 ) (the user's
+   * own unit or within LIMIT_DISTANCE of it), Critical_Hit.wav.
+   */
+  private criticalHit(numPos: Vec3, unitPos: Vec3, npc?: NPCSim): void {
+    this.rollCounts.critical++;
+    this.effects?.createParticle("CriticalHit01", [numPos[0], numPos[1] + (npc ? 60 : 20), numPos[2]], true, CREATE_SEQUENCE_DEFAULTS, npc);
+    const me = this.user?.sim.pos;
+    if (!npc || (me && (me[0] - unitPos[0]) ** 2 + (me[1] - unitPos[1]) ** 2 + (me[2] - unitPos[2]) ** 2 < LIMIT_DISTANCE_SQ)) this.cameraShake.shakeUpDown(40, 0.3, 0.05);
+    this.unitSounds.push("Critical_Hit.wav");
+    if (this.unitSounds.length > 50) this.unitSounds.shift();
+  }
+
+  /** UnitToUnit's miss: EvasionHit01 (game major) at the defender's head + 70 */
+  private evasion(head: Vec3, npc?: NPCSim): void {
+    this.rollCounts.miss++;
+    this.effects?.createParticle("EvasionHit01", [head[0], head[1] + 70, head[2]], true, CREATE_SEQUENCE_DEFAULTS, npc);
   }
 
   /** the damage number (engine/picchar.ts damageNumber): red for critical / double attacks */

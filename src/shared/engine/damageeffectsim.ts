@@ -38,6 +38,7 @@ import {
 import type { ParticleEngine, SequenceInstance } from "./particlesim.ts";
 import type { XMeshEngine, XMeshInstance } from "./xmeshsim.ts";
 import { damageCheck, damageDataFromPlain, HitUnitList, type DamageData, type HitAttacker, type HitResult, type HitTarget } from "./npchit.ts";
+import type { CombatUnit } from "./combatstat.ts";
 
 /** X2GameUnit.h LINE_RADIUS */
 export const LINE_RADIUS = 30;
@@ -52,7 +53,7 @@ export interface DamageEffectOwner {
   /** GetPos (the attacker position a defender's DamageReact sees; default: the effect's) */
   pos?: Vec3;
   /** what DamageCheck needs of the owner as the attacker (no attacker: the effect never hits) */
-  attacker?: { team: number; atkPhysic: number; atkMagic: number; level: number };
+  attacker?: { team: number; atkPhysic: number; atkMagic: number; level: number; combat?: CombatUnit };
   /** the owner's part of CEffect's AttackResult for one hit (MP, stop time, ...) */
   effectHit?(effect: DamageEffect, data: DamageData, hit: HitResult): void;
 }
@@ -352,7 +353,7 @@ export class DamageEffect {
     const boxes = m.attackBoxes?.();
     if (!boxes || !boxes.length) return;
     const attacker: HitAttacker = {
-      team: a.team, pos: o.pos ?? [...m.matPos], right: o.isRight, atkPhysic: a.atkPhysic, atkMagic: a.atkMagic, level: a.level,
+      team: a.team, pos: o.pos ?? [...m.matPos], right: o.isRight, atkPhysic: a.atkPhysic, atkMagic: a.atkMagic, level: a.level, combat: a.combat,
       attackBoxes: () => boxes,
     };
     for (const h of damageCheck(attacker, dd, this.hitList, targets())) this.attackResult(dd, h);

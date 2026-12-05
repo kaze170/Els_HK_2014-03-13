@@ -50,6 +50,7 @@ import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, type Rand } from "./particlesim.ts";
 import { XSkinAnim } from "./xmeshsim.ts";
 import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
+import { CombatStats, NO_SOCKET_OPTIONS, RANDOM_SEED_RESET_TIME, rollCritical, type SocketCombatOptions } from "./combatstat.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
 import type { Clip } from "../render/model.ts";
 import { UserEffectSetDelete, type UserScript, type UserSoundPlay, type UserState } from "./userstates.ts";
@@ -102,8 +103,10 @@ export interface UserSimHooks {
   damageCheck?(user: UserSim, data: DamageData): HitResult[];
   /** after AttackResult for one hit (impact particles, ...) */
   attackResult?(user: UserSim, hit: HitResult): void;
-  /** after DamageReact took HP */
-  damaged?(user: UserSim, hit: DamageHit, react: ReactType, damage: number): void;
+  /** after DamageReact took HP; critical: the critical roll hit (red number, CriticalHit01) */
+  damaged?(user: UserSim, hit: DamageHit, react: ReactType, damage: number, critical: boolean): void;
+  /** a missed hit (UnitToUnit: EvasionHit01 at the head + 70) */
+  evaded?(user: UserSim, hit: DamageHit): void;
   /**
    * CX2EffectSet::PlayEffectSet( name, this, NULL, hyper, powerRate, lifeTime, ..., custom position )
    * for the user; the returned handle comes back to stopEffectSet.
@@ -171,6 +174,8 @@ export interface UserSimOptions {
   level?: number;
   team?: number;
   stat?: { atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number };
+  /** m_SocketData's hit / critical options (the equipment's socket options summed; default none) */
+  socket?: Partial<SocketCombatOptions>;
   /** attack boxes off at the start (CX2GUElsword_SwordMan::Init: Rfoot, Lfoot, Lhand2) */
   disabledAttackBoxes?: string[];
   name?: string;
@@ -263,6 +268,8 @@ export class UserSim {
   downForce = false;
   reDashJumpXTime = 0;
   randomTableIndex = 0;
+  /** m_TimerRandomSeedSync: the local unit re-rolls its random table index every RANDOM_SEED_RESET_TIME */
+  randomSeedTimer = 0;
 
   private bTransitionChange = false;
   private speedTimeIndex = 0;
@@ -271,6 +278,9 @@ export class UserSim {
   // --- combat ---
   team: number;
   level: number;
+  /** the hit / critical stats (combatstat.ts): the basic values + opt.socket at the unit's level */
+  readonly combat: CombatStats;
+  readonly isUser = true;
   maxHP: number;
   nowHP: number;
   maxMP = 300;
@@ -338,6 +348,7 @@ export class UserSim {
     this.setRight(opt.right ?? true);
     this.team = opt.team ?? 0;
     this.level = opt.level ?? 10;
+    this.combat = new CombatStats(this.level, { ...NO_SOCKET_OPTIONS, ...opt.socket });
     this.maxHP = this.nowHP = opt.hp ?? 8000;
     this.nowMP = opt.mp ?? 0;
     this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 1000, atkMagic: 1000, defPhysic: 300, defMagic: 300 };
@@ -413,6 +424,12 @@ export class UserSim {
     // CX2UserSkillTree's cool times
     for (const sl of this.slots) if (sl && sl.coolTimeLeft > 0) sl.coolTimeLeft = Math.max(0, sl.coolTimeLeft - dt);
     if (this.gameState === GUSI_DIE) return;
+    // OnFrameMove (IsLocalUnit): m_usRandomTableIndex = rand() % RANDOM_NUMBER_COUNT every 0.3 s
+    this.randomSeedTimer += dt;
+    if (this.randomSeedTimer > RANDOM_SEED_RESET_TIME) {
+      this.randomSeedTimer = 0;
+      this.randomTableIndex = this.rand() % RANDOM_NUMBER_COUNT;
+    }
     if (this.stopTime > 0) {
       this.stopTime = Math.max(0, this.stopTime - dt);
       return;
@@ -597,9 +614,13 @@ export class UserSim {
       this.speed.x = react === ReactType.FLIP_SAME_DIR ? -d.backSpeed.x : front ? -d.backSpeed.x : d.backSpeed.x;
       this.stopTime = d.stopTimeDef;
     }
-    let damage = 0;
+    let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
       damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      if (hit.attacker.combat) {
+        const c = rollCritical(d, hit.attacker.combat, this);
+        if (c.critical) { critical = true; damage *= c.multiplier; }
+      }
       this.nowHP = Math.max(0, this.nowHP - damage);
       this.nowMP = Math.min(this.maxMP, this.nowMP + 1);
       this.hittedCount++;
@@ -610,9 +631,15 @@ export class UserSim {
       const name = this.nowState, flag = !!this.state?.deleteEffectSetOnDamageReact;
       this.deleteEffectSets((e) => flag && e.state === name, UserEffectSetDelete.ESDC_DAMAGE_REACT);
     }
-    this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)} (HP ${this.nowHP.toFixed(0)})`);
-    this.hooks.damaged?.(this, hit, react, damage);
+    this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)}${critical ? " CRITICAL" : ""} (HP ${this.nowHP.toFixed(0)})`);
+    this.hooks.damaged?.(this, hit, react, damage, critical);
     return react;
+  }
+
+  /** UnitToUnit's miss (the hit / dodge roll failed): no DamageReact */
+  evaded(hit: DamageHit): void {
+    this.note("hit", "miss");
+    this.hooks.evaded?.(this, hit);
   }
 
   private damageReactStateChange(d: DamageData, react: ReactType, front: boolean): void {

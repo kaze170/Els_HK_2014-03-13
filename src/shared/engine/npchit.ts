@@ -26,6 +26,7 @@
 import type { Vec3 } from "./linemap.ts";
 import { lineToLine } from "./linequery.ts";
 import { PlainLuaManager, type LuaTableReader } from "./kluamanager.ts";
+import { rollMiss, type CombatUnit } from "./combatstat.ts";
 
 // ---------------------------------------------------------------------------
 // DamageData
@@ -70,6 +71,13 @@ export interface DamageData {
   createDamageEffectName: string;
   createEffectSetName: string;
   customHitParticles: string[];
+  /** CRITICAL_RATE (GetCriticalPercent's extra), APPLY_CRITICAL_DAMAGE_PERCENT, NO_MISS */
+  criticalRate: number;
+  applyCriticalDamage: number;
+  noMiss: boolean;
+  /** HP_PERCENT_UP / MP_PERCENT_UP (such a damage never misses) */
+  hpPercentUp: number;
+  mpPercentUp: number;
 }
 
 export function defaultDamageData(): DamageData {
@@ -79,7 +87,7 @@ export function defaultDamageData(): DamageData {
     stopTimeAtt: 0, stopTimeDef: 0, cameraCrashGap: 0, cameraCrashTime: 0, forceFly: false, arrangedFly: false,
     reAttack: false, hitGap: 0, flipDirOnHit: false, damageDistance: 99999, noDamage: false, attackAllTeam: false,
     dungeonRate: 1, techPoint: 0, enableAttackBox: [], disableAttackBox: [], createDamageEffectName: "", createEffectSetName: "",
-    customHitParticles: [],
+    customHitParticles: [], criticalRate: 0, applyCriticalDamage: 0, noMiss: false, hpPercentUp: 0, mpPercentUp: 0,
   };
 }
 
@@ -130,6 +138,11 @@ export function readDamageData(L: LuaTableReader): DamageData {
   d.damageDistance = f("DAMAGE_DISTANCE", 99999);
   d.flipDirOnHit = b("FLIP_DIR", false);
   d.noDamage = b("NO_DAMAGE", false);
+  d.hpPercentUp = f("HP_PERCENT_UP", 0);
+  d.mpPercentUp = f("MP_PERCENT_UP", 0);
+  d.criticalRate = f("CRITICAL_RATE", 0);
+  d.noMiss = b("NO_MISS", false);
+  d.applyCriticalDamage = f("APPLY_CRITICAL_DAMAGE_PERCENT", 0);
   return d;
 }
 
@@ -360,6 +373,10 @@ export interface HitTarget {
   collisionBoxes(): readonly CollisionData[];
   /** DamageReact: the react type that resulted (NO_DAMAGE: not hit, no hit-list entry) */
   damageReact(hit: DamageHit): ReactType;
+  /** the unit's hit / critical stats (combatstat.ts); without them (or the attacker's) nothing misses */
+  readonly combat?: CombatUnit;
+  /** a miss (UnitToUnit's bCheckMiss: EvasionHit01 at the head + 70, no DamageReact) */
+  evaded?(hit: DamageHit): void;
 }
 
 /** An attacker (unit attacks, AT_UNIT). */
@@ -371,6 +388,8 @@ export interface HitAttacker {
   readonly atkPhysic: number;
   readonly atkMagic: number;
   readonly level: number;
+  /** the attacking unit's hit / critical stats (an effect: its owner's) */
+  readonly combat?: CombatUnit;
   attackBoxes(): readonly CollisionData[];
 }
 
@@ -404,7 +423,9 @@ export interface HitResult { target: HitTarget; react: ReactType; impact: Vec3; 
  * DamageCheck -> UnitToUnit for a unit attack: every live target of another team (or every
  * other unit with ATTACK_ALL_TEAM) not yet in the hit list whose collision boxes touch the
  * attacker's enabled attack boxes gets DamageReact; reacting targets join the hit list
- * (remaining gap = HIT_GAP). Returns the targets that reacted (NO_DAMAGE excluded).
+ * (remaining gap = HIT_GAP). Returns the targets that reacted (NO_DAMAGE excluded). When both
+ * sides have combat stats the hit / dodge roll comes first (combatstat.ts rollMiss): a miss joins
+ * the hit list, gets `evaded` instead of DamageReact and is not returned.
  */
 export function damageCheck(attacker: HitAttacker, data: DamageData, hitList: HitUnitList, targets: Iterable<HitTarget>): HitResult[] {
   const out: HitResult[] = [];
@@ -417,7 +438,15 @@ export function damageCheck(attacker: HitAttacker, data: DamageData, hitList: Hi
     if (data.damageDistance < 99999 && dist(attacker.pos, t.pos) > data.damageDistance) continue;
     const c = collisionDataCheck(boxes, t.collisionBoxes());
     if (!c) continue;
-    const react = t.damageReact({ data, attacker, impact: c.impact, guard: c.guard });
+    const hit: DamageHit = { data, attacker, impact: c.impact, guard: c.guard };
+    // CalcHitDodgePercent / GetRandomFloat( SRO_HIT_DODGE ): a miss joins the hit list, no DamageReact
+    if (attacker.combat && t.combat && rollMiss(data, attacker.combat, t.combat)) {
+      if (data.reactType === ReactType.NO_DAMAGE) continue; // reActResult already RT_NO_DAMAGE
+      hitList.push(t, data.hitGap);
+      t.evaded?.(hit);
+      continue;
+    }
+    const react = t.damageReact(hit);
     if (react === ReactType.NO_DAMAGE) continue;
     hitList.push(t, data.hitGap);
     out.push({ target: t, react, impact: c.impact, guard: c.guard });
@@ -496,9 +525,13 @@ export function userImpactParticles(react: ReactType): ImpactParticle[] {
 }
 
 /** Every particle the hit system can create (for resource lists). */
+/** the hit / critical rolls' particles (combatstat.ts): a miss, a critical */
+export const ROLL_PARTICLES: readonly string[] = ["EvasionHit01", "CriticalHit01"];
+
 export const HIT_PARTICLES: readonly string[] = [...new Set([
-  ReactType.SMALL_DAMAGE, ReactType.BIG_DAMAGE,
-].flatMap((r) => [...npcImpactParticles(r), ...userImpactParticles(r)].map((p) => p.name)))];
+  ...[ReactType.SMALL_DAMAGE, ReactType.BIG_DAMAGE].flatMap((r) => [...npcImpactParticles(r), ...userImpactParticles(r)].map((p) => p.name)),
+  ...ROLL_PARTICLES,
+])];
 
 // ---------------------------------------------------------------------------
 // the stand-in player's attacks

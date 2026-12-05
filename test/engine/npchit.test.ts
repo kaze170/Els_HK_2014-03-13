@@ -75,7 +75,7 @@ describe("KTDXCollision (npchit.ts)", () => {
     expect(npcImpactParticles(ReactType.DOWN).map((p) => p.name)).toEqual(["FireDamageImpactRed", "FireDamageImpactRingRed", "FireDamageImpactCoreRed", "FireDamageImpactSlashRed"]);
     expect(userImpactParticles(ReactType.NO_DAMAGE)).toEqual([]);
     expect(userImpactParticles(ReactType.FLY)[0]).toEqual({ name: "DamageImpactRed", minEmitRate: 100, maxEmitRate: 200, drawCount: 2, triggerCount: 10 });
-    expect(HIT_PARTICLES).toHaveLength(14);
+    expect(HIT_PARTICLES).toHaveLength(16); // + EvasionHit01, CriticalHit01
   });
   test("debug line batch", () => {
     const b = new LineBatch();

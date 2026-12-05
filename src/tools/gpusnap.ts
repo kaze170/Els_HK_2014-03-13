@@ -15,6 +15,8 @@
  *                                                  NPC in play dies, at the --flownext times the user is put on the next start set
  *                            [--pictext "t:font:text|…"]   pic-char text (engine/picchar.ts; font damage|red|blue|green|yellow)
  *                                                  drawn AT_CENTER above the user (or the target) at time t
+ *                            [--socket k=v,…] [--userlevel N]   the user's socket hit / crit options (combatstat.ts:
+ *                                                  antiEvadePercent, evadePercent, percentCritical, critical) and level
  *   bun src/tools/gpusnap.ts --particle NAME [--system gameMajor|gameMinor|uiMajor|uiMinor] [--t s] [--seed N]
  *                            [--emit MIN[,MAX]] [--distance D] [--yaw deg] [--pitch deg] [--at x,y,z] [--size WxH]
  *                                                  one particle templet simulated for --t seconds at 60 Hz at the origin
@@ -140,7 +142,7 @@ async function snapWorld(which: string): Promise<void> {
   const { createClientLua } = await import("../shared/engine/startup.ts");
   const { WorldManager } = await import("../shared/engine/world.ts");
   const { mappedAssets } = await import("../shared/engine/massfile.ts");
-  const { buildWorldScene, drawWorld, orbitWorldCamera, worldCamera } = await import("../shared/render/world.ts");
+  const { buildWorldScene, drawWorld, orbitWorldCamera, shakenCamera, worldCamera } = await import("../shared/render/world.ts");
   const { host, mapping } = createClientLua(assets, { record: false });
   // CX2Main: MassFileMapping() after LoadLuaEnum (at the build date, see engine/massfile.ts)
   assets = mappedAssets(assets, mapping.resolve((n) => assets.read(n) !== undefined));
@@ -203,6 +205,8 @@ async function snapWorld(which: string): Promise<void> {
   const { addStageUnits, stageCameraOrbit } = await import("../shared/render/dungeon.ts");
   const { XetFile } = await import("../shared/formats/xet.ts");
   let followAt: [number, number, number] | undefined;
+  let shake: { eye: [number, number, number]; lookAt: [number, number, number] } = { eye: [0, 0, 0], lookAt: [0, 0, 0] };
+  let shakenFrames = 0;
   if (units.length) {
     const placed: import("../shared/render/npcsim.ts").PlacedStageUnit[] = [];
     const miss = await addStageUnits(r, scene, units, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
@@ -302,10 +306,15 @@ async function snapWorld(which: string): Promise<void> {
           const { loadSkillData, skillDataForClass, ELSWORD_DEFAULT_SLOTS, UC_ELSWORD_SWORDMAN } = await import("../shared/engine/skills.ts");
           const slots = (opt("--userslots") ?? ELSWORD_DEFAULT_SLOTS.join(",")).split(",").map((x) => (x ? Number(x) : undefined));
           const skillData = skillDataForClass(loadSkillData(createClientLua(assets, { record: true }).host), UC_ELSWORD_SWORDMAN, slots.filter((x): x is number => !!x));
+          // --socket "percentCritical=1500,evadePercent=600": m_SocketData's hit / critical options (combatstat.ts)
+          const socket = Object.fromEntries((opt("--socket") ?? "").split(",").filter(Boolean).map((kv) => { const [k, v] = kv.split("="); return [k!, Number(v)]; }));
           const us = sim.setUser(added.unit, readUserScript(host.vm, env, ELSWORD_SWORDMAN.script), {
             startState: opt("--userstate") ?? "ESSI_WAIT", right: !args.includes("--userleft"), boxModel: added.boxModel,
-            mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots },
+            mp: Number(opt("--usermp") ?? 300), skills: { tables: skillData, slots }, socket,
+            level: opt("--userlevel") ? Number(opt("--userlevel")) : undefined,
           });
+          const c = us.sim.combat;
+          console.log(`  npcsim user combat: Lv${c.level} accuracy ${c.accuracyPercent.toFixed(4)} avoidance ${c.avoidancePercent.toFixed(4)} critical ${c.criticalRatePercent.toFixed(4)} x${c.criticalAttackValue.toFixed(2)}`);
           console.log(`  npcsim user: ${ELSWORD_SWORDMAN.script} (${Object.keys(us.sim.script.states).length} states), ${added.unit.items?.length ?? 0} items, ${us.itemBoxes.reduce((n, x) => n + x.boxes.attack.length, 0) + us.boxes.attack.length} attack boxes${added.missing.length ? `; missing ${added.missing.join(", ")}` : ""}`);
         }
       }
@@ -358,7 +367,13 @@ async function snapWorld(which: string): Promise<void> {
           se?.fx.picChars.draw(e.font, e.text, [p[0], p[1] + 300 - 55 * picText.indexOf(e), p[2]], sim.user?.sim.dirVector ?? [1, 0, 0]);
         }
         sim.step(1 / 60);
+        // the camera shake runs every frame; the snapshot gets the last frame's offset
+        shake = sim.shakeCamera(1 / 60, [0, 0, -1], [0, 0, 0]);
+        if (shake.eye.some((v) => v !== 0)) shakenFrames++;
       }
+      if (sim.rollCounts.critical || sim.rollCounts.miss) console.log(`  npcsim rolls: ${sim.rollCounts.critical} critical, ${sim.rollCounts.miss} miss${sim.unitSounds.length ? `; sounds ${sim.unitSounds.length} x ${[...new Set(sim.unitSounds)].join(", ")}` : ""}`);
+      // UpDownCrashCamera moves the camera on the frames its time gap runs out (every 0.05 s)
+      if (shakenFrames) console.log(`  npcsim camera shake: ${shakenFrames} frames moved; last frame eye ${shake.eye.map((v) => v.toFixed(1)).join(",")}`);
       if (se) for (const [id, f] of se.fx.picChars.fonts) if (f.log.length) console.log(`  pic chars ${id}: ${f.log.map((l) => `${l.time.toFixed(2)} "${l.text}"`).join(", ")}`);
       if (sim.flow) {
         const { describeEvent } = await import("../shared/engine/dungeonflow.ts");
@@ -387,7 +402,8 @@ async function snapWorld(which: string): Promise<void> {
   }
   const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;
   if (orbit && followAt) { orbit.center = followAt; orbit.distance = Number(opt("--distance") ?? 700); orbit.pitch = 0.12; }
-  const cam = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
+  const cam0 = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
+  const cam = shakenCamera(cam0, shake);
   let drawn = 0, nParticles = 0;
   const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { ({ drawn, particles: nParticles } = drawWorld(pass, r, scene, cam)); });
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;

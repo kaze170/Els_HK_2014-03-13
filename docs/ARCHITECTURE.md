@@ -710,12 +710,52 @@ CKTDGPicChar draws text as particles, one particle per character.
   camera on layer 21 with no z test, so they are always on top. A damaged NPC shows its final
   damage at Bip01_Head + 75 (pos + 150 + 75 without a head bone). The user shows it at Bip01_Head
   + 70. Both use the unit's line direction, centred, in the normal font. Red (critical / double
-  attack) is wired through `damageNumber` but never fires yet, because crits are not rolled.
+  attack) comes from DamageReact's critical roll (see "Hit / crit rolls").
 - `gpusnap --pictext "t:font:text|…"` draws any font above the user, and the log lists every
   string each font drew.
-- **Not done:** critical hits (red numbers, CriticalHit01, the camera crash), "Miss!" (hit
-  rolls), HP+ / MP+ from drain / heal / sockets, the combo counter and score fonts
+- **Not done:** HP+ / MP+ from drain / heal / sockets, the combo counter and score fonts
   (CX2ComboManager), and the game option that limits numbers to my unit's hits.
+
+### Hit / crit rolls (`engine/combatstat.ts`, `engine/npchit.ts`, `engine/camerashake.ts`, `render/npcsim.ts`)
+
+The port of CX2AdditionalStatByBuff, CX2DamageManager::CalcHitDodgePercent, UnitToUnit's miss
+and DamageReact's critical roll. The `combatstat.ts` header has every formula.
+
+- **Stats:** every unit (NPCs and the user) carries a `CombatStats(level, socketOptions)`. Its six
+  stats start at InitAdditionalBasicStatValue's values: accuracy 1, avoidance 1, critical rate 0,
+  critical attack 1.5, anti-critical 0, critical defence 1. NPCStat.lua's ACCURACY / AVOIDANCE
+  are overwritten at the end of Init, so NPCs keep these values. The socket options
+  (`m_SocketData`: anti-evade, evade, percent critical, critical) feed the option values.
+  Accuracy, avoidance and the critical rate go through UpdateResultValueWithOptionData with
+  `socketFormula`. That is SocketOptionForm.lua's CalculateFinal*Percent, written out from its
+  bytecode and checked against the script on the client's Lua state.
+- **Miss:** `damageCheck` (UnitToUnit; damage effects go through the same path) rolls
+  `GetRandomFloat(defender index + SRO_HIT_DODGE) > accuracy − (avoidance − 1)`. It skips the
+  roll for NO_MISS, HP_PERCENT_UP / MP_PERCENT_UP, an invincible defender or a NO_DAMAGE react.
+  On a miss the defender joins the hit list, has no DamageReact and no AttackResult, and its
+  `evaded` hook runs. That hook plays EvasionHit01 (game major; the HK texture says 「閃啊」) at
+  Bip01_Head + 70. The C++ "Miss!" PicChar call is commented out, so no text is drawn.
+- **Critical:** DamageReact rolls `GetRandomFloat(index + SRO_ATTACK_CRITICAL) − anti-critical
+  <= critical rate + CRITICAL_RATE`. The damage is multiplied by critical attack (+
+  APPLY_CRITICAL_DAMAGE_PERCENT for users) × the defender's critical defence. The factor applies
+  only when it is ≥ 1, except for a user's DT_MAGIC / MIX / WEAPON_MAGIC / WEAPON_MIX damage. A
+  critical hit draws the red number and CriticalHit01 at the number + 60 (NPC) / + 20 (user). It
+  plays `Critical_Hit.wav` (logged) and runs `UpDownCrashCamera(40, 0.3)` when the defender is my
+  unit or is within LIMIT_DISTANCE of it.
+- **Random index:** the user re-rolls its table index with `rand()` on every state change and
+  every 0.3 s (RANDOM_SEED_RESET_TIME). An NPC re-rolls on every state change and adds 1234 at
+  the start of each DamageReact. Without the 0.3 s re-roll, a user standing still would roll the
+  same value for every hit.
+- **Camera shake:** `NPCStageSim.shakeCamera(dt, eye, lookAt)` runs `CameraShake` (KTDGCamera's
+  crash / shake timers, also driven by the flow's CameraShake hook). `world.ts shakenCamera`
+  moves a camera by the offset. As in KTDGCamera, the offset moves the camera only on the frames
+  where the 0.05 s gap runs out. gpusnap and the live viewer's world camera both apply it.
+- **Without socket options** nothing misses, and hits are critical only when the roll is ≤ 0. To
+  see the rolls, use `gpusnap --socket "percentCritical=1000,evadePercent=100000"` (Lv10:
+  critical 43.4 %, avoidance 1.3 → 30 % of the bees' hits miss) and `--userlevel`. The log prints
+  the user's combat stats, the roll counts and the sounds, and the number of frames the camera
+  shake moved. In the viewer, `#d=32200&s=0&ss=0&sock=percentCritical:1000,evadePercent:100000`
+  gives Elsword the same options; the HUD counts 爆擊 / 閃避.
 
 ## Verification
 
@@ -743,6 +783,7 @@ CKTDGPicChar draws text as particles, one particle per character.
 | Skills | `CX2SkillTree` / `CX2GUUser::SpecialAttack` / `CX2GUElsword_SwordMan` / `CX2DamageEffect` source | 544 templets, power-rate tables 0–4, 1,393 tree entries, 52 classes' defaults, no script error; Elsword's skills 1000 / 1001 / 1200 / 1201 / 1204 / 1206 have the MP / cool times of the scripts. A S D C cast from WAIT and from COMBO_Z1 (SKILL_CANCEL_AFTER), spend MP, start the cool time and fail on cool time / MP / in the air; STOP_OTHER_UNIT, the code-played and EFFECT_SET_LIST_EX sets, KICK's force-down, FATAL_FURY's three impacts and mesh. A damage effect's attack boxes hit the other team on its HIT_GAP with the power-rate-scaled DAMAGE_DATA and give the owner HIT_ADD_MP; in El_Forest_West_Stage3 FLAME_GEYSER's pillar hits the Bees and returns MP (`test/engine/usersim.test.ts`, `test/engine/damageeffect.test.ts`) |
 | Dungeon flow | `CX2DungeonGame` / `CX2DungeonStage` / `CX2DungeonSubStage` / `CX2Curtain` / `CKTDGLineMap` source | EnableLineSet with group rebuild; the open → start → clear → open → go next → start sequence with its line sets, GO effect, curtains (create, hit range and re-arm, break) and the condition delay; all seven clear conditions, the rate roll / fallback / STAGE_SECRET and ChangeLineTypeAfterStageClear. Elder Wally Castle Lab stage 2 walks its three sub-stages through line sets {0,1} → {1,2,3} → {3,4}. Altera Below Tunnel's trigger turns the GO arrow on at y ≥ 19,000 with no Lua error. With instant kills, 162 dungeons' first stages play to their end; the other 67 have no clear condition (46), a portal to step on (6) or only trigger-made NPCs (15) (`test/engine/dungeonflow.test.ts`) |
 | Damage numbers | `CKTDGPicChar` / `CX2Data::LoadPicChar*` / `CX2GUNPC` / `CX2GUUser::DamageReact` source | All five damage templets ship. The PC_ group opens 75 of its 93 codes (lower case through the case-insensitive KOM names). AT_LEFT / RIGHT / CENTER positions, dir.y = 0, width −1 = size.x, the red font's width 26, SetColor, gap-time drawing, and the hop / squash / fade over the 0.8 s lifetime match. The font sequences outlive their particles. In dungeon 32200 the bees' hits on Elsword and his combo hits on the bees draw their truncated damage above the heads (`test/engine/picchar.test.ts`, `npceffects.test.ts`) |
+| Hit / crit rolls | `CX2AdditionalStatByBuff` / `CX2DamageManager` / `CX2GUNPC` / `CX2GUUser::DamageReact` / `KTDGCamera` source, SocketOptionForm.lua | socketFormula matches CalculateFinalCritical / Evade / AnitEvadePercent run on the client's Lua state at 18 sample points to 1e-6 (finalCriticalPercent(100, 10) = 0.043478). The basic stats, the update formulas, the miss / critical conditions, the multiplier rules and the NO_MISS / HP_PERCENT_UP bypasses are tested with forced table indices. A miss joins the hit list without DamageReact. A Bee's CRITICAL_RATE 2 hit does ×1.5. In dungeon 32200 at Lv10 with percent critical 1000 and evade 100000, Elsword's combo lands 7 crits in 9 s (red numbers, CRITICAL burst, Critical_Hit.wav, camera crash) and 1 of the bees' 5 hits misses (「閃啊」) (`test/engine/combatstat.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -758,8 +799,13 @@ Oracle notes (Unicorn, 32-bit):
 `test/formats/fixtures/kacopt.json`, keep those checks running without Unicorn.
 
 ## Known gaps
-- **Damage numbers:** only the normal font fires. There are no crits, Miss, heal / drain text or
-  combo counter.
+- **Damage numbers:** there is no heal / drain text and no combo counter.
+- **Hit / crit rolls:**
+  - Buffs, passives and class skills that change the six stats are not modelled (their factors
+    stay neutral).
+  - Not modelled: blind, the revenge / reflex-magic window, the SMA evade-up, the per-damage-type
+    extra critical rate and double attacks (the other red-number source).
+  - Sounds are logged, not played.
 - **Lua VM:**
   - Source-text chunks are unsupported (the client ships none).
   - `xpcall` runs its handler after unwinding.

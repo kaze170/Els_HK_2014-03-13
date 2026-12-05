@@ -15,6 +15,7 @@ import type { SequenceInstance } from "./particlesim.ts";
 import { USER_EFFECT_NAMES, type UserSim, type UserSimHooks } from "./usersim.ts";
 import type { UserScript } from "./userstates.ts";
 import type { XMeshInstance } from "./xmeshsim.ts";
+import type { CombatUnit } from "./combatstat.ts";
 
 /** Where the user's bones and weapon frames are (the stage's UnitPose + the attached weapon). */
 export interface UserBones extends NPCBones {
@@ -44,9 +45,9 @@ export class UserEffectUnit implements EffectUnit, DamageEffectOwner {
   animTime(): number | undefined { return this.sim.anim.currTime; }
   /** GetPowerRate: the running state's m_fPowerRate (a skill level's rate) */
   get powerRate(): number { return this.sim.powerRate; }
-  get attacker(): { team: number; atkPhysic: number; atkMagic: number; level: number } {
+  get attacker(): { team: number; atkPhysic: number; atkMagic: number; level: number; combat: CombatUnit } {
     const s = this.sim;
-    return { team: s.team, atkPhysic: s.stat.atkPhysic, atkMagic: s.stat.atkMagic, level: s.level };
+    return { team: s.team, atkPhysic: s.stat.atkPhysic, atkMagic: s.stat.atkMagic, level: s.level, combat: s };
   }
   effectHit(_e: DamageEffect, data: DamageData, h: HitResult): void { this.sim.effectAttackResult(data, h); }
 }

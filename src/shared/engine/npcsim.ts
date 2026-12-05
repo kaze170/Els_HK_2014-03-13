@@ -45,6 +45,7 @@ import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, RAND_MAX, type Rand } from "./particlesim.ts";
 import { XSkinAnim } from "./xmeshsim.ts";
 import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
+import { CombatStats, rollCritical } from "./combatstat.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
 import type { Clip } from "../render/model.ts";
 
@@ -72,8 +73,10 @@ export interface NPCSimHooks {
   damageCheck?(npc: NPCSim, data: DamageData): HitResult[];
   /** after AttackResult for one hit (impact particles, ...) */
   attackResult?(npc: NPCSim, hit: HitResult): void;
-  /** after DamageReact took HP (damage numbers, ...) */
-  damaged?(npc: NPCSim, hit: DamageHit, react: ReactType, damage: number): void;
+  /** after DamageReact took HP (damage numbers, ...); critical: the critical roll hit (red number, CriticalHit01) */
+  damaged?(npc: NPCSim, hit: DamageHit, react: ReactType, damage: number, critical: boolean): void;
+  /** a missed hit (UnitToUnit: EvasionHit01 at the head + 70) */
+  evaded?(npc: NPCSim, hit: DamageHit): void;
 }
 
 /**
@@ -122,6 +125,8 @@ export interface NPCSimOptions {
   stat?: { atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number };
   /** the unit's team (TN_MONSTER = 1 by default) */
   team?: number;
+  /** GetUnitLevel (the hit / critical stats' option formulas; default 1) */
+  level?: number;
 }
 
 export interface NPCSimLogEntry { time: number; kind: "state" | "ai" | "effect" | "sound" | "lua" | "hit"; text: string }
@@ -221,6 +226,13 @@ export class NPCSim {
   // --- hits / damage (CX2DamageManager, engine/npchit.ts) ---
   team: number;
   stat: { atkPhysic: number; atkMagic: number; defPhysic: number; defMagic: number };
+  /**
+   * The hit / critical stats (combatstat.ts): InitAdditionalBasicStatValue's values — the NPC's
+   * NPCStat ACCURACY / AVOIDANCE / CRITICAL_PERCENT are overwritten by it at the end of Init —
+   * and no socket options.
+   */
+  readonly combat: CombatStats;
+  readonly isUser = false;
   /** m_DamageData: the state's DAMAGE_DATA (set at state start) */
   damageData: DamageData = defaultDamageData();
   /** m_DamageData.hitUnitList */
@@ -284,6 +296,7 @@ export class NPCSim {
     this.nowMP = opt.mp ?? 0;
     this.team = opt.team ?? 1;
     this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 0, atkMagic: 0, defPhysic: 0, defMagic: 0 };
+    this.combat = new CombatStats(opt.level ?? 1);
     for (const st of Object.values(script.states)) this.stateElapsed.set(st.id, st.initElapsedTime);
     if ((opt.ai ?? true) && script.ai && !script.ai.noBrain) this.ai = new NPCAI(this);
     const start = script.stateTypes.START_STATE || script.stateTypes.WAIT_STATE || 0;
@@ -567,17 +580,28 @@ export class NPCSim {
       this.coolTime = 0;
     }
     this.damageReactStateChange(d, react, front);
-    let damage = 0;
+    let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
       damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      // the critical roll (after the random index moved on)
+      if (hit.attacker.combat) {
+        const c = rollCritical(d, hit.attacker.combat, this);
+        if (c.critical) { critical = true; damage *= c.multiplier; }
+      }
       this.hittedCount++;
       this.nowHP = Math.max(0, this.nowHP - damage);
       this.nowMP = Math.min(this.maxMP, this.nowMP + 3);
       this.lastDamage = { time: this.time, react, damage };
     }
-    this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)} (HP ${this.nowHP.toFixed(0)})`);
-    this.hooks.damaged?.(this, hit, react, damage);
+    this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)}${critical ? " CRITICAL" : ""} (HP ${this.nowHP.toFixed(0)})`);
+    this.hooks.damaged?.(this, hit, react, damage, critical);
     return react;
+  }
+
+  /** UnitToUnit's miss (the hit / dodge roll failed): no DamageReact */
+  evaded(hit: DamageHit): void {
+    this.note("hit", "miss");
+    this.hooks.evaded?.(this, hit);
   }
 
   /** CX2GUNPC::DamageReactStateChange (no ride / guard / defence-rate / revenge branches) */

@@ -36,6 +36,7 @@ import type { XMeshTemplet } from "../formats/xmeshplayer.ts";
 import { readBytecode, type Proto } from "../lua/bytecode.ts";
 import { picCharParticles, PicChars } from "./picchar.ts";
 import type { ParticleSequence } from "../formats/particle.ts";
+import type { CombatUnit } from "./combatstat.ts";
 
 /** The templet catalogues the effects come from. */
 export interface NPCEffectSources {
@@ -168,8 +169,8 @@ export interface NPCBones {
 export class NPCEffectUnit implements EffectUnit, DamageEffectOwner {
   constructor(readonly sim: NPCSim, readonly bones?: NPCBones, readonly scale = 1, readonly level = 1) {}
   /** the NPC as its damage effects' attacker */
-  get attacker(): { team: number; atkPhysic: number; atkMagic: number; level: number } {
-    return { team: this.sim.team, atkPhysic: this.sim.stat.atkPhysic, atkMagic: this.sim.stat.atkMagic, level: this.level };
+  get attacker(): { team: number; atkPhysic: number; atkMagic: number; level: number; combat: CombatUnit } {
+    return { team: this.sim.team, atkPhysic: this.sim.stat.atkPhysic, atkMagic: this.sim.stat.atkMagic, level: this.level, combat: this.sim };
   }
   /** CEffect::AttackResult's owner part: the hit stop */
   effectHit(_e: DamageEffect, data: DamageData, h: HitResult): void {
