@@ -9,7 +9,7 @@ import { imageSize } from "../../src/shared/formats/image.ts";
 import { TetFile } from "../../src/shared/formats/tet.ts";
 
 describe("CX2BossGageUI::OnFrameMove's lines (bossgage.ts bossHpBar)", () => {
-  test("one line: full is the plain red bar at full length; damaged it shortens; dead shows x0", () => {
+  test("one line: full is the plain (yellow) bar at full length; damaged it shortens; dead shows x0", () => {
     expect(bossHpBar(1000, 1000, 1)).toEqual({ color: 6, length: MAGIC_HP_BAR_LENGTH, bottomColor: undefined, barNumber: 1 });
     const half = bossHpBar(500, 1000, 1);
     expect(half.color).toBe(6);

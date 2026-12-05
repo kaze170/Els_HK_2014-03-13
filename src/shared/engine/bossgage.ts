@@ -11,7 +11,7 @@
  *   (ShowBossGageUIByUIDAndNotShowOtherBossGageUI) on a damaging reaction (IsDamagedReaction, not
  *   m_bNoDamage), unless the state menu's UI is hidden; DyingStart hides it (MODIFY_DUNGEON_STAGING).
  * - **OnFrameMove (shown only):** the HP is split into NumOfGage lines. The current line's colour
- *   (BOSS_HP1 / BOSS_HP2 + _V _PB _B _G _YG _O "", counting down to the last line's plain red) goes
+ *   (BOSS_HP1 / BOSS_HP2 + _V _PB _B _G _YG _O "", counting down to the last line's plain (yellow) bar) goes
  *   on pictures 5 / 6, cut to MAGIC_HP_BAR_LENGTH (557) x the line's part (the left cap takes the
  *   first 11); the next colour fills pictures 3 / 4 behind it while a line above the last is
  *   damaged. Pictures 7 / 8 / 9 show the line count's digits (PC_n.dds) and 10 the "x".
