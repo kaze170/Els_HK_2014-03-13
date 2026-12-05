@@ -209,6 +209,10 @@ async function snapWorld(which: string): Promise<void> {
   let followAt: [number, number, number] | undefined;
   let shake: { eye: [number, number, number]; lookAt: [number, number, number] } = { eye: [0, 0, 0], lookAt: [0, 0, 0] };
   let shakenFrames = 0;
+  // --gage's text (the dialogs' strings, the NPC names) drawn into the snapshot on the CPU (engine/freetypefont.ts)
+  let textDialogs: (() => import("../shared/engine/uidialog.ts").DialogData[]) | undefined;
+  let textNames: ((cam: import("../shared/render/world.ts").WorldCamera) => import("../shared/engine/smallgage.ts").ProjectedText[]) | undefined;
+  let gageSim: import("../shared/render/npcsim.ts").StageNPCSim | undefined;
   if (units.length) {
     const placed: import("../shared/render/npcsim.ts").PlacedStageUnit[] = [];
     const miss = await addStageUnits(r, scene, units, async (n) => { const b = assets.read(n); return b ? loadModel(b) : undefined; },
@@ -347,6 +351,15 @@ async function snapWorld(which: string): Promise<void> {
             sim.skillSlot = bar;
             await ui.preload([dialog, sd.dialog]);
             attachUI(scene, ui, () => [gage.dialog.data, bar.dialog.data]);
+            textDialogs = () => [gage.dialog.data, bar.dialog.data];
+            // the NPCs' small gauges (engine/smallgage.ts CX2SmallGageUI), drawn before the dialogs
+            const { attachScreenQuads } = await import("../shared/render/ui.ts");
+            const { SMALL_GAGE_TEXTURES } = await import("../shared/engine/smallgage.ts");
+            const sgUI = new UIRenderer(r, (n) => { const b = assets.read(n); try { return b ? decodeImage(b) : undefined; } catch { return undefined; } });
+            await sgUI.preloadTextures(SMALL_GAGE_TEXTURES);
+            attachScreenQuads(scene, sgUI, (cam, screen) => sim.smallGageQuads(cam.viewProj, screen));
+            textNames = (cam) => sim.npcNameTexts(cam.viewProj, cam.screen ?? [w, h], cam.eye);
+            gageSim = sim;
             console.log(`  gage: ${dialog.controls.length} controls, ${dialog.controls.reduce((n, c) => n + c.pictures.length, 0)} pictures, ${Object.keys(dialog.atlas).length} textures${errors.length ? `; errors ${errors.join("; ")}` : ""}${ui.missing.size ? `; missing ${[...ui.missing].join(", ")}` : ""}`);
             console.log(`  skill slots: ${sd.dialog.controls.length} controls, ${Object.keys(sd.dialog.atlas).length} textures${sd.errors.length ? `; errors ${sd.errors.join("; ")}` : ""}`);
           }
@@ -473,6 +486,19 @@ async function snapWorld(which: string): Promise<void> {
   const cam = { ...shakenCamera(cam0, shake), screen: [w, h] as const };
   let drawn = 0, nParticles = 0;
   const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { ({ drawn, particles: nParticles } = drawWorld(pass, r, scene, cam)); });
+  if (textDialogs || textNames) {
+    const { TrueTypeFont } = await import("../shared/formats/ttf.ts");
+    const { UKFontSet, dialogTextRuns, projectedTextRuns, drawTextRuns, HK_MAIN_FONT_FILE, HK_SUB_FONT_FILE } = await import("../shared/engine/freetypefont.ts");
+    const faces = [HK_MAIN_FONT_FILE, HK_SUB_FONT_FILE].map((n) => assets.read(n)).filter((b): b is Uint8Array => !!b).map((b) => new TrueTypeFont(b));
+    const fonts = new UKFontSet(faces, h / 768);
+    const img = { width: w, height: h, data: px };
+    // CX2Game::OnFrameRender: the units' names (RenderName) before FrontUIRender's dialogs
+    const names = textNames?.(cam) ?? [];
+    drawTextRuns(img, projectedTextRuns(names), fonts);
+    const n = textDialogs ? drawTextRuns(img, dialogTextRuns(textDialogs(), [w, h]), fonts) : 0;
+    const gs = gageSim?.units.filter((u) => u.smallGage).map((u) => `${u.placed.unit.name}:${u.showSmallGageAndName ? "shown" : "hidden"} a${u.smallGage!.alpha.toFixed(0)} ${u.sim.nowHP.toFixed(0)}/${u.sim.maxHP.toFixed(0)}`) ?? [];
+    console.log(`  text: ${n} dialog strings, ${names.length} NPC names (${names.map((t) => `${t.text}@${t.x},${t.y}`).join(" ")}); small gauges ${gs.join(", ") || "-"}`);
+  }
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;
   writeFileSync(out, encodePng(w, h, px));
   if (dungeonInfo) {

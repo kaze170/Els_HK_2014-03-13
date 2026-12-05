@@ -182,6 +182,8 @@ export interface NPCState {
   invincible: [number, number, number, number];
   /** NEVER_DIE_THIS_STATE */
   neverDie: boolean;
+  /** SHOW_NAME (state start sets m_bShowName; undefined: unchanged) */
+  showName?: boolean;
 }
 
 /** INIT_PHYSIC (CX2GameUnit::InitPhysic; every value defaults to 0) */
@@ -227,6 +229,10 @@ export interface NPCScript {
   unitScale: number;
   /** INIT_COMPONENT SKY_DIE: dying starts in the air (DYING_SKY) instead of waiting to land */
   skyDie: boolean;
+  /** INIT_COMPONENT SMALL_HP_BAR_YELLOW / _BLUE / _RED (CX2GameUnit::SetSmallGage's textures, "" when unset) */
+  smallHpBar: { yellow: string; blue: string; red: string };
+  /** INIT_COMPONENT DRAW_SMALL_MP_BAR: the small gauge also draws the MP bar (Small_HP_bar_Blue.TGA) */
+  drawSmallMpBar: boolean;
   motionFile: string;
   /** state names whose table was missing (LoadStateData fails for them) */
   missingTables: string[];
@@ -447,6 +453,7 @@ function readState(L: KLuaManager, id: number, name: string, init: { start: stri
     setCoolTime: L.float("COOL_TIME"),
     damageData, superArmorTimes, globalSuperArmorTime, invincible,
     neverDie: b("NEVER_DIE_THIS_STATE", false),
+    showName: L.bool("SHOW_NAME"),
   };
 }
 
@@ -536,8 +543,14 @@ export function readNPCScript(vm: LuaVM, env: LuaValue, file = ""): NPCScript | 
     L.endTable();
   }
 
-  let defaultAnimSpeed = 1, skyDie = false;
-  if (L.beginTable("INIT_COMPONENT")) { defaultAnimSpeed = L.float("DEFAULT_ANIM_SPEED") ?? 1; skyDie = L.bool("SKY_DIE") ?? false; L.endTable(); }
+  let defaultAnimSpeed = 1, skyDie = false, drawSmallMpBar = false;
+  const smallHpBar = { yellow: "", blue: "", red: "" };
+  if (L.beginTable("INIT_COMPONENT")) {
+    defaultAnimSpeed = L.float("DEFAULT_ANIM_SPEED") ?? 1; skyDie = L.bool("SKY_DIE") ?? false;
+    smallHpBar.yellow = L.string("SMALL_HP_BAR_YELLOW") ?? ""; smallHpBar.blue = L.string("SMALL_HP_BAR_BLUE") ?? ""; smallHpBar.red = L.string("SMALL_HP_BAR_RED") ?? "";
+    drawSmallMpBar = L.bool("DRAW_SMALL_MP_BAR") ?? false;
+    L.endTable();
+  }
   const physic: NPCPhysic = { reloadAccel: 0, gAccel: 0, maxGSpeed: 0, walkSpeed: 0, runSpeed: 0, jumpSpeed: 0, dashJumpSpeed: 0, ignoreLineSpeed: false };
   if (L.beginTable("INIT_PHYSIC")) {
     const f = (k: string) => L.float(k) ?? 0;
@@ -552,7 +565,7 @@ export function readNPCScript(vm: LuaVM, env: LuaValue, file = ""): NPCScript | 
   let motionFile = "";
   if (L.beginTable("INIT_MOTION")) { motionFile = L.string("MOTION_FILE_NAME") ?? ""; L.endTable(); }
   return {
-    file, states, stateIds, stateTypes, commonFrameFunc, defaultAnimSpeed, physic, ai: readAI(L), unitScale, skyDie, motionFile,
+    file, states, stateIds, stateTypes, commonFrameFunc, defaultAnimSpeed, physic, ai: readAI(L), unitScale, skyDie, smallHpBar, drawSmallMpBar, motionFile,
     missingTables, unknownNext: [...unknown],
   };
 }

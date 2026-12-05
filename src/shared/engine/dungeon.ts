@@ -606,6 +606,8 @@ export interface StageUnit {
   npcID: number;
   enumName?: string;
   name: string;
+  /** the templet's NPC_CLASS_TYPE (NCT_BASIC 0 ...) */
+  classType: number;
   level: number;
   keyCode: number;
   active: boolean;
@@ -635,7 +637,7 @@ export interface StageUnit {
 /** What stageUnits needs from UnitManager. */
 export interface UnitLookup {
   npcMotion(id: number): { motionFileName: string; aniTexXET: string; changeTexXET: string; multiTexXET: string; addRotateDegree: Vec3; unitScale: number; renderType: number } | undefined;
-  npcs: Map<number, { templet: { name: string }; stat?: Parameters<typeof npcLevelStat>[0] }>;
+  npcs: Map<number, { templet: { name: string; classType?: number }; stat?: Parameters<typeof npcLevelStat>[0] }>;
   enumName(e: string, v: number): string | undefined;
 }
 
@@ -663,7 +665,7 @@ export function stageUnits(stage: StageData, lineMap: Parameters<typeof placeNPC
       if (!m?.motionFileName) continue;
       out.push({
         subStage: si, group: n.group, npcID: n.npcID, enumName: units.enumName("NPC_UNIT_ID", n.npcID),
-        name: units.npcs.get(n.npcID)?.templet.name ?? "", level: n.level, keyCode: n.keyCode, active: n.active,
+        name: units.npcs.get(n.npcID)?.templet.name ?? "", classType: units.npcs.get(n.npcID)?.templet.classType ?? 0, level: n.level, keyCode: n.keyCode, active: n.active,
         boss: n.hasBossGage || n.showBossName, rate: n.rate, startKey: key,
         motionFileName: m.motionFileName, aniTexXET: m.aniTexXET, changeTexXET: m.changeTexXET, multiTexXET: m.multiTexXET,
         renderType: m.renderType,

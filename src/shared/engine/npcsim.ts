@@ -218,6 +218,8 @@ export class NPCSim {
   damagedThisFrame = false;
   show = true;
   showGage = true;
+  /** m_bShowName (a state's SHOW_NAME sets it at state start) */
+  showName = true;
   /** SetAIEnable */
   aiEnabled = true;
   /** SetAddRotateDegree_LUA (m_AddRotateDegree, added to the render rotation) */
@@ -431,6 +433,7 @@ export class NPCSim {
     if (st.neverMove) { this.speed.x = this.speed.y = 0; }
     this.intervals = st.eventIntervals.map((iv) => ({ x: iv, y: iv, z: 0 }));
     this.rand(); // ARA_CHARACTER_BASE: the state's sound-set roll (rand() % 100 + 1)
+    if (st.showName !== undefined) this.showName = st.showName;
     if (st.dyingEndImmediate) { this.nowHP = 0; this.show = false; this.gameState = GUSI_DIE; }
     // hits: SetDamageDataFromLUA( "DAMAGE_DATA" ) (ENABLE / DISABLE_ATTACKBOX apply now), bHit
     this.damageData = st.damageData ? structuredClone(st.damageData) : defaultDamageData();

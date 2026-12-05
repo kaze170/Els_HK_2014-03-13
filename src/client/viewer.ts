@@ -44,14 +44,16 @@ import { WAY_OF_SWORD_STATE_NAMES, wayOfSwordGauge, type WayOfSwordConsts } from
 import { UIDialog, type DialogData } from "../shared/engine/uidialog.ts";
 import { ELSWORD_WOS_DLG, MY_GAGE_DLG, MyGageUI } from "../shared/engine/gageui.ts";
 import { SKILL_SLOT_DLG, SkillSlotUI, skillSlotPieces } from "../shared/engine/skillslotui.ts";
-import { attachUI, UIRenderer } from "../shared/render/ui.ts";
-import { drawDialogStrings } from "./uitext.ts";
+import { attachScreenQuads, attachUI, UIRenderer } from "../shared/render/ui.ts";
+import { drawTextRunsOnCanvas } from "./uitext.ts";
+import { dialogTextRuns, projectedTextRuns, type TextRun } from "../shared/engine/freetypefont.ts";
+import { SMALL_GAGE_TEXTURES } from "../shared/engine/smallgage.ts";
 import { attachRoot, attachWorld, clipTicks, combine, deform, loadModel, sampleLocal, skinMeshDrawOrder, type Model } from "../shared/render/model.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>("c");
 const hud = $<HTMLDivElement>("hud");
-const uiText = $<HTMLDivElement>("uitext");
+const uiText = $<HTMLCanvasElement>("uitext");
 const msg = $<HTMLDivElement>("msg");
 
 function fail(text: string): never {
@@ -315,6 +317,7 @@ function frame(now: number) {
   });
   let drawn = 0, particleCount = 0;
   let meshCount = 0;
+  let nameRuns: TextRun[] = [];
   if (esview) {
     const c = esview.pv.shaken(previewCamera(w / h, cam.center, cam.distance, cam.yaw, cam.pitch));
     ({ drawn, particles: particleCount, meshes: meshCount } = esview.pv.draw(pass, c));
@@ -330,6 +333,9 @@ function frame(now: number) {
     worldShakeDt = 0;
     const wc = { ...(shake ? shakenCamera(wc0, shake) : wc0), screen: [w, h] as const };
     ({ drawn, particles: particleCount } = drawWorld(pass, renderer, world.scene, wc));
+    // CX2GUNPC::RenderName (engine/smallgage.ts): the NPC names under the units (not while the dialogs are hidden, U)
+    if (world.npcs?.gage?.dialog.show) nameRuns = projectedTextRuns(world.npcs.npcNameTexts(wc.viewProj, [w, h], wc.eye));
+    if (world.npcs) world.npcs.camera = { eye: [...wc.eye], lookAt: [...wc.lookAt] };
   } else {
     const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
     renderer.drawScene(pass, items, vp);
@@ -379,7 +385,10 @@ function frame(now: number) {
   // the dialogs' strings (CKTDGUIStatic's UIStringData) over the canvas; the HUD moves below the gauge
   const gage = world?.npcs?.gage;
   const bar = world?.npcs?.skillSlot;
-  drawDialogStrings(uiText, [gage, bar].filter((x) => x && x.dialog.show).map((x) => x!.dialog.data), [canvas.clientWidth, canvas.clientHeight]);
+  const dialogs = [gage, bar].filter((x) => x && x.dialog.show).map((x) => x!.dialog.data);
+  uiText.style.width = `${canvas.clientWidth}px`;
+  uiText.style.height = `${canvas.clientHeight}px`;
+  drawTextRunsOnCanvas(uiText, [...nameRuns, ...dialogTextRuns(dialogs, [canvas.width, canvas.height])], canvas.width, canvas.height);
   hud.style.top = gage?.dialog.show ? `${Math.round(100 * canvas.clientHeight / 768) + 8}px` : "";
   if (world) {
     tlabel.textContent = `${worldTime.toFixed(1)}s`;
@@ -595,6 +604,11 @@ async function loadWorld(id: number, dungeon?: NonNullable<typeof world>["dungeo
                 const ui = new UIRenderer(renderer, (n) => loadTexture(n));
                 await ui.preload(bar ? [d, bar.dialog.data] : [d]);
                 attachUI(scene, ui, () => (bar ? [gage.dialog.data, bar.dialog.data] : [gage.dialog.data]));
+                // the NPCs' small gauges (engine/smallgage.ts), before the dialogs (DIALOG_SHOW_TOGGLE hides the names, not these)
+                const sg = new UIRenderer(renderer, (n) => loadTexture(n));
+                await sg.preloadTextures(SMALL_GAGE_TEXTURES);
+                const sim = npcs;
+                attachScreenQuads(scene, sg, (c, screen) => sim.smallGageQuads(c.viewProj, screen));
               }
             } catch (e) {
               console.warn("gauge unavailable", e);

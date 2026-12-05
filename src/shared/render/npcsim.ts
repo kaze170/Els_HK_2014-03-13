@@ -36,6 +36,8 @@
  */
 import { userGageData, type MyGageUI } from "../engine/gageui.ts";
 import { userSkillSlotUnit, type SkillSlotUI } from "../engine/skillslotui.ts";
+import { NPC_NAME_CAMERA_DISTANCE, npcHasSmallGage, npcNameColor, npcNameText, SMALL_MP_BAR_TEXTURE, SmallGageUI, smallGageVisible, smallHpTexture, type ProjectedText } from "../engine/smallgage.ts";
+import type { UIQuad } from "../engine/uidialog.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
@@ -88,6 +90,12 @@ export interface StageSimUnit {
   removed?: boolean;
   /** the unit as the flow's clear check sees it */
   flowNPC: FlowNPC;
+  /** CX2SmallGageUI (NCT_BASIC / NCT_THING_HOUSE NPCs, engine/smallgage.ts) */
+  smallGage?: SmallGageUI;
+  /** m_bShowSmallGageAndName (UpdateVisibilitySmallGageAndName, every frame) */
+  showSmallGageAndName?: boolean;
+  /** InitNameColor's colours (set when the user is put in; white / none before) */
+  nameColor: { color: number; outline: number };
 }
 
 /** The user unit in the stage: its sim, scene unit (motion + equipment) and boxes. */
@@ -287,8 +295,16 @@ export class StageNPCSim {
       get monster() { return sim.team !== (self2.user?.sim.team ?? 0); },
       get dead() { return sim.nowHP <= 0 || sim.gameState === GUSI_DIE; },
     };
+    // CX2GameUnit::InitComponent: CreateGageUI, SetSmallGage (team: TN_RED with the user, else the monsters' yellow), DRAW_SMALL_MP_BAR
+    let smallGage: SmallGageUI | undefined;
+    if (npcHasSmallGage(u.classType)) {
+      smallGage = new SmallGageUI();
+      smallGage.hpTexture = smallHpTexture(script.smallHpBar, sim.team === 0 ? "red" : "monster");
+      if (script.drawSmallMpBar) smallGage.mpTexture = SMALL_MP_BAR_TEXTURE;
+    }
     su = {
-      flowNPC,
+      flowNPC, smallGage,
+      nameColor: this.user ? npcNameColor(u.level, this.user.sim.level) : { color: 0xffffffff, outline: 0 },
       placed, sim, pose, boxes, addRotate: [u.rotateDegree[0] - u.dirDegree[0], u.rotateDegree[1] - u.dirDegree[1], u.rotateDegree[2] - u.dirDegree[2]],
       hitTarget: {
         get team() { return sim.team; },
@@ -446,6 +462,8 @@ export class StageNPCSim {
     });
     this.user = su;
     this.placeUser();
+    // CX2Game's InitNameColor( GetMyUnit()->GetUnitLevel() )
+    for (const x of this.units) x.nameColor = npcNameColor(x.placed.unit.level, sim.level);
     return su;
   }
 
@@ -507,6 +525,9 @@ export class StageNPCSim {
         if (!this.inGame(su) || su.sim.gameState === GUSI_DIE) continue;
         try { su.sim.step(NPC_SIM_STEP); } catch (e) { su.error = String(e); }
         this.place(su);
+        // CX2GameUnit::OnFrameMove's end: UpdateVisibilitySmallGageAndName, the gauge's SetShow / OnFrameMove
+        su.showSmallGageAndName = this.smallGageVisible(su);
+        if (su.smallGage) { su.smallGage.show = su.showSmallGageAndName; su.smallGage.frameMove(NPC_SIM_STEP); }
       }
       // CX2GageManager: the user's gauge (CX2MyGageUI::OnFrameMove)
       if (this.gage && this._skillSlot && !this.gage.onWayOfSwordStateUpdated) this.linkSkillSlot();
@@ -524,6 +545,51 @@ export class StageNPCSim {
     }
     for (const su of this.units) this.place(su);
     this.placeUser();
+  }
+
+  // --- small gauges / names (engine/smallgage.ts) ---------------------------------
+
+  /** the game camera (UpdateVisibilitySmallGageAndName's in-front check; undefined: passes) */
+  camera?: { eye: Vec3; lookAt: Vec3 };
+  /** CX2Game::m_sbRenderNPCName */
+  renderNPCName = true;
+
+  private smallGageVisible(su: StageSimUnit): boolean {
+    const s = su.sim, u = this.user;
+    const my = !!u && !u.error;
+    return smallGageVisible({
+      showObject: s.show, myUnit: false, nowHp: s.nowHP, colorAlpha: s.alpha, pos: s.pos,
+      myUser: my, focusPos: my ? u!.sim.pos : undefined, camera: this.camera,
+    });
+  }
+
+  /** the units CX2Game's render loop visits (in the game, not GUSI_DIE) */
+  private renderedUnits(): StageSimUnit[] {
+    return this.units.filter((u) => this.inGame(u) && u.sim.gameState !== GUSI_DIE);
+  }
+
+  /** this frame's small gauge faces (RenderGageUI for every unit, in unit order) */
+  smallGageQuads(viewProj: ArrayLike<number>, screen: readonly [number, number]): UIQuad[] {
+    const out: UIQuad[] = [];
+    for (const u of this.renderedUnits()) {
+      if (!u.smallGage) continue;
+      const s = u.sim;
+      out.push(...u.smallGage.render({ pos: s.pos, nowHp: s.nowHP, maxHp: s.maxHP, nowMp: s.nowMP, maxMp: s.maxMP, npc: true }, viewProj, screen));
+    }
+    return out;
+  }
+
+  /** this frame's NPC names (CX2GUNPC::RenderName for NPCs nearer than 4800 to the camera `eye`) */
+  npcNameTexts(viewProj: ArrayLike<number>, screen: readonly [number, number], eye: Vec3): ProjectedText[] {
+    const out: ProjectedText[] = [];
+    if (!this.renderNPCName) return out;
+    for (const u of this.renderedUnits()) {
+      const s = u.sim;
+      if (Math.hypot(s.pos[0] - eye[0], s.pos[1] - eye[1], s.pos[2] - eye[2]) >= NPC_NAME_CAMERA_DISTANCE) continue;
+      const t = npcNameText({ name: u.placed.unit.name, pos: s.pos, ...u.nameColor, shown: s.show && s.showName && !!u.showSmallGageAndName }, viewProj, screen);
+      if (t) out.push(t);
+    }
+    return out;
   }
 
   // --- hits -------------------------------------------------------------------

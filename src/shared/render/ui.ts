@@ -53,6 +53,12 @@ export class UIRenderer {
       // the atlas: textures code sets at run time (skill icons) — the names are case-insensitive
       for (const k of Object.keys(d.atlas)) if (!names.has(k)) names.set(k, k);
     }
+    await this.preloadTextures([...names.values()]);
+  }
+
+  /** load textures by name (case-insensitive) */
+  async preloadTextures(files: readonly string[]): Promise<void> {
+    const names = new Map(files.map((n) => [n.toUpperCase(), n] as const));
     await Promise.all([...names].filter(([k]) => !this.textures.has(k)).map(async ([k, n]) => {
       let g: GPUTexture | undefined;
       try {
@@ -71,13 +77,16 @@ export class UIRenderer {
   entries(pass: GPURenderPassEncoder, dialogs: DialogData[], screen: readonly [number, number] = [UI_WIDTH, UI_HEIGHT]): DrawEntry[] {
     const scale: [number, number] = [screen[0] / UI_WIDTH, screen[1] / UI_HEIGHT];
     const order = dialogs.map((d, i) => [d, i] as const).sort((a, b) => a[0].layer - b[0].layer || a[1] - b[1]);
-    const groups: { srcBlend: number; destBlend: number; batches: ParticleBatch[] }[] = [];
-    for (const [d] of order) {
-      for (const q of dialogQuads(d, scale)) {
-        groups.push({ srcBlend: q.srcBlend, destBlend: q.destBlend, batches: [{ texture: q.file, vertices: quadVertices(q), count: 1, drawCount: Math.max(0, q.drawCount) }] });
-      }
-    }
-    const prepared = this.quads.prepareQuads(groups, screenViewProj(screen), (n) => this.textures.get(n.toUpperCase()));
+    return this.quadEntries(pass, order.flatMap(([d]) => dialogQuads(d, scale)), screen);
+  }
+
+  /**
+   * Entries for screen quads in order (one prepare per renderer and frame: the vertices share one
+   * buffer). A quad with file "" is untextured (no texture bound: reads as white).
+   */
+  quadEntries(pass: GPURenderPassEncoder, quads: UIQuad[], screen: readonly [number, number] = [UI_WIDTH, UI_HEIGHT]): DrawEntry[] {
+    const groups = quads.map((q) => ({ srcBlend: q.srcBlend, destBlend: q.destBlend, batches: [{ texture: q.file, vertices: quadVertices(q), count: 1, drawCount: Math.max(0, q.drawCount) }] as ParticleBatch[] }));
+    const prepared = this.quads.prepareQuads(groups, screenViewProj(screen), (n) => (n ? this.textures.get(n.toUpperCase()) : this.r.white));
     return prepared.map((d) => ({ layer: 0, forceLayer: false, alpha: true, hint: [0, 0, 0] as [number, number, number], dist: 0, draw: () => this.quads.drawQuads(pass, d) }));
   }
 
@@ -85,6 +94,20 @@ export class UIRenderer {
     this.quads.destroy();
     for (const g of this.owned) g.destroy();
   }
+}
+
+/**
+ * draw `quads( camera )` over the scene before the dialogs (CX2Game::OnFrameRender's RenderGageUI
+ * loop runs before FrontUIRender): the units' small gauges (engine/smallgage.ts). `ui` must be a
+ * renderer of its own.
+ */
+export function attachScreenQuads(scene: WorldScene, ui: UIRenderer, quads: (cam: WorldCamera, screen: readonly [number, number]) => UIQuad[]): void {
+  (scene.ui ??= []).unshift((pass: GPURenderPassEncoder, cam: WorldCamera) => {
+    const screen = cam.screen ?? [UI_WIDTH, UI_HEIGHT];
+    return ui.quadEntries(pass, quads(cam, screen), screen);
+  });
+  const destroy = scene.destroy.bind(scene);
+  scene.destroy = () => { ui.destroy(); destroy(); };
 }
 
 /** draw `dialogs()` over the scene (FrontUIRender's dialog pass, WorldScene.ui) */

@@ -1,91 +1,67 @@
 /**
- * The dialogs' strings (CKTDGUIStatic's UIStringData: the gauge's MP numbers, level and name, hyper
- * mode time; the skill slots' keys and cool times) as positioned spans over the canvas. The fonts
- * are the HK client's (CONFIG_HK_SERVICE.LUA: CreateNewUIUKFont "DFPPOP1W7U-B5" weight 600 with an
- * outline), loaded from DFT_P7U.TTF. A string's FONT_INDEX is a UK font (USE_UK_FONT, the default:
- * XUF_DODUM_11_NORMAL 13 px, _13_SEMIBOLD 15, _15_BOLD 17, _20_BOLD 23, HEADLINE_30 33, the mapped
- * 11 / 15 13 and 17) or, with USE_UK_FONT false, a UI font (MapUIFontToUKFont: 0 -> 17 px, 1 -> 13 px).
- * Colours multiply by the dialog's and the control's (CKTDGUIStatic::OnFrameRender).
- * FONT_STYLE: FS_SHADOW 1, FS_SHELL 2 (outline); SORT_FLAG: DT_LEFT 0, DT_CENTER 1, DT_RIGHT 2.
- * "#CRRGGBB" in a message switches the colour (CKTDGFontManager's colour codes).
+ * The game's text over the canvas: the dialogs' strings (CKTDGUIStatic's UIStringData: the gauge's
+ * MP numbers, level and name, hyper mode time; the skill slots' keys and cool times) and the NPC
+ * names (CX2GUNPC::RenderName, engine/smallgage.ts), drawn by the client's own FreeType text
+ * renderer on the CPU (engine/freetypefont.ts: CKTDGFreeTypeFont's glyph cells, outlines and pen
+ * steps) — the HK fonts DFT_P7.TTC ("DFPPOP1W7U-B5") with msjhbd.ttf ("JhengHeiBold") for missing
+ * characters, fetched from /asset/. Each line is rendered once into a cached sprite and drawn
+ * onto a 2D canvas the size of the WebGPU canvas's backing store (the UI's resolution scale is
+ * its height / 768). Names are drawn first (CX2Game's render loop runs before FrontUIRender).
  */
-import type { DialogData, RGBA } from "../shared/engine/uidialog.ts";
+import { TrueTypeFont } from "../shared/formats/ttf.ts";
+import { HK_MAIN_FONT_FILE, HK_SUB_FONT_FILE, renderTextLine, textRunLines, UKFontSet, type TextRun } from "../shared/engine/freetypefont.ts";
 
-const UK_FONT_SIZE: Record<number, number> = { 0: 13, 1: 15, 2: 17, 3: 23, 4: 33, 6: 13, 7: 17 };
-const UI_FONT_SIZE: Record<number, number> = { 0: 17, 1: 13 };
-const FONT_FAMILY = "DFPPOP1W7U-B5";
-let fontRequested = false;
+let faces: TrueTypeFont[] | undefined;
+let loading = false;
+let fonts: UKFontSet | undefined;
+let fontsHeight = 0;
+const sprites = new Map<string, HTMLCanvasElement | OffscreenCanvas>();
 
-function loadFont(): void {
-  if (fontRequested || typeof FontFace === "undefined") return;
-  fontRequested = true;
-  fetch("/asset/DFT_P7U.TTF").then((r) => (r.ok ? r.arrayBuffer() : undefined)).then(async (b) => {
-    if (!b) return;
-    const f = new FontFace(FONT_FAMILY, b, { weight: "100 900" });
-    await f.load();
-    document.fonts.add(f);
+function loadFonts(): void {
+  if (loading) return;
+  loading = true;
+  const get = (n: string) => fetch(`/asset/${n}`).then((r) => (r.ok ? r.arrayBuffer() : undefined)).then((b) => (b ? new TrueTypeFont(new Uint8Array(b)) : undefined));
+  // the main face first (it covers the UI's text); the sub face when it arrives
+  get(HK_MAIN_FONT_FILE).then((main) => {
+    if (!main) return;
+    faces = [main];
+    fonts = undefined;
+    return get(HK_SUB_FONT_FILE).then((sub) => { if (sub) { faces = [main, sub]; fonts = undefined; sprites.clear(); } });
   }).catch((e) => console.warn("UI font unavailable", e));
 }
 
-const css = (c: RGBA) => `rgba(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)},${c[3]})`;
-const mul = (a: RGBA, b: RGBA, c: RGBA): RGBA => [a[0] * b[0] * c[0], a[1] * b[1] * c[1], a[2] * b[2] * c[2], a[3] * b[3] * c[3]];
-
-/** "#CFF0000abc" → [["#FF0000", "abc"]] (text before a code keeps the string's colour) */
-function colourRuns(msg: string, base: string): [string, string][] {
-  const out: [string, string][] = [];
-  const re = /#C([0-9A-Fa-f]{6})/g;
-  let last = 0, colour = base, m: RegExpExecArray | null;
-  while ((m = re.exec(msg))) {
-    if (m.index > last) out.push([colour, msg.slice(last, m.index)]);
-    colour = `#${m[1]}`;
-    last = m.index + m[0].length;
-  }
-  if (last < msg.length) out.push([colour, msg.slice(last)]);
-  return out;
+function sprite(key: string, make: () => { width: number; height: number; data: Uint8Array }): HTMLCanvasElement | OffscreenCanvas {
+  let s = sprites.get(key);
+  if (s) { sprites.delete(key); sprites.set(key, s); return s; }
+  const img = make();
+  s = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(img.width, img.height) : Object.assign(document.createElement("canvas"), { width: img.width, height: img.height });
+  const c = s.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+  c.putImageData(new ImageData(new Uint8ClampedArray(img.data), img.width, img.height), 0, 0);
+  sprites.set(key, s);
+  if (sprites.size > 400) sprites.delete(sprites.keys().next().value!);
+  return s;
 }
 
 let lastKey = "";
 
-/** rebuild `el`'s spans when the shown strings change */
-export function drawDialogStrings(el: HTMLElement, dialogs: DialogData[], size: readonly [number, number]): void {
-  const sx = size[0] / 1024, sy = size[1] / 768;
-  const items: { x: number; y: number; sort: number; px: number; style: number; color: string; outline: string; msg: string }[] = [];
-  for (const d of dialogs) {
-    if (!d.show) continue;
-    for (const c of d.controls) {
-      if (!c.show) continue;
-      for (const s of c.strings) {
-        if (!s.msg) continue;
-        items.push({
-          x: (s.pos.x + d.pos.x + c.offsetPos.x) * sx, y: (s.pos.y + d.pos.y + c.offsetPos.y) * sy, sort: s.sortFlag,
-          px: (((s.useUkFont ?? true) ? UK_FONT_SIZE[s.fontIndex] : UI_FONT_SIZE[s.fontIndex]) ?? 13) * sy, style: s.fontStyle,
-          color: css(mul(s.color, d.color, c.color)), outline: css(mul(s.outlineColor, d.color, c.color)), msg: s.msg,
-        });
-      }
-    }
-  }
-  const key = JSON.stringify(items);
+/** draw `runs` (screen pixels of a `width` x `height` target) on `canvas`, resized to match */
+export function drawTextRunsOnCanvas(canvas: HTMLCanvasElement, runs: readonly TextRun[], width: number, height: number): void {
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; lastKey = ""; }
+  if (runs.length) loadFonts();
+  if (faces && (!fonts || fontsHeight !== height)) { fonts = new UKFontSet(faces, height / 768); fontsHeight = height; sprites.clear(); lastKey = ""; }
+  const key = fonts ? JSON.stringify(runs) : "";
   if (key === lastKey) return;
   lastKey = key;
-  if (items.length) loadFont();
-  el.replaceChildren(...items.map((it) => {
-    const span = document.createElement("span");
-    span.style.left = `${it.x}px`;
-    span.style.top = `${it.y}px`;
-    span.style.fontSize = `${it.px}px`;
-    span.style.fontWeight = "600";
-    if (it.sort === 1) span.style.transform = "translateX(-50%)";
-    else if (it.sort === 2) span.style.transform = "translateX(-100%)";
-    const o = it.outline;
-    if (it.style === 2) span.style.textShadow = `-1px 0 ${o}, 1px 0 ${o}, 0 -1px ${o}, 0 1px ${o}, -1px -1px ${o}, 1px 1px ${o}, -1px 1px ${o}, 1px -1px ${o}`;
-    else if (it.style === 1) span.style.textShadow = `1px 1px ${o}`;
-    for (const [colour, text] of colourRuns(it.msg, it.color)) {
-      const r = document.createElement("span");
-      r.style.position = "static";
-      r.style.color = colour;
-      r.textContent = text;
-      span.append(r);
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, width, height);
+  if (!fonts) return;
+  for (const r of runs) {
+    const f = fonts.font(r.fontIndex);
+    if (!f) continue;
+    for (const l of textRunLines(r, f)) {
+      if (!l.text) continue;
+      const s = sprite(`${r.fontIndex}|${r.color}|${r.outline}|${l.text}`, () => renderTextLine(f, l.text, r.color, r.outline));
+      ctx.drawImage(s, l.left, l.top);
     }
-    return span;
-  }));
+  }
 }

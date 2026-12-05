@@ -950,12 +950,11 @@ The player's gauge: CX2MyGageUI / CX2ElswordMyGageUI (X2GageUI.cpp) on the KTDGU
   bar + normal icon; full shows bar + EL_EFFECT with Flicker(0.4, 1, 0.1) + the full icon, and
   plays elswrod_vitality / demolition_UI_01..03 at the full icon's centre (over UI, resolution
   converted). UIFrameMoveElswordWSP crops the bar (and the effect strip) to wsp / threshold.
-- **Text:** the viewer draws the statics' strings as spans over the canvas (`client/uitext.ts`).
-  The font is DFT_P7U.TTF ("DFPPOP1W7U-B5"). A string's FONT_INDEX is a UK font (USE_UK_FONT,
-  default true; CONFIG_HK_SERVICE.LUA: 0 → 13 px, 1 → 15, 2 → 17, 3 → 23, 4 → 33); with
-  USE_UK_FONT false it is a UI font (MapUIFontToUKFont: 0 → 17 px, 1 → 13 px). Colours multiply by
-  the dialog and control colours. FS_SHELL is an outline, SORT_FLAG is the alignment, and
-  `#CRRGGBB` codes colour runs. gpusnap does not draw text.
+- **Text:** the statics' strings go through the FreeType text path below (`client/uitext.ts` in
+  the viewer, the snapshot's pixels in gpusnap). A string's FONT_INDEX is a UK font (USE_UK_FONT,
+  default true); with USE_UK_FONT false it is a UI font mapped by MapUIFontToUKFont. Colours
+  multiply by the dialog and control colours. FS_SHELL is an outline, SORT_FLAG is the alignment,
+  and `#CRRGGBB` codes colour runs.
 - **Preview:** the viewer shows the gauge in 副本 with the user unit (U hides the UI and the WSP
   particles). gpusnap takes `--gage` and prints the shown pictures, strings and created sequences.
 
@@ -995,6 +994,53 @@ m_pDLGSkillSlot) and the code that edits it.
   through `client/uitext.ts`. gpusnap `--gage` adds it and prints the icons, cool strings,
   fades, glows and recharges.
 
+### FreeType text (`formats/ttf.ts`, `engine/freetypefont.ts`, `client/uitext.ts`)
+
+The HK client is built with USE_FREE_TYPE + USE_FREE_TYPE_SUB_FONT: CKTDGFreeTypeFont renders
+glyphs with FreeType into cache textures. This port does the same on the CPU so text looks the
+same in the browser and in gpusnap.
+
+- **Fonts:** CONFIG_HK_SERVICE.LUA installs DFT_P7.TTC ("DFPPOP1W7U-B5"; face 0 of the TTC, which
+  has the CJK glyphs that DFT_P7U.TTF lacks) and msjhbd.ttf ("JhengHeiBold", the sub font used for
+  characters the main face lacks). Its UK fonts at 600 weight are 0 → 13 px, 1 → 15, 2 → 17,
+  3 → 23, 4 → 33 with a 1 px outline, and 6 → 13, 7 → 17 without; MapUIFontToUKFont maps UI font
+  0 → 7 and 1 → 6 (`HK_UK_FONTS`, `HK_UI_FONT_TO_UK`).
+- **`ttf.ts`:** a TrueType reader (TTC face 0, cmap 4 / 12, simple and composite glyf, hmtx) and a
+  non-zero-winding scanline rasterizer with coverage antialiasing.
+- **Cells:** FT_Set_Char_Size( size << 6 ) at 72 dpi, so px = size × the resolution scale (height /
+  768). A cell is `cacheSize` = size + 2 + 2 × outline square: padding x = max( bearing x, 0 ),
+  padding y = ascender − bearing y, the glyph offset by the outline. The outline glyph is
+  FT_Bitmap_Embolden( outline << 7 ) (`emboldenBitmap`). Its width is max( advance + 2 × outline,
+  the emboldened width ).
+- **OutTextXY / OutTextMultiline:** the outline pass for every line, then the text pass. The pen
+  advances by the cell width − 2 (− 1 without an outline). GetLeftPos centres on (int)( width / 2 )
+  and right-aligns at −width + size. Lines are cacheSize − 1 apart. FS_NONE / FS_SHADOW make the
+  outline transparent.
+- **Viewer:** `client/uitext.ts` renders each line once into a cached sprite and draws the sprites
+  on a 2D canvas over the WebGPU canvas, at the backing store's size.
+- **gpusnap:** with `--gage`, the names and the dialogs' strings are blended into the read-back
+  pixels.
+
+### NPC small gauges and names (`engine/smallgage.ts`)
+
+CX2SmallGageUI (CX2GameUnit::CreateGageUI) and CX2GUNPC::RenderName.
+
+- **Who:** NCT_BASIC and NCT_THING_HOUSE NPCs. The script's INIT_COMPONENT SMALL_HP_BAR_YELLOW /
+  _RED / _BLUE picks the HP texture by team (red with the user's team, the monsters' yellow).
+  DRAW_SMALL_MP_BAR adds the MP bar (Small_HP_bar_Blue.TGA).
+- **Visibility:** UpdateVisibilitySmallGageAndName runs every frame. The unit must be shown, alive
+  and at alpha > 0.5; the user must exist; the unit must be within 1000 of the focus unit and not
+  behind the camera. The gauge's alpha moves 400 / s toward 255 or 0.
+- **DrawSmallGage:** the unit's position − 7 is projected, then offset x − 25, y + 28: a black
+  50 × 7 back, then the HP texture at ( 48 × hp / max ) × 5. The MP bar is 5 px lower, and while
+  the MP is full its alpha blinks down 0.03 a frame. Sizes scale with the resolution.
+- **Names:** the state's SHOW_NAME (and the gauge's visibility), not dying, and the camera within
+  4800. The name is projected at position − 80 and culled outside 0..1 depth, then drawn in UK
+  font 2 (17 px), FS_SHELL, centred. InitNameColor colours it by the level difference: black over
+  +8, red over +2, orange over −4, green over −10, gray below.
+- **Order:** the gauges are screen quads drawn before the dialogs, and the names are drawn before
+  the dialogs' strings. The viewer's U hides the names with the dialogs.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -1024,6 +1070,7 @@ m_pDLGSkillSlot) and the code that edits it.
 | Hit / crit rolls | `CX2AdditionalStatByBuff` / `CX2DamageManager` / `CX2GUNPC` / `CX2GUUser::DamageReact` / `KTDGCamera` source, SocketOptionForm.lua | socketFormula matches CalculateFinalCritical / Evade / AnitEvadePercent run on the client's Lua state at 18 sample points to 1e-6 (finalCriticalPercent(100, 10) = 0.043478). The basic stats, the update formulas, the miss / critical conditions, the multiplier rules and the NO_MISS / HP_PERCENT_UP bypasses are tested with forced table indices. A miss joins the hit list without DamageReact. A Bee's CRITICAL_RATE 2 hit does ×1.5. In dungeon 32200 at Lv10 with percent critical 1000 and evade 100000, Elsword's combo lands 7 crits in 9 s (red numbers, CRITICAL burst, Critical_Hit.wav, camera crash) and 1 of the bees' 5 hits misses (「閃啊」) (`test/engine/combatstat.test.ts`) |
 | Player character | `CX2GUUser` / `CX2GUElsword_SwordMan` source, Item.kim | Elsword_SwordMan.lua: INIT_PHYSIC / unit size and the 58 tables parse with no missing table; every ANIM_NAME is a clip of Motion_Elsword_SwordMan.x. Input edges / holds / double presses; walk speed, dash at RUN_SPEED, standing jump (WAIT → JUMP_UP → DOWN → LANDING), landing on and dropping through a platform; tapped Z chains Z1..Z4 (held Z swings once), X1..X3, DASH_COMBO_Z1 / Z2, DASH_JUMP → DJ_Z1..Z3 → DASH_JUMP_LANDING; ATTACK_TIME runs DamageCheck with the state's DAMAGE_DATA; SMALL / BIG / DOWN (invincible) / FLY reactions with GetFinalDamage; death, fade and revive; equipment 1–7 match Item.kim (UT_SKIN / UT_ATTACH_ANIM on Dummy1_Rhand); boxes remapped from Motion_Elsword.x (Face / Upbody / Lowbody, Lfoot / Rfoot) and the sword's ATTACK_LINE posed at the right hand (`test/engine/usersim.test.ts`) |
 | Skill slot bar | `CKTDGUISlot` / `CX2UISkillTreeNew` / `CX2Game::UpdateSkillCoolTime` / `UpdateElswordSkillSlotEffect` source | DLG_GAME_SKILL_SLOT_NEW.lua builds 23 controls (8 slots) with no script error. The icons and LV.1 pieces, the 45 × 45 slot boxes, the locked B row, the fades / ceil cool times / MP-short fades, the recharge effect and sound, and the vigor / destruction glow follow the source (`test/engine/skillslotui.test.ts`). gpusnap `--gage` shows the blue glow on D / C in vigor and the red glow on A / S in destruction |
+| NPC small gauges / names | `CX2SmallGageUI` / `CX2GUNPC::RenderName` / `InitNameColor` / `CKTDGFreeTypeFont` source | 1847 NPC scripts read: SMALL_HP_BAR yellow 1403, blue 64, red 3; 107 draw the MP bar. The visibility rules, alpha fade, bar layout, MP blink, name bands and the FreeType cell / outline / pen metrics follow the source (`test/engine/smallgage.test.ts`). gpusnap `--gage` on dungeon 32200 shows the hit Bees' yellow bars and orange 「巨蜂」 names (Lv10 against Lv10) and the gauge's text in DFT_P7.TTC |
 | Gauge UI | `CKTDGUIControl` / `CKTDGUIStatic` / `CX2MyGageUI` / `CX2ElswordMyGageUI` source | DLG_PVP_Game_My_State_NEW.lua + DLG_Elsword_WayOfSword.lua build 15 controls and 30 pictures over 6 textures with no script error, and the points and TET pieces match the scripts. HP / MP / soul crops, the MP guide marks, the orbs and their sparkles, the red hyper time, the 劍之道 state pictures / crop / flicker and the full-state particles follow the source (`test/engine/gageui.test.ts`) |
 | GPU | CPU reference deform and rasterizer | Silhouette match (`test/render/gpu.test.ts`) |
 
@@ -1067,8 +1114,10 @@ Oracle notes (Unicorn, 32-bit):
   flares: these are loaded but not drawn. No frustum culling.
 - **Gauge UI:** buff icons, the boss / other units' gauges, party members, the party leader's
   party check, CrashMyStateGageUI's shake, the right-click menu and other classes' portraits /
-  gauges are not ported. HyperBallTick's BlackHole / LookPoint are ignored, and gpusnap draws no
-  text.
+  gauges are not ported. HyperBallTick's BlackHole / LookPoint are ignored.
+- **Small gauges / names:** the buff icons on the gauge, other users' gauges (PvP MP bars, guild /
+  title names), boss gauges (CX2BossGageUI) and the font's bold / italic / underline flags are not
+  ported. Text has no kerning (the client uses none either).
 - **Skill slot bar:** slot B (the expansion item, SKILL_SLOT_UI_TYPE_B and the A / B swap), the
   mouse (drag, right-click, glow, guide descriptions), other classes' icon swaps and resource
   checks, the hyper skill's El essence check, and entangle / silence fades (the user sim has no
