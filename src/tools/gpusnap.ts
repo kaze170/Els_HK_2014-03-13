@@ -374,6 +374,15 @@ async function snapWorld(which: string): Promise<void> {
       if (sim.rollCounts.critical || sim.rollCounts.miss) console.log(`  npcsim rolls: ${sim.rollCounts.critical} critical, ${sim.rollCounts.miss} miss${sim.unitSounds.length ? `; sounds ${sim.unitSounds.length} x ${[...new Set(sim.unitSounds)].join(", ")}` : ""}`);
       // UpDownCrashCamera moves the camera on the frames its time gap runs out (every 0.05 s)
       if (shakenFrames) console.log(`  npcsim camera shake: ${shakenFrames} frames moved; last frame eye ${shake.eye.map((v) => v.toFixed(1)).join(",")}`);
+      // CX2ComboManager: combos, interjections and the delayed combo score
+      const combo = sim.user?.sim.combo;
+      if (combo && combo.events.length) {
+        const ends = combo.events.filter((e) => e.kind === "end");
+        console.log(`  combo: ${combo.events.filter((e) => e.kind === "combo").length} hits, max ${combo.maxCombo}, now ${combo.comboNum} (combo damage ${combo.comboDamage}, score ${combo.comboScore}); finished ${JSON.stringify(combo.comboCounts)}, score full ${combo.comboScoreFull}, game score ${combo.gameScore.score}`);
+        const ij = combo.events.filter((e) => e.kind === "interjection");
+        if (ij.length) console.log(`  combo interjections: ${ij.map((e) => `${e.time.toFixed(2)} ${e.name} (${e.comboDamage})`).join(", ")}`);
+        if (ends.length) console.log(`  combo ends: ${ends.map((e) => `${e.time.toFixed(2)} x${e.comboNum}`).join(", ")}`);
+      }
       if (se) for (const [id, f] of se.fx.picChars.fonts) if (f.log.length) console.log(`  pic chars ${id}: ${f.log.map((l) => `${l.time.toFixed(2)} "${l.text}"`).join(", ")}`);
       if (sim.flow) {
         const { describeEvent } = await import("../shared/engine/dungeonflow.ts");
@@ -403,7 +412,7 @@ async function snapWorld(which: string): Promise<void> {
   const orbit = dungeonInfo && !opt("--eye") ? stageCameraOrbit(units, w / h) : undefined;
   if (orbit && followAt) { orbit.center = followAt; orbit.distance = Number(opt("--distance") ?? 700); orbit.pitch = 0.12; }
   const cam0 = orbit ? orbitWorldCamera(world, w / h, orbit.center, orbit.distance, orbit.yaw, orbit.pitch) : worldCamera(world, w / h, { start: opt("--start") ? Number(opt("--start")) : undefined, eye: v3(opt("--eye")), lookAt: v3(opt("--at")), distance: opt("--distance") ? Number(opt("--distance")) : undefined });
-  const cam = shakenCamera(cam0, shake);
+  const cam = { ...shakenCamera(cam0, shake), screen: [w, h] as const };
   let drawn = 0, nParticles = 0;
   const px = await renderOffscreen(device, w, h, "rgba8unorm", (pass) => { ({ drawn, particles: nParticles } = drawWorld(pass, r, scene, cam)); });
   const out = opt("--out") ?? `${data.dataFileName.replace(/\.[^.]+$/, "")}.gpu.png`;

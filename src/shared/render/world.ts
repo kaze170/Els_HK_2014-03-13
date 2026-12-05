@@ -24,12 +24,16 @@ import { fogConstants, type CullMode, type GpuModel, type RenderParam, type Rend
 import { compose, lookAtLH, mul, perspectiveFovLH, rotationYawPitchRoll, transformPoint, type Mat4, type Vec3 } from "./math.ts";
 import { attachRoot, attachWorld, clipTicks, combine, sampleLocal, skinMeshDrawOrder, type Model } from "./model.ts";
 import type { ParticleSystemId, ParticleSystems } from "../engine/particles.ts";
-import { buildParticleBatches, defaultRand, ParticleEngine, WorldParticleObject, type Rand } from "../engine/particlesim.ts";
+import { buildParticleBatches, buildScreenParticleBatches, defaultRand, ParticleEngine, screenViewProj, UI_HEIGHT, UI_WIDTH, WorldParticleObject, type Rand } from "../engine/particlesim.ts";
 import { ParticleType, type ParticleSequence } from "../formats/particle.ts";
 import { ParticleMeshDrawer, particleMeshKey, ParticleRenderer, type ParticleMeshAsset } from "./particles.ts";
 import type { XetFile } from "../formats/xet.ts";
 
-export interface WorldCamera { eye: Vec3; lookAt: Vec3; view: Mat4; proj: Mat4; viewProj: Mat4; fovy: number; near: number; far: number }
+export interface WorldCamera {
+  eye: Vec3; lookAt: Vec3; view: Mat4; proj: Mat4; viewProj: Mat4; fovy: number; near: number; far: number;
+  /** the viewport in pixels for PT_2D_PLANE particles (default the UI's 1024 x 768) */
+  screen?: readonly [number, number];
+}
 
 interface SceneItem {
   kind: "mesh" | "skin" | "sky";
@@ -77,6 +81,8 @@ export interface WorldParticles {
   engine: ParticleEngine;
   objects: WorldParticleObject[];
   renderer: ParticleRenderer;
+  /** PT_2D_PLANE sequences (screen pixels): a second renderer with its own view-projection, made on first use */
+  screenRenderer?: ParticleRenderer;
   /** loaded particle textures by upper-case name (undefined = missing) */
   textures: Map<string, GPUTexture | undefined>;
   /** PT_MESH / PT_SKINMESH resources by particleMeshKey */
@@ -315,6 +321,7 @@ export async function buildWorldScene(r: XRenderer, world: World, loadModel: Mod
     update(t) { for (const it of items) it.update(t); },
     destroy() {
       particles?.renderer.destroy();
+      particles?.screenRenderer?.destroy();
       particles?.meshes.destroy();
       for (const it of items) for (const p of it.parts) r.destroy(p.g);
       for (const p of models.values()) void p.then((b) => b && r.destroy(b.g));
@@ -513,6 +520,18 @@ export function particleDrawEntries(pass: GPURenderPassEncoder, wp: WorldParticl
       dist: Math.hypot(p[0] - cam.eye[0], p[1] - cam.eye[1], p[2] - cam.eye[2]),
       draw: () => wp.renderer.draw(pass, d),
     });
+  }
+  // PT_2D_PLANE (OnFrameRender_VERTEX_PARTICLE_RHW): screen-pixel quads, drawn in the same layer order
+  const flat = seqs.filter((s) => s.particleType === ParticleType.PT_2D_PLANE && s.openedAs === ParticleType.PT_2D_PLANE && s.particles.length);
+  if (flat.length) {
+    const screen = cam.screen ?? [UI_WIDTH, UI_HEIGHT];
+    const sr = (wp.screenRenderer ??= new ParticleRenderer(wp.renderer.device, wp.renderer.format, wp.renderer.depthFormat, wp.renderer.sampleCount));
+    const prepared2d = sr.prepare(flat.map((s) => ({ seq: s, batches: buildScreenParticleBatches(s, screen) })), screenViewProj(screen), (n) => wp.textures.get(n.toUpperCase()));
+    for (const d of prepared2d) {
+      if (!d.batches.length) continue;
+      count.particles += d.seq.particles.length;
+      entries.push({ layer: d.seq.layer, forceLayer: d.seq.forceLayer, alpha: true, hint: [0, 0, 0], dist: 0, draw: () => sr.draw(pass, d) });
+    }
   }
   return entries;
 }

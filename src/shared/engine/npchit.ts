@@ -399,6 +399,13 @@ export interface DamageHit {
   attacker: HitAttacker;
   impact: Vec3;
   guard: boolean;
+  /**
+   * Written by the defender's DamageReact: the damage it took (fFinalDamage, criticals included —
+   * CX2GUNPC::DamageReact's SetCurrentDamage on the attacking user) and GetFinalDamage's value
+   * without the critical (what CX2GUUser::AttackResult sets before AddCombo).
+   */
+  finalDamage?: number;
+  baseDamage?: number;
 }
 
 /** m_DamageData.hitUnitList */
@@ -417,7 +424,15 @@ export class HitUnitList {
   }
 }
 
-export interface HitResult { target: HitTarget; react: ReactType; impact: Vec3; guard: boolean }
+export interface HitResult {
+  target: HitTarget;
+  react: ReactType;
+  impact: Vec3;
+  guard: boolean;
+  /** DamageHit.finalDamage / baseDamage as the defender's DamageReact left them (0 when it took none) */
+  damage: number;
+  baseDamage: number;
+}
 
 /**
  * DamageCheck -> UnitToUnit for a unit attack: every live target of another team (or every
@@ -449,7 +464,7 @@ export function damageCheck(attacker: HitAttacker, data: DamageData, hitList: Hi
     const react = t.damageReact(hit);
     if (react === ReactType.NO_DAMAGE) continue;
     hitList.push(t, data.hitGap);
-    out.push({ target: t, react, impact: c.impact, guard: c.guard });
+    out.push({ target: t, react, impact: c.impact, guard: c.guard, damage: hit.finalDamage ?? 0, baseDamage: hit.baseDamage ?? 0 });
   }
   return out;
 }

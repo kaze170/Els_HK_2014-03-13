@@ -319,7 +319,7 @@ function frame(now: number) {
     // KTDGCamera's crash / shake timers (critical hits, the flow's CameraShake) move the camera
     const shake = world.npcs && worldShakeDt > 0 ? world.npcs.shakeCamera(worldShakeDt, wc0.eye, wc0.lookAt) : undefined;
     worldShakeDt = 0;
-    const wc = shake ? shakenCamera(wc0, shake) : wc0;
+    const wc = { ...(shake ? shakenCamera(wc0, shake) : wc0), screen: [w, h] as const };
     ({ drawn, particles: particleCount } = drawWorld(pass, renderer, world.scene, wc));
   } else {
     const items = main ? [main, ...parts].map((l) => ({ model: l.gpu, order: l.order })) : [];
@@ -375,6 +375,10 @@ function frame(now: number) {
       + (sk ? `\n未繪製：${sk}` : "") + (world.scene.missing.length ? `\n缺少：${world.scene.missing.join(", ")}` : "")
       + `\n鏡頭 ${cam.center.map((x) => x.toFixed(0)).join(",")} · 距離 ${cam.distance.toFixed(0)}`
       + (world.npcs && (world.npcs.rollCounts.critical || world.npcs.rollCounts.miss) ? `\n爆擊 ${world.npcs.rollCounts.critical} · 閃避 ${world.npcs.rollCounts.miss}` : "")
+      + (world.npcs?.user && world.npcs.user.sim.combo.maxCombo ? (() => {
+        const c = world.npcs!.user!.sim.combo;
+        return `\n連擊 ${c.comboNum} · 連擊點數 ${c.comboDamage} · 最高 ${c.maxCombo} · 分數 ${c.comboScoreFull}`;
+      })() : "")
       + (world.npcs?.units.length ? `\nNPC 狀態機 ${world.npcs.units.length} 隻 · ${world.npcs.time.toFixed(1)}s\n` + world.npcs.statusLines().join("\n") : "");
     requestAnimationFrame(frame);
     return;

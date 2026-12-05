@@ -360,6 +360,8 @@ export class StageNPCSim {
     };
     const fx = this.effects;
     if (fx) fxHooks = userEffectHooks(fx, new UserEffectUnit(sim, bones));
+    // m_pComboManager->SetMyUnit( true ): the interjections / DAMAGE label and the combo font on the stage's effects
+    sim.combo.setMyUnit(fx?.particles, fx?.picChars.get("combo"));
     const boxes = new CollisionSet(remapTemplates(this.templatesOf(model), model, opt.boxModel && this.templatesOf(opt.boxModel), opt.boxModel));
     const itemBoxes = (scene.items ?? []).filter((it) => it.attach).map((item) => ({ item, boxes: new CollisionSet(this.templatesOf(item.model)), world: new Float32Array(item.model.frames.length * 16) }))
       .filter((x) => x.boxes.templates.length);
@@ -445,6 +447,8 @@ export class StageNPCSim {
         this.place(su);
       }
       try { this.effects?.step(NPC_SIM_STEP); } catch (e) { this.effectError ??= String(e); }
+      // CX2Game::OnFrameMove's ScoreTime list (the combo scores land 0.5 s after a combo ends)
+      u?.sim.combo.gameScore.onFrameMove(NPC_SIM_STEP);
       if (this.flow) {
         try { this.flow.frameMove(NPC_SIM_STEP); } catch (e) { this.flowError ??= String(e); }
       }

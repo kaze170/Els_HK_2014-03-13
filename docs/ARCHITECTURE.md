@@ -221,7 +221,12 @@ column-vector form.
 - **Preview** (`render/particleview.ts`, 粒子 tab, `gpusnap --particle`): one templet at the origin,
   restarted 0.5 s after everything it spawned is gone; templets with EMITRATE 0 (rate given by the
   creating code) emit at 30 / s in the viewer or `--emit` in gpusnap.
-- Not drawn yet: PT_2D_PLANE (screen-space; no world particle uses it); MULTITEXXET stages 1 / 2.
+- **PT_2D_PLANE** (`buildScreenParticleBatches`, OnFrameRender_VERTEX_PARTICLE_RHW): screen-pixel quads
+  (1024 × 768 design space, × viewport / 1024 × 768 for RESOLUTION_CONVERT positions and for every
+  size), no billboard, `(int)x − 0.5` corners. `world.ts` draws them with a second ParticleRenderer
+  and `screenViewProj` (pixels → NDC, y down) in the same layer sort; `WorldCamera.screen` is the
+  viewport. The combo counter is their first user.
+- Not drawn yet: MULTITEXXET stages 1 / 2.
 
 ### Mesh players (`formats/xmeshplayer.ts`, `engine/xmeshplayers.ts`, `engine/xmeshsim.ts`, `render/xmesh.ts`)
 - **Compiler:** `CKTDGXMeshPlayer::Compile` / `CXMeshPlayerTokenizer` (shares `scanTokens` with the
@@ -757,6 +762,34 @@ and DamageReact's critical roll. The `combatstat.ts` header has every formula.
   shake moved. In the viewer, `#d=32200&s=0&ss=0&sock=percentCritical:1000,evadePercent:100000`
   gives Elsword the same options; the HUD counts 爆擊 / 閃避.
 
+### Combo counter (`engine/combomanager.ts`, `engine/usersim.ts`, `engine/particlesim.ts`, `render/world.ts`)
+
+The port of CX2ComboManager and CX2Game's ScoreTime list. The `combomanager.ts` header has the
+C++ flow.
+
+- **Counting:** `UserSim.combo` (every CX2GameUnit has one, interval 1.3 s). `attackCheck` adds a
+  combo per defender hit (AttackResult), with the defender's GetFinalDamage (no critical) as the
+  current damage, now carried back in `HitResult.baseDamage`. A damage-effect hit
+  (`effectAttackResult`) adds one with the damage the defender's DamageReact really took
+  (`HitResult.damage`, criticals included). HP / MP_PERCENT_UP and NO_DAMAGE add nothing. The
+  user's frame move runs `combo.onFrameMove`, except during its hit stop.
+- **On screen** (SetMyUnit, from `NPCStageSim.setUser`): the 13 interjections NewComboGood …
+  NewComboEvil and NewComboDamage sit idle on the stage's game-major engine; the combo font is
+  the `combo` PicChar (ComboPicChar, HQ_Combo_ digits), now one of `GAME_PIC_CHARS`. Each hit
+  re-creates the DAMAGE label, clears the font and draws the combo **points**,
+  `Σ ceil(damage / (400 + (level + 5) × 60))`, right-aligned at (−100, 327). The digits fly in at
+  2350 px/s for 0.1 s and stop in front of the label's 「00% DAMAGE」, so 11 points read
+  "1100% DAMAGE". The point bands 5 / 10 / 15 / 20 / 30 / 40 / 55 / 70 / 85 / 100 / 125 / 150 /
+  200 fire each interjection once per combo; a new one clears the others.
+- **Ending:** 1.3 s without a hit ends the combo: combos of 2+ go to `comboCounts`; the score
+  `ceil(n / 5) × n` (DUNGEON_RANK_NEW) goes to `comboScoreFull` and, 0.5 s later, to the
+  `GameScore` (AddGameScore draws nothing in this build). The DAMAGE label goes 0.7 s after the
+  reset; the digits and interjections fade out on their own.
+- **New engine pieces:** `SequenceInstance.clearAllParticle` (ClearAllParticle), `PicChar.clear`
+  (Clear) and the PT_2D_PLANE renderer (see Particles).
+- **Preview:** gpusnap logs `combo:` (hits, max, finished combos, score), the interjections and the
+  combo ends. The viewer HUD shows 連擊 · 連擊點數 · 最高 · 分數.
+
 ## Verification
 
 | Subsystem | Reference | Result |
@@ -799,7 +832,9 @@ Oracle notes (Unicorn, 32-bit):
 `test/formats/fixtures/kacopt.json`, keep those checks running without Unicorn.
 
 ## Known gaps
-- **Damage numbers:** there is no heal / drain text and no combo counter.
+- **Damage numbers:** there is no heal / drain text.
+- **Combo counter:** the summon (owned NPC) path, PvP rate, the dungeon-result combo / score
+  screens and the rank are not wired; NPCs keep counters but never show them.
 - **Hit / crit rolls:**
   - Buffs, passives and class skills that change the six stats are not modelled (their factors
     stay neutral).

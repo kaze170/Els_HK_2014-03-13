@@ -386,6 +386,8 @@ export class SequenceInstance {
   setTriggerCount(n: number): void { this.triggerCount = n; this.count = 0; }
   setTriggerTime(t: number): void { this.triggerTime = t; this.time = 0; }
   setAutoDie(): void { this.setEmitRate(0, 0); this.setTriggerTime(0); }
+  /** ClearAllParticle: every particle goes (the sequence stays) */
+  clearAllParticle(): void { this.particles = []; }
 
   /** CParticleEventSequence::OnFrameMove */
   onFrameMove(dt: number): void {
@@ -713,6 +715,75 @@ export function buildParticleBatches(s: SequenceInstance, view: Mat4): ParticleB
     out.push({ texture: s.textures.get(texID)!, vertices: buf, count: parts.length, drawCount: s.drawCount });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Drawing: OnFrameRender_VERTEX_PARTICLE_RHW (PT_2D_PLANE)
+
+/** the UI's design resolution (CKTDXApp::m_ResolutionScale = viewport / 1024 x 768) */
+export const UI_WIDTH = 1024, UI_HEIGHT = 768;
+
+/**
+ * Vertex batches of one PT_2D_PLANE sequence in screen pixels (D3DFVF_XYZRHW, y down) for a
+ * `screen`-sized viewport, in m_TextureMap order:
+ *   partPos = pos + crash (consumed); RESOLUTION_CONVERT: partPos.xy x resolution scale; the size
+ *   is always converted; Move( partPos ) RotateDegree( rotate + rotateLocal ) GetMatrix( BT_NONE );
+ *   corners ±0.5 size x scaleFactor x scaleByUnit, (int)x - 0.5 / (int)y - 0.5, z kept;
+ *   (-x, +y) samples v = 1 (the bottom of the texture lands lower on the screen).
+ */
+export function buildScreenParticleBatches(s: SequenceInstance, screen: readonly [number, number] = [UI_WIDTH, UI_HEIGHT]): ParticleBatch[] {
+  if (s.particleType !== ParticleType.PT_2D_PLANE || s.latency > 0 || s.particles.length === 0 || s.drawCount <= 0) return [];
+  const rx = screen[0] / UI_WIDTH, ry = screen[1] / UI_HEIGHT;
+  const out: ParticleBatch[] = [];
+  const keys = [...s.textures.keys()].sort((a, b) => a - b);
+  for (const texID of keys) {
+    const parts = s.particles.filter((p) => p.textureID === texID);
+    if (!parts.length) continue;
+    const buf = new ArrayBuffer(parts.length * 6 * PARTICLE_VERTEX_STRIDE);
+    const f = new Float32Array(buf), u8 = new Uint8Array(buf);
+    let v = 0;
+    for (const p of parts) {
+      const partPos = add(p.pos, p.crash);
+      p.crash = [0, 0, 0];
+      if (s.templet.resolutionConvert) { partPos[0] *= rx; partPos[1] *= ry; }
+      const rot = add(p.rotate, p.rotateLocal);
+      const R = rotationYawPitchRoll(new Float32Array(16), rot[1] * DEG, rot[0] * DEG, rot[2] * DEG);
+      const M = srtMatrix([1, 1, 1], R, partPos);
+      const hx = 0.5 * p.size[0] * rx * s.scaleFactor[0] * s.scaleByUnit[0];
+      const hy = 0.5 * p.size[1] * ry * s.scaleFactor[1] * s.scaleByUnit[1];
+      const c = [colorByte(p.color[0]), colorByte(p.color[1]), colorByte(p.color[2]), colorByte(p.color[3])];
+      const uv = p.uv[0];
+      const corner = (x: number, y: number, tu: number, tv: number) => {
+        const q = transformPoint(M, x, y, 0);
+        const o = v * (PARTICLE_VERTEX_STRIDE / 4);
+        f[o] = Math.trunc(q[0]) - 0.5; f[o + 1] = Math.trunc(q[1]) - 0.5; f[o + 2] = q[2];
+        u8.set(c, (o + 3) * 4);
+        f[o + 4] = tu + uv[0]; f[o + 5] = tv + uv[1];
+        v++;
+      };
+      corner(-hx, hy, 0, 1);
+      corner(-hx, -hy, 0, 0);
+      corner(hx, hy, 1, 1);
+      corner(hx, hy, 1, 1);
+      corner(-hx, -hy, 0, 0);
+      corner(hx, -hy, 1, 0);
+    }
+    out.push({ texture: s.textures.get(texID)!, vertices: buf, count: parts.length, drawCount: s.drawCount });
+  }
+  return out;
+}
+
+/**
+ * The D3D-style row-major matrix that takes RHW pixel positions to clip space for a viewport of
+ * `screen` pixels: D3D9 puts pixel centres on integers (hence the -0.5 above), WebGPU on
+ * half-integers, so x + 0.5 lands where the C++ draws; z is dropped (no z test for RHW here).
+ */
+export function screenViewProj(screen: readonly [number, number] = [UI_WIDTH, UI_HEIGHT]): Mat4 {
+  const [w, h] = screen;
+  const m = new Float32Array(16);
+  m[0] = 2 / w; m[5] = -2 / h; m[10] = 0; m[15] = 1;
+  m[12] = 1 / w - 1; m[13] = 1 - 1 / h; m[14] = 0;
+  return m;
 }
 
 // ---------------------------------------------------------------------------

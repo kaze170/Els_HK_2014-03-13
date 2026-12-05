@@ -218,6 +218,29 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
     expect(userSimStatus(u).state).toBe(u.nowState);
   });
 
+  test("combo: each hit of AttackResult adds a combo with the defender's final damage; 1.3 s without hits ends it", async () => {
+    const m = await modelP;
+    const u = new UserSim(script, lm, m.clips, {
+      pos: [500, 0, 0], lineIndex: 0, moveBone: findMoveBone(m.frames), startState: "ESSI_WAIT", level: 10,
+      hooks: { damageCheck: () => [{ target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 2000, baseDamage: 1500 }] },
+    });
+    tap(u, "z", 0.3);
+    const n = u.combo.comboNum;
+    expect(n).toBeGreaterThan(0);
+    expect(n).toBe(u.hitCount);
+    expect(u.combo.events.every((e) => e.kind === "combo")).toBe(true);
+    run(u, 1.5);
+    expect(u.combo.comboNum).toBe(0);
+    expect(u.combo.events.at(-1)!.kind).toBe("end");
+    // HP_PERCENT_UP damage adds no combo
+    const before = u.combo.events.length;
+    u.effectAttackResult({ ...u.damageData, hpPercentUp: 0.1 }, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 10, baseDamage: 10 });
+    u.effectAttackResult({ ...u.damageData, noDamage: true }, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 10, baseDamage: 10 });
+    expect(u.combo.events.length).toBe(before);
+    u.effectAttackResult(u.damageData, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 10, baseDamage: 10 });
+    expect(u.combo.comboNum).toBe(1);
+  });
+
   const hitBy = (u: UserSim, react: ReactType, back = { x: 300, y: 1200 }) => {
     const data = { ...script.states.ESSI_COMBO_Z1!.damageData!, reactType: react, backSpeed: back };
     const front: Vec3 = [u.pos[0] + (u.right ? 100 : -100), u.pos[1], u.pos[2]];
@@ -438,7 +461,7 @@ describe.skipIf(!KOM)("CX2GUUser / CX2GUElsword_SwordMan (usersim.ts) on Elsword
   test("effect hits: MP per hit (HIT_ADD_MP) and the hit stop go to the user", async () => {
     const { u } = await makeSkilled([], 100);
     const d = { ...u.damageData, hitAddMP: 5, stopTimeAtt: 0.05 };
-    u.effectAttackResult(d, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false });
+    u.effectAttackResult(d, { target: undefined as never, react: ReactType.SMALL_DAMAGE, impact: [0, 0, 0], guard: false, damage: 0, baseDamage: 0 });
     expect(u.nowMP).toBe(105);
     expect(u.stopTime).toBeCloseTo(0.05);
     expect(u.hitCount).toBe(1);

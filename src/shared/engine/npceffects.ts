@@ -35,6 +35,7 @@ import { XMeshEngine, type XMeshInstance, type XMeshResolver } from "./xmeshsim.
 import type { XMeshTemplet } from "../formats/xmeshplayer.ts";
 import { readBytecode, type Proto } from "../lua/bytecode.ts";
 import { picCharParticles, PicChars } from "./picchar.ts";
+import { COMBO_PARTICLES } from "./combomanager.ts";
 import type { ParticleSequence } from "../formats/particle.ts";
 import type { CombatUnit } from "./combatstat.ts";
 
@@ -124,6 +125,8 @@ export function npcEffectRefs(src: NPCEffectSources, script: NPCScript | undefin
   for (const n of HIT_PARTICLES) addParticle("gameMajor", n);
   // the damage numbers (CX2Data's PicChar fonts: UI-major PicCharDamage / Red / …)
   for (const q of picCharParticles()) addParticle(q.system, q.sequence);
+  // CX2ComboManager's interjections and the combo DAMAGE label
+  for (const n of COMBO_PARTICLES) addParticle("gameMajor", n);
   return { sets: [...sets].filter((n) => src.sets.sets.game.has(n)), meshes: [...meshes.values()], particles: [...particles.values()], damage: c.templets.map((t) => t.name) };
 }
 

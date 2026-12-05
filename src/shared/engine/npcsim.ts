@@ -583,6 +583,7 @@ export class NPCSim {
     let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
       damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      hit.baseDamage = damage;
       // the critical roll (after the random index moved on)
       if (hit.attacker.combat) {
         const c = rollCritical(d, hit.attacker.combat, this);
@@ -592,6 +593,7 @@ export class NPCSim {
       this.nowHP = Math.max(0, this.nowHP - damage);
       this.nowMP = Math.min(this.maxMP, this.nowMP + 3);
       this.lastDamage = { time: this.time, react, damage };
+      hit.finalDamage = damage;
     }
     this.note("hit", `damaged ${ReactType[react]} ${damage.toFixed(0)}${critical ? " CRITICAL" : ""} (HP ${this.nowHP.toFixed(0)})`);
     this.hooks.damaged?.(this, hit, react, damage, critical);

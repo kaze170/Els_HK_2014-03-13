@@ -50,6 +50,7 @@ import { lineDirDegree } from "./dungeon.ts";
 import { msvcRand, type Rand } from "./particlesim.ts";
 import { XSkinAnim } from "./xmeshsim.ts";
 import { RANDOM_NUMBER_COUNT } from "./randomtable.ts";
+import { ComboManager } from "./combomanager.ts";
 import { CombatStats, NO_SOCKET_OPTIONS, RANDOM_SEED_RESET_TIME, rollCritical, type SocketCombatOptions } from "./combatstat.ts";
 import type { AniPlayType } from "../formats/xmeshplayer.ts";
 import type { Clip } from "../render/model.ts";
@@ -280,6 +281,8 @@ export class UserSim {
   level: number;
   /** the hit / critical stats (combatstat.ts): the basic values + opt.socket at the unit's level */
   readonly combat: CombatStats;
+  /** CX2GameUnit::m_pComboManager (combomanager.ts): counts every hit; SetMyUnit (the stage) gives it its particles */
+  readonly combo = new ComboManager();
   readonly isUser = true;
   maxHP: number;
   nowHP: number;
@@ -349,6 +352,7 @@ export class UserSim {
     this.team = opt.team ?? 0;
     this.level = opt.level ?? 10;
     this.combat = new CombatStats(this.level, { ...NO_SOCKET_OPTIONS, ...opt.socket });
+    this.combo.now = () => this.time;
     this.maxHP = this.nowHP = opt.hp ?? 8000;
     this.nowMP = opt.mp ?? 0;
     this.stat = opt.stat ? { ...opt.stat } : { atkPhysic: 1000, atkMagic: 1000, defPhysic: 300, defMagic: 300 };
@@ -434,6 +438,8 @@ export class UserSim {
       this.stopTime = Math.max(0, this.stopTime - dt);
       return;
     }
+    // CommonFrameMoveFuture (bFrameStop false): m_pComboManager->OnFrameMove
+    this.combo.onFrameMove(dt);
     // DoStateEndStartFuture
     if (this.pendingState) {
       const old = this.nowState;
@@ -575,6 +581,8 @@ export class UserSim {
       this.stopTime = this.damageData.stopTimeAtt;
       if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
       this.note("hit", `hit ${ReactType[h.react]}`);
+      // AttackResult: SetCurrentDamage( pDefender->GetFinalDamage( &m_DamageData ) ) + AddCombo (not for HP / MP_PERCENT_UP)
+      if (!(this.damageData.hpPercentUp > 0) && !(this.damageData.mpPercentUp > 0)) this.combo.addCombo(h.baseDamage, this.level);
       this.hooks.attackResult?.(this, h);
     }
   }
@@ -589,6 +597,8 @@ export class UserSim {
     this.stopTime = data.stopTimeAtt;
     if (h.react !== ReactType.DUMMY_DAMAGE) this.hitCount++;
     this.note("hit", `effect hit ${ReactType[h.react]}`);
+    // CEffect::AttackResult: AddCombo with the current damage the NPC's DamageReact set (not for HP / MP_PERCENT_UP, NO_DAMAGE)
+    if (!(data.hpPercentUp > 0) && !(data.mpPercentUp > 0) && !data.noDamage) this.combo.addCombo(h.damage, this.level);
   }
 
   isSuperArmor(): boolean { return this.superArmor; }
@@ -617,6 +627,7 @@ export class UserSim {
     let damage = 0, critical = false;
     if (react !== ReactType.NO_DAMAGE && react !== ReactType.SENSOR && !d.noDamage) {
       damage = finalDamage(d, { physic: hit.attacker.atkPhysic, magic: hit.attacker.atkMagic, level: hit.attacker.level }, { physic: this.stat.defPhysic, magic: this.stat.defMagic });
+      hit.baseDamage = damage;
       if (hit.attacker.combat) {
         const c = rollCritical(d, hit.attacker.combat, this);
         if (c.critical) { critical = true; damage *= c.multiplier; }
@@ -625,6 +636,7 @@ export class UserSim {
       this.nowMP = Math.min(this.maxMP, this.nowMP + 1);
       this.hittedCount++;
       this.lastDamage = { time: this.time, react, damage };
+      hit.finalDamage = damage;
     }
     if (!sa) this.damageReactStateChange(d, react, front);
     if (!sa && react !== ReactType.NO_DAMAGE && react !== ReactType.DUMMY_DAMAGE && react !== ReactType.SENSOR) {

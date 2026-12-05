@@ -26,9 +26,12 @@ describe("CKTDGPicChar groups (LoadPicCharGroup)", () => {
   test("CX2Data's fonts", () => {
     expect(PIC_CHARS.damage).toEqual({ group: "PC_", sequence: "PicCharDamage", width: 30 });
     expect(PIC_CHARS.red.width).toBe(26);
-    expect(picCharParticles().map((p) => p.sequence)).toEqual(["PicCharDamage", "PicCharRed", "PicCharBlue", "PicCharGreen", "PicCharYellow"]);
-    // the five damage fonts share the PC_ group
-    expect(picCharTextureNames().length).toBe(93);
+    expect(picCharParticles(DAMAGE_PIC_CHARS).map((p) => p.sequence)).toEqual(["PicCharDamage", "PicCharRed", "PicCharBlue", "PicCharGreen", "PicCharYellow"]);
+    // a stage also drives CX2ComboManager's combo font
+    expect(picCharParticles().map((p) => p.sequence)).toEqual(["PicCharDamage", "PicCharRed", "PicCharBlue", "PicCharGreen", "PicCharYellow", "ComboPicChar"]);
+    // the five damage fonts share the PC_ group (+ the 11 HQ_Combo_ files)
+    expect(picCharTextureNames(DAMAGE_PIC_CHARS).length).toBe(93);
+    expect(picCharTextureNames().length).toBe(104);
     expect(picCharTextureNames(["gameScore", "comboBig"]).length).toBe(21);
   });
   test("damageNumber: truncated, red for critical / double attacks, none for 0", () => {

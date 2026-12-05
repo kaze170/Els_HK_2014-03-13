@@ -78,14 +78,16 @@ export const PIC_CHARS: Record<PicCharId, PicCharDef> = {
 
 /** the damage fonts CX2Game drives (GetPicChar / Red / Blue / Green / Yellow) */
 export const DAMAGE_PIC_CHARS: readonly PicCharId[] = ["damage", "red", "blue", "green", "yellow"];
+/** the fonts a stage drives: the damage fonts + CX2ComboManager's combo font (GetComboPicChar) */
+export const GAME_PIC_CHARS: readonly PicCharId[] = [...DAMAGE_PIC_CHARS, "combo"];
 
 /** the UI-major templets of `ids` (for resource bundles) */
-export function picCharParticles(ids: readonly PicCharId[] = DAMAGE_PIC_CHARS): { system: ParticleSystemId; sequence: string }[] {
+export function picCharParticles(ids: readonly PicCharId[] = GAME_PIC_CHARS): { system: ParticleSystemId; sequence: string }[] {
   return [...new Set(ids.map((i) => PIC_CHARS[i].sequence))].map((sequence) => ({ system: "uiMajor" as const, sequence }));
 }
 
 /** every texture file `ids` may open (exists or not) */
-export function picCharTextureNames(ids: readonly PicCharId[] = DAMAGE_PIC_CHARS): string[] {
+export function picCharTextureNames(ids: readonly PicCharId[] = GAME_PIC_CHARS): string[] {
   const out = new Set<string>();
   for (const i of ids) for (const n of picCharGroupTextures(PIC_CHARS[i].group, PIC_CHARS[i].charList).values()) out.add(n);
   return [...out];
@@ -134,6 +136,12 @@ export class PicChar {
         d.nowIndex++;
       }
     }
+  }
+
+  /** Clear: the sequence's particles and the queued strings */
+  clear(): void {
+    this.seq?.clearAllParticle();
+    this.strData.length = 0;
   }
 
   /** queued strings still drawing */
@@ -208,7 +216,7 @@ function scale(a: Vec3, k: number): Vec3 { return [a[0] * k, a[1] * k, a[2] * k]
 /** CX2Data's pic chars over one engine (those whose templets exist), driven like CX2Game. */
 export class PicChars {
   readonly fonts = new Map<PicCharId, PicChar>();
-  constructor(engine: ParticleEngine, ids: readonly PicCharId[] = DAMAGE_PIC_CHARS, exists?: (file: string) => boolean) {
+  constructor(engine: ParticleEngine, ids: readonly PicCharId[] = GAME_PIC_CHARS, exists?: (file: string) => boolean) {
     for (const id of ids) {
       const def = PIC_CHARS[id];
       if (!engine.systems.systems.uiMajor.has(def.sequence)) continue;
