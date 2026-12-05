@@ -597,17 +597,20 @@ export class DungeonFlow {
 
 export const GO_ARROW: Record<GoType, string> = { [GoType.NONE]: "", [GoType.RIGHT]: "→", [GoType.LEFT]: "←", [GoType.UP]: "↑", [GoType.DOWN]: "↓" };
 
-/** the GO particles (CX2DungeonStage::StartGoEffect): UI major particle sequence and its screen position (1024x768) */
-export const GO_PARTICLES: Record<GoType, { name: string; pos: [number, number] } | undefined> = {
-  [GoType.NONE]: undefined,
-  [GoType.RIGHT]: { name: "SubStageGoRight", pos: [850, 300] },
-  [GoType.LEFT]: { name: "SubStageGoLeft", pos: [180, 300] },
-  [GoType.UP]: { name: "SubStageGoUp", pos: [500, 200] },
-  [GoType.DOWN]: { name: "SubStageGoDown", pos: [500, 600] },
+/**
+ * CX2DungeonStage::StartGoEffect's GameMajorParticle screen sequences and positions (1024 × 768
+ * pixels; emit rate 1, lifetime 0.7: the arrow blinks once a second until StopGoEffect)
+ */
+export const GO_PARTICLES: Partial<Record<GoType, { sequence: string; pos: Vec3 }>> = {
+  [GoType.RIGHT]: { sequence: "SubStageGoRight", pos: [850, 300, 0] },
+  [GoType.LEFT]: { sequence: "SubStageGoLeft", pos: [180, 300, 0] },
+  [GoType.UP]: { sequence: "SubStageGoUp", pos: [500, 200, 0] },
+  [GoType.DOWN]: { sequence: "SubStageGoDown", pos: [500, 600, 0] },
 };
 
 /** every particle the flow creates (preload list): system, sequence */
 export const FLOW_PARTICLES: { system: "gameMajor" | "gameMinor"; sequence: string }[] = [
+  ...Object.values(GO_PARTICLES).map((g) => ({ system: "gameMajor" as const, sequence: g!.sequence })),
   ...["CurtainRing", "CurtainRingCounter", "CurtainCenter", "Peita_Teleport_MagicSquare01"].map((sequence) => ({ system: "gameMajor" as const, sequence })),
   ...["CurtainHitTick", "CurtainHitCircle", "CurtainBreakSlash", "CurtainBreak1", "CurtainBreak2", "CurtainBreak3", "CurtainBreakCircle"].map((sequence) => ({ system: "gameMinor" as const, sequence })),
 ];

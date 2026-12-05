@@ -43,7 +43,7 @@ import type { UIQuad } from "../engine/uidialog.ts";
 import { WAY_OF_SWORD_STATE_NAMES } from "../engine/wayofsword.ts";
 import { SLASH_TRACE_BOTTOM_BONE, SLASH_TRACE_TOP_BONE, WeaponSlashTrace, type SlashTrace, type SlashTraceColors } from "../engine/slashtrace.ts";
 import { ClearType, type Dungeon, type NextStage, type StageUnit } from "../engine/dungeon.ts";
-import { DungeonFlow, GO_ARROW, showBossNameAtStart, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
+import { DungeonFlow, GO_ARROW, GO_PARTICLES, showBossNameAtStart, type FlowNPC, type FlowUser } from "../engine/dungeonflow.ts";
 import type { DungeonFlowLua } from "../engine/dungeonlua.ts";
 import type { LineMap, Vec3 } from "../engine/linemap.ts";
 import { LineQuery } from "../engine/linequery.ts";
@@ -715,6 +715,12 @@ export class StageNPCSim {
       destroyParticle: (h) => { if (h) fx()?.destroyParticle(h as Parameters<NPCEffects["destroyParticle"]>[0]); },
       sound: (n) => { this.flowSounds.push(n); if (this.flowSounds.length > 50) this.flowSounds.shift(); },
       cameraShake: (g, t) => { this.cameraShake.upDownCrashNoReset(g, t); this.onCameraShake?.(g, t); },
+      // CX2DungeonStage::StartGoEffect / StopGoEffect: the blinking GO arrow (a later start replaces the handle, the old arrow lives on)
+      goEffect: (t, on) => {
+        if (!on) { if (this.goParticle) fx()?.destroyParticle(this.goParticle); this.goParticle = undefined; return; }
+        const g = GO_PARTICLES[t];
+        if (g) this.goParticle = fx()?.createParticle(g.sequence, g.pos, true, { minEmitRate: 1, maxEmitRate: 1, triggerCount: -1, triggerTime: -1 });
+      },
       subStageStart: (sub, data) => {
         for (const u of this.units) {
           if (u.placed.unit.subStage !== sub || !u.dormant) continue;
@@ -750,6 +756,8 @@ export class StageNPCSim {
     fx.createParticle("BOSS_DANGER_ADD", [0, 0, 0], false, o);
     if (nameTexture) fx.createParticle("BOSS_NAME", [0, 0, 0], false, { minEmitRate: -1, maxEmitRate: -1, triggerCount: -1, triggerTime: -1 })?.changeTexForce(nameTexture);
   }
+  /** CX2DungeonStage::m_hParticleGo */
+  goParticle?: ReturnType<NPCEffects["createParticle"]>;
   /** the boss intros so far (time, BOSS_NAME texture) */
   readonly bossIntros: { time: number; texture?: string }[] = [];
   /** without a flow the placed sub-stage counts as started at time 0 (its ShowBossNameAtStart state) */

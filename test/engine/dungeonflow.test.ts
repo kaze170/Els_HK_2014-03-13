@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { KomAssets } from "../../src/node/komassets.ts";
 import { ClearCondition, ClearType, DungeonManager, GoType, type ClearCond, type Dungeon, type SubStageData } from "../../src/shared/engine/dungeon.ts";
-import { CurtainRun, DungeonFlow, type DungeonFlowHooks, type FlowNPC, type FlowParticle } from "../../src/shared/engine/dungeonflow.ts";
+import { loadParticleSystems } from "../../src/shared/engine/particles.ts";
+import { msvcRand, ParticleEngine } from "../../src/shared/engine/particlesim.ts";
+import { ParticleType } from "../../src/shared/formats/particle.ts";
+import { CurtainRun, DungeonFlow, FLOW_PARTICLES, GO_PARTICLES, type DungeonFlowHooks, type FlowNPC, type FlowParticle } from "../../src/shared/engine/dungeonflow.ts";
 import { DungeonFlowLua } from "../../src/shared/engine/dungeonlua.ts";
 import { LineType, type LineData, type LineMap, type Vec3 } from "../../src/shared/engine/linemap.ts";
 import { LineQuery } from "../../src/shared/engine/linequery.ts";
@@ -265,6 +268,27 @@ describe.skipIf(!existsSync("data/data001.kom"))("dungeon flow on HK dungeons", 
     const w = wm.openWorld(wm.worldData(d.stages[stage]!.worldID)!, { inGame: true });
     return { d, lq: new LineQuery(w.lineMap!) };
   };
+
+  test("StartGoEffect: SubStageGo* GameMajor screen planes at the source's positions; the arrow blinks (first at 1 s, 0.7 s on)", () => {
+    const systems = loadParticleSystems((n) => assets.read(n));
+    expect(Object.keys(GO_PARTICLES).map(Number)).toEqual([GoType.RIGHT, GoType.LEFT, GoType.UP, GoType.DOWN]);
+    expect(GO_PARTICLES[GoType.RIGHT]!.pos).toEqual([850, 300, 0]);
+    expect(GO_PARTICLES[GoType.DOWN]!.pos).toEqual([500, 600, 0]);
+    for (const g of Object.values(GO_PARTICLES)) {
+      expect(FLOW_PARTICLES).toContainEqual({ system: "gameMajor", sequence: g!.sequence });
+      const t = systems.systems.gameMajor.get(g!.sequence)!;
+      expect(t).toBeDefined();
+    }
+    const pe = new ParticleEngine(systems, msvcRand(1));
+    const s = pe.create("gameMajor", "SubStageGoRight", GO_PARTICLES[GoType.RIGHT]!.pos, { minEmitRate: 1, maxEmitRate: 1 })!;
+    expect(s.particleType).toBe(ParticleType.PT_2D_PLANE);
+    expect([...s.textures.values()]).toEqual(["HQ_SubStageGoRight.dds"]);
+    expect(assets.has("HQ_SubStageGoRight.dds")).toBe(true);
+    const on: boolean[] = [];
+    for (let k = 1; k <= 180; k++) { pe.step(1 / 60); if (k % 15 === 0) on.push(s.particles.length > 0); }
+    // every 0.25 s for 3 s: one particle a second (1.0, 2.0, 3.0), each 0.7 s
+    expect(on).toEqual([false, false, false, true, true, true, false, true, true, true, false, true]);
+  });
 
   test("Elder Wally Castle Lab (30230) stage 2: three sub-stages through their line sets and curtains", () => {
     const { d, lq } = open(30230, 2);
